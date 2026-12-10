@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/abi", "crates/codegen", "crates/runtime", "crates/recomp"]
+members = ["crates/abi", "crates/codegen", "crates/runtime"]
 
 [workspace.package]
 version = "0.1.0"
@@ -18,9 +18,35 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 
 [profile.release]
 opt-level = 3
-lto = "thin"
-codegen-units = 16
+lto = "fat"
+codegen-units = 1
 panic = "abort"
+strip = true
+debug = 0
+
+# The code generator runs once (results are cached), so favour size there;
+# the game runtime itself stays at opt-level 3.
+[profile.release.package.cranelift-codegen]
+opt-level = "s"
+[profile.release.package.cranelift-frontend]
+opt-level = "s"
+[profile.release.package.cranelift-entity]
+opt-level = "s"
+[profile.release.package.cranelift-bforest]
+opt-level = "s"
+[profile.release.package.cranelift-control]
+opt-level = "s"
+[profile.release.package.regalloc2]
+opt-level = "s"
+[profile.release.package.swf]
+opt-level = "s"
+[profile.release.package.codegen]
+opt-level = "s"
+
+# For profiling: cargo build --profile profiling
+[profile.profiling]
+inherits = "release"
+strip = false
 debug = 1
 
 [profile.dev]

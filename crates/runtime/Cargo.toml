@@ -3,8 +3,18 @@ name = "runtime"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Native runtime for the recompiled game"
+description = "Drop-in native player: recompiles the game on first launch and runs it"
+
+[[bin]]
+name = "gccs-native"
+path = "src/main.rs"
 
 [dependencies]
 swf.workspace = true
 abi.workspace = true
+codegen.workspace = true
+sha2 = "0.10"
+region = "4"
+rustc-hash = "2"
+libm = "0.2"
+smallvec = "1"

@@ -1,0 +1,229 @@
+//! Startup: find the player's own copy of the game, and get its native code.
+//!
+//! The executable contains no game data. On first launch it reads
+//! `gc-cs-steam.swf` from its own folder, translates the ActionScript to
+//! native code and caches the result in `gccs-cache/`; later launches reuse
+//! the cache as long as the SWF and this executable are unchanged.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use sha2::{Digest, Sha256};
+
+pub const SWF_NAME: &str = "gc-cs-steam.swf";
+
+pub struct Options {
+    pub swf: Option<PathBuf>,
+    pub threads: usize,
+    /// ignore and overwrite the cache
+    pub recompile: bool,
+    /// compile, report hashes and exit without starting the game
+    pub compile_only: bool,
+    pub module_out: Option<PathBuf>,
+}
+
+pub struct Game {
+    pub swf_path: PathBuf,
+    pub swf_bytes: Vec<u8>,
+    pub abc: Vec<u8>,
+    pub module: abi::Module,
+}
+
+pub fn parse_args() -> Result<Options, String> {
+    let mut o = Options {
+        swf: None,
+        threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4),
+        recompile: false,
+        compile_only: false,
+        module_out: None,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(x) = it.next() {
+        match x.as_str() {
+            "--recompile" => o.recompile = true,
+            "--compile-only" => o.compile_only = true,
+            "--module-out" => o.module_out = Some(it.next().ok_or("--module-out needs a path")?.into()),
+            "--threads" => {
+                o.threads = it.next().ok_or("--threads needs a number")?.parse().map_err(|_| "bad --threads")?
+            }
+            "-h" | "--help" => {
+                println!(
+                    "usage: gccs-native [path/to/{SWF_NAME}] [options]\n\n\
+                     Put this program in the game's folder and run it.\n\n\
+                     options:\n  \
+                     --recompile       ignore the code cache and translate again\n  \
+                     --compile-only    translate, print hashes and exit\n  \
+                     --module-out F    also write the native module to F\n  \
+                     --threads N       translation threads (default: all cores)"
+                );
+                std::process::exit(0);
+            }
+            s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+            _ => o.swf = Some(x.into()),
+        }
+    }
+    Ok(o)
+}
+
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
+}
+
+fn find_swf(given: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(p) = given {
+        return Ok(p);
+    }
+    let mut candidates = vec![];
+    if let Some(d) = exe_dir() {
+        candidates.push(d.join(SWF_NAME));
+    }
+    candidates.push(PathBuf::from(SWF_NAME));
+    candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+        format!("{SWF_NAME} not found: put this program in the game's folder, or pass the path to the SWF")
+    })
+}
+
+pub fn extract_abc(swf_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let buf = swf::decompress_swf(swf_bytes).map_err(|e| format!("not a readable SWF: {e}"))?;
+    let parsed = swf::parse_swf(&buf).map_err(|e| format!("SWF parse error: {e}"))?;
+    let mut blocks = vec![];
+    for t in &parsed.tags {
+        match t {
+            swf::Tag::DoAbc2(d) => blocks.push(d.data.to_vec()),
+            swf::Tag::DoAbc(d) => blocks.push(d.to_vec()),
+            _ => {}
+        }
+    }
+    if blocks.len() != 1 {
+        return Err(format!("expected one ActionScript block, found {}", blocks.len()));
+    }
+    Ok(blocks.pop().unwrap())
+}
+
+pub fn hex(d: &[u8]) -> String {
+    d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Cache directories to try, most preferred first.
+fn cache_dirs() -> Vec<PathBuf> {
+    let mut v = vec![];
+    if let Some(d) = exe_dir() {
+        v.push(d.join("gccs-cache"));
+    }
+    #[cfg(windows)]
+    if let Some(d) = std::env::var_os("LOCALAPPDATA") {
+        v.push(PathBuf::from(d).join("gccs-native"));
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(d) = std::env::var_os("XDG_CACHE_HOME") {
+            v.push(PathBuf::from(d).join("gccs-native"));
+        } else if let Some(h) = std::env::var_os("HOME") {
+            v.push(PathBuf::from(h).join(".cache/gccs-native"));
+        }
+    }
+    v
+}
+
+/// The cache key covers the game data and the exact translator that produced the code.
+fn cache_name(swf_sha: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(swf_sha);
+    h.update(abi::MODULE_VERSION.to_le_bytes());
+    h.update(env!("CARGO_PKG_VERSION").as_bytes());
+    if let Ok(exe) = std::env::current_exe().and_then(std::fs::read) {
+        h.update(Sha256::digest(&exe));
+    }
+    format!("module-{}.bin", &hex(&h.finalize())[..24])
+}
+
+fn load_cached(name: &str, abc_hash: u64) -> Option<abi::Module> {
+    for d in cache_dirs() {
+        let p = d.join(name);
+        if let Ok(bytes) = std::fs::read(&p) {
+            match abi::Module::deserialize(&bytes) {
+                Ok(m) if m.abc_hash == abc_hash => return Some(m),
+                _ => {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn store_cached(name: &str, bytes: &[u8]) {
+    for d in cache_dirs() {
+        if std::fs::create_dir_all(&d).is_err() {
+            continue;
+        }
+        // remove modules from older versions of the game or of this program
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for e in rd.flatten() {
+                let f = e.file_name().to_string_lossy().into_owned();
+                if f.starts_with("module-") && f != name {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        let tmp = d.join(format!("{name}.tmp"));
+        if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, d.join(name)).is_ok() {
+            return;
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    eprintln!("note: could not write the code cache; the game will be translated again next launch");
+}
+
+fn compile(abc: &[u8], threads: usize) -> Result<abi::Module, String> {
+    let t0 = Instant::now();
+    let progress = codegen::Progress::default();
+    let module = std::thread::scope(|s| {
+        let h = s.spawn(|| codegen::compile(abc, codegen::Target::host(), threads, &progress));
+        while !h.is_finished() {
+            let (d, t) = (progress.done.load(Ordering::Relaxed), progress.total.load(Ordering::Relaxed));
+            if t > 0 {
+                eprint!("\rtranslating game code: {d}/{t} methods");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        eprintln!();
+        h.join().unwrap()
+    })?;
+    eprintln!(
+        "translated {} methods in {:.1}s ({} KiB native code)",
+        module.method_offsets.len(),
+        t0.elapsed().as_secs_f64(),
+        module.code.len() / 1024
+    );
+    Ok(module)
+}
+
+pub fn prepare(o: &Options) -> Result<Game, String> {
+    let swf_path = find_swf(o.swf.clone())?;
+    let swf_bytes = std::fs::read(&swf_path).map_err(|e| format!("{}: {e}", swf_path.display()))?;
+    let swf_sha = Sha256::digest(&swf_bytes);
+    let abc = extract_abc(&swf_bytes)?;
+    let abc_hash = codegen::swf_hash(&abc);
+    let name = cache_name(&swf_sha);
+
+    let cached = if o.recompile || o.compile_only { None } else { load_cached(&name, abc_hash) };
+    let module = match cached {
+        Some(m) => m,
+        None => {
+            let m = compile(&abc, o.threads)?;
+            let bytes = m.serialize();
+            if o.compile_only {
+                println!("swf    sha256 {}", hex(&swf_sha));
+                println!("module sha256 {}", hex(&Sha256::digest(&bytes)));
+            }
+            if let Some(out) = &o.module_out {
+                std::fs::write(out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
+            }
+            store_cached(&name, &bytes);
+            m
+        }
+    };
+    Ok(Game { swf_path, swf_bytes, abc, module })
+}
