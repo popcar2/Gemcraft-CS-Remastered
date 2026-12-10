@@ -175,6 +175,14 @@ pub struct FontMetrics {
 
 static mut FONTS: Option<FxHashMap<u16, FontMetrics>> = None;
 
+/// Load every embedded font's metrics (before rendering on several threads).
+pub fn preload_fonts() {
+    let ids: Vec<u16> = lib().chars.iter().filter(|(_, c)| matches!(c, Char::Font(_))).map(|(id, _)| *id).collect();
+    for id in ids {
+        font_metrics(id);
+    }
+}
+
 pub fn font_metrics(id: u16) -> Option<&'static FontMetrics> {
     let map = unsafe { (*std::ptr::addr_of_mut!(FONTS)).get_or_insert_with(FxHashMap::default) };
     if !map.contains_key(&id) {
@@ -201,6 +209,18 @@ pub fn find_font(f: &Fmt) -> Option<&'static FontMetrics> {
 }
 
 // ------------------------------------------------------------------ text field data
+
+/// One glyph of a laid-out text field.
+pub struct GlyphPos {
+    pub font: u16,
+    pub index: u32,
+    /// baseline origin, field-local
+    pub x: f64,
+    pub y: f64,
+    /// glyph geometry units (font units / 20) to pixels
+    pub scale: f64,
+    pub color: u32,
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Line {
@@ -417,6 +437,55 @@ impl TextData {
             start = end + 1;
         }
         self.lines = lines;
+    }
+
+    /// Glyphs to draw, positioned in the field's local space (baseline y).
+    /// The layout must be current (see `layout`).
+    pub fn glyphs(&self) -> Vec<GlyphPos> {
+        let mut out = Vec::new();
+        let mut y = 2.0;
+        let first = (self.scroll_v.max(1) - 1) as usize;
+        for (li, l) in self.lines.iter().enumerate() {
+            if li < first {
+                continue;
+            }
+            if y > self.h {
+                break;
+            }
+            let f0 = self.fmt_at(l.start.min(self.text.len().saturating_sub(1)));
+            let avail = self.w - 4.0 - f0.left_margin - f0.right_margin;
+            let mut x = 2.0
+                + f0.left_margin
+                + match f0.align {
+                    1 => (avail - l.width).max(0.0),
+                    2 => ((avail - l.width) / 2.0).max(0.0),
+                    _ => 0.0,
+                };
+            let base = y + l.ascent;
+            for i in l.start..l.end.min(self.text.len()) {
+                let c = self.text[i];
+                if c == '\r' as u16 {
+                    continue;
+                }
+                let f = self.fmt_at(i);
+                let shown = if self.password { '*' as u16 } else { c };
+                if let Some(m) = find_font(f) {
+                    if let Some(&g) = m.glyph_of.get(&shown) {
+                        out.push(GlyphPos {
+                            font: m.id,
+                            index: g as u32,
+                            x: self.x0 + x,
+                            y: self.y0 + base,
+                            scale: f.size * 20.0 / m.em,
+                            color: 0xFF00_0000 | (f.color & 0xFF_FFFF),
+                        });
+                    }
+                }
+                x += self.char_width(i);
+            }
+            y += l.ascent + l.descent + l.leading;
+        }
+        out
     }
 
     pub fn text_width(&mut self) -> f64 {

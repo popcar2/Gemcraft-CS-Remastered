@@ -6,6 +6,7 @@
 
 pub mod air;
 pub mod bitmapdata;
+pub mod bitmapops;
 pub mod display;
 pub mod events;
 pub mod filters;

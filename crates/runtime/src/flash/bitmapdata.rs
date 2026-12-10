@@ -9,6 +9,8 @@ use std::io::Read;
 use super::geom::{self, CxForm};
 use super::*;
 use crate::native_any;
+use crate::render::filters::Filter;
+use crate::render::raster::IRect;
 use crate::swfdata::{lib, BitmapSrc, Char};
 
 pub struct BmpData {
@@ -40,6 +42,17 @@ impl BmpData {
             self.px = decode_symbol(id, self.w, self.h);
         }
         &mut self.px
+    }
+
+    /// The pixels as a slice (decoded first if needed).
+    pub fn data(&mut self) -> &mut [u32] {
+        self.pixels().as_mut_slice()
+    }
+
+    /// The pixels without decoding: empty while a library bitmap is pending
+    /// (the renderer decodes everything it needs before drawing).
+    pub fn px_ref(&self) -> &[u32] {
+        &self.px
     }
 
     pub fn touch(&mut self) {
@@ -265,6 +278,30 @@ pub fn bmp(v: Val) -> RF<&'static mut BmpData> {
     Ok(b)
 }
 
+/// The BitmapData behind a value, if it is a live one.
+pub fn bmp_ptr(v: Val) -> Option<*mut BmpData> {
+    let b = v.as_obj()?.native_mut::<BmpData>()?;
+    if b.disposed {
+        None
+    } else {
+        Some(b as *mut BmpData)
+    }
+}
+
+/// Decoded pixels of a library bitmap, kept for the whole run.
+pub fn symbol_bits(id: u16) -> Option<&'static (u32, u32, Vec<u32>)> {
+    use std::sync::{LazyLock, Mutex};
+    type Map = rustc_hash::FxHashMap<u16, &'static (u32, u32, Vec<u32>)>;
+    static CACHE: LazyLock<Mutex<Map>> = LazyLock::new(Default::default);
+    if let Some(b) = CACHE.lock().unwrap().get(&id).copied() {
+        return Some(b);
+    }
+    let Some(Char::Bitmap(b)) = lib().get(id) else { return None };
+    let (w, h) = b.size();
+    let v: &'static (u32, u32, Vec<u32>) = Box::leak(Box::new((w, h, decode_symbol(id, w, h))));
+    Some(*CACHE.lock().unwrap().entry(id).or_insert(v))
+}
+
 pub fn size_of(v: Val) -> Option<(u32, u32)> {
     let b = v.as_obj()?.native::<BmpData>()?;
     if b.disposed {
@@ -298,7 +335,7 @@ fn alloc_bmp(_: *mut ClassRt) -> ObjKind {
     ObjKind::Native(Box::new(BmpData::new(0, 0, true, 0)))
 }
 
-fn color_arg(a: &[Val], i: usize) -> RF<u32> {
+pub(super) fn color_arg(a: &[Val], i: usize) -> RF<u32> {
     conv::to_uint32(arg(a, i))
 }
 
@@ -339,11 +376,11 @@ fn ctor(t: Val, a: &[Val]) -> R {
     Ok(Val::UNDEF)
 }
 
-fn rect_arg(a: &[Val], i: usize, name: &str) -> RF<(f64, f64, f64, f64)> {
+pub(super) fn rect_arg(a: &[Val], i: usize, name: &str) -> RF<(f64, f64, f64, f64)> {
     geom::rect_of(arg(a, i))?.ok_or_else(|| null_arg(name))
 }
 
-fn point_arg(a: &[Val], i: usize, name: &str) -> RF<(f64, f64)> {
+pub(super) fn point_arg(a: &[Val], i: usize, name: &str) -> RF<(f64, f64)> {
     geom::point_of(arg(a, i))?.ok_or_else(|| null_arg(name))
 }
 
@@ -493,46 +530,91 @@ fn copy_channel(t: Val, a: &[Val]) -> R {
     Ok(Val::UNDEF)
 }
 
-fn later(name: &'static str) -> NativeFn {
-    // operations that arrive with the rasterizer; they leave the bitmap unchanged
-    match name {
-        "draw" => |_, _| {
-            not_implemented("BitmapData.draw");
-            Ok(Val::UNDEF)
-        },
-        "drawWithQuality" => |_, _| {
-            not_implemented("BitmapData.drawWithQuality");
-            Ok(Val::UNDEF)
-        },
-        "applyFilter" => |_, _| {
-            not_implemented("BitmapData.applyFilter");
-            Ok(Val::UNDEF)
-        },
-        "noise" => |_, _| {
-            not_implemented("BitmapData.noise");
-            Ok(Val::UNDEF)
-        },
-        "perlinNoise" => |_, _| {
-            not_implemented("BitmapData.perlinNoise");
-            Ok(Val::UNDEF)
-        },
-        "merge" => |_, _| {
-            not_implemented("BitmapData.merge");
-            Ok(Val::UNDEF)
-        },
-        "paletteMap" => |_, _| {
-            not_implemented("BitmapData.paletteMap");
-            Ok(Val::UNDEF)
-        },
-        "threshold" => |_, _| {
-            not_implemented("BitmapData.threshold");
-            Ok(Val::int(0))
-        },
-        _ => |_, _| {
-            not_implemented("BitmapData.hitTest");
-            Ok(Val::FALSE)
-        },
+fn blend_arg(v: Val) -> RF<u8> {
+    if v.is_nullish() {
+        return Ok(0);
     }
+    Ok(super::misc::blend_code(&conv::to_rust_string(v)?).unwrap_or(0))
+}
+
+fn draw(t: Val, a: &[Val]) -> R {
+    let source = arg(a, 0);
+    if source.is_nullish() {
+        return Err(null_arg("source"));
+    }
+    let matrix = geom::matrix_of(arg(a, 1))?.unwrap_or(geom::Mat::IDENTITY);
+    let cx = geom::cxform_of(arg(a, 2))?.unwrap_or(CxForm::IDENTITY);
+    let mode = blend_arg(arg(a, 3))?;
+    let clip = geom::rect_of(arg(a, 4))?;
+    let smoothing = arg_bool(a, 5, false);
+    let dst = bmp(t)?;
+    let (w, h, transparent) = (dst.w as i32, dst.h as i32, dst.transparent);
+    let clip = match clip {
+        Some((x, y, cw, ch)) => IRect { x0: x.round() as i32, y0: y.round() as i32, x1: (x + cw).round() as i32, y1: (y + ch).round() as i32 },
+        None => IRect::wh(w, h),
+    };
+    let px = dst.data();
+    crate::render::draw_into(px, w, h, source, &matrix, &cx, mode, clip, smoothing);
+    if !transparent {
+        for p in px.iter_mut() {
+            *p |= 0xFF00_0000;
+        }
+    }
+    dst.touch();
+    Ok(Val::UNDEF)
+}
+
+fn filter_arg(v: Val) -> RF<Filter> {
+    if v.is_nullish() {
+        return Err(null_arg("filter"));
+    }
+    crate::render::filters::from_val(v)
+        .ok_or_else(|| throw_error(ErrKind::Type, "Error #1034: Type Coercion failed: not a supported BitmapFilter."))
+}
+
+fn apply_filter(t: Val, a: &[Val]) -> R {
+    let src_v = arg(a, 0);
+    if src_v.is_nullish() {
+        return Err(null_arg("sourceBitmapData"));
+    }
+    let (sx, sy, sw, sh) = rect_arg(a, 1, "sourceRect")?;
+    let (dx, dy) = point_arg(a, 2, "destPoint")?;
+    let f = filter_arg(arg(a, 3))?;
+    let (ml, mt, mr, mb) = f.margins();
+    let (ml, mt, mr, mb) = (ml.ceil() as i32, mt.ceil() as i32, mr.ceil() as i32, mb.ceil() as i32);
+    let (sx, sy, sw, sh) = (sx as i32, sy as i32, sw.max(0.0) as i32, sh.max(0.0) as i32);
+    let (lw, lh) = (sw + ml + mr, sh + mt + mb);
+    if sw == 0 || sh == 0 || (lw as i64) * (lh as i64) > 64 * 1024 * 1024 {
+        return Ok(Val::UNDEF);
+    }
+    let src = bmp(src_v)?;
+    let mut layer = vec![0u32; (lw * lh) as usize];
+    for y in 0..sh {
+        for x in 0..sw {
+            if let Some(c) = src.get(sx + x, sy + y) {
+                layer[((y + mt) * lw + x + ml) as usize] = c;
+            }
+        }
+    }
+    crate::render::filters::apply(&f, &mut layer, lw as usize, lh as usize);
+    let dst = bmp(t)?;
+    let opaque = !dst.transparent;
+    let (ox, oy) = (dx as i32 - ml, dy as i32 - mt);
+    for y in 0..lh {
+        for x in 0..lw {
+            let c = layer[(y * lw + x) as usize];
+            dst.put(ox + x, oy + y, if opaque { c | 0xFF00_0000 } else { c });
+        }
+    }
+    dst.touch();
+    Ok(Val::UNDEF)
+}
+
+fn generate_filter_rect(_t: Val, a: &[Val]) -> R {
+    let (x, y, w, h) = rect_arg(a, 0, "sourceRect")?;
+    let f = filter_arg(arg(a, 1))?;
+    let (l, t, r, b) = f.margins();
+    Ok(geom::new_rect(x - l, y - t, w + l + r, h + t + b))
 }
 
 pub fn install(c: &mut Classes) {
@@ -691,14 +773,11 @@ pub fn install(c: &mut Classes) {
         );
         Ok(Val::obj(ba))
     });
-    for name in ["draw", "drawWithQuality", "applyFilter", "noise", "perlinNoise", "merge", "paletteMap", "threshold", "hitTest"] {
-        method(b, name, later(name));
-    }
-    method(b, "generateFilterRect", |_, a| {
-        let (x, y, w, h) = rect_arg(a, 0, "sourceRect")?;
-        not_implemented("BitmapData.generateFilterRect");
-        Ok(geom::new_rect(x, y, w, h))
-    });
+    method(b, "draw", draw);
+    method(b, "drawWithQuality", draw);
+    method(b, "applyFilter", apply_filter);
+    super::bitmapops::install(b);
+    method(b, "generateFilterRect", generate_filter_rect);
 
     let ch = define_class("flash.display", "BitmapDataChannel", vm().core.object);
     for (n, v) in [("RED", 1), ("GREEN", 2), ("BLUE", 4), ("ALPHA", 8)] {

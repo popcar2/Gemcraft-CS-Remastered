@@ -1,0 +1,10 @@
+# The translated game code targets x86-64-v2 (see crates/codegen); build the
+# runtime for the same baseline so it can use SSE4.1/SSE4.2/POPCNT too.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v2"]
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v2"]
+
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v2"]

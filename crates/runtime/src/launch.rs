@@ -29,6 +29,10 @@ pub struct Options {
     pub frames: u32,
     /// print the display list when the run ends
     pub dump_tree: bool,
+    /// save the stage as a PNG when the run ends
+    pub screenshot: Option<PathBuf>,
+    /// output scale for the screenshot (1 = the game's own 1088x612)
+    pub scale: f64,
 }
 
 pub struct Game {
@@ -52,6 +56,8 @@ pub fn parse_args() -> Result<Options, String> {
         headless: false,
         frames: 300,
         dump_tree: false,
+        screenshot: None,
+        scale: 1.0,
     };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
@@ -61,6 +67,8 @@ pub fn parse_args() -> Result<Options, String> {
             "--api-report" => o.api_report = true,
             "--headless" => o.headless = true,
             "--dump-tree" => o.dump_tree = true,
+            "--screenshot" => o.screenshot = Some(it.next().ok_or("--screenshot needs a path")?.into()),
+            "--scale" => o.scale = it.next().ok_or("--scale needs a number")?.parse().map_err(|_| "bad --scale")?,
             "--frames" => o.frames = it.next().ok_or("--frames needs a number")?.parse().map_err(|_| "bad --frames")?,
             "--module-out" => o.module_out = Some(it.next().ok_or("--module-out needs a path")?.into()),
             "--threads" => {
@@ -78,6 +86,8 @@ pub fn parse_args() -> Result<Options, String> {
                      --headless        run without a window, on a fixed 30 fps clock\n  \
                      --frames N        frames to run headless (default 300)\n  \
                      --dump-tree       print the display list at the end of the run\n  \
+                     --screenshot F    save the stage as a PNG at the end of the run\n  \
+                     --scale K         screenshot scale (default 1)\n  \
                      --threads N       translation threads (default: all cores)"
                 );
                 std::process::exit(0);

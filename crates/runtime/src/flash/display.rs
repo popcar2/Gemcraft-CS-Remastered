@@ -80,6 +80,8 @@ pub struct Disp {
     pub focus_rect: Val,
     /// script changed the transform: the timeline no longer moves it
     pub script_transform: bool,
+    /// set as another object's mask: not drawn on its own
+    pub is_mask: bool,
 }
 
 impl Disp {
@@ -123,6 +125,7 @@ impl Disp {
             sound_transform: Val::NULL,
             focus_rect: Val::NULL,
             script_transform: false,
+            is_mask: false,
         }
     }
 
@@ -1001,8 +1004,29 @@ fn hit_bounds(o: &Obj, sx: f64, sy: f64) -> bool {
     local_bounds(o).contains(lx, ly)
 }
 
-/// Shape-accurate hit test in stage coordinates (bounds-based for now,
-/// geometry once the rasterizer lands).
+/// Whether the object's own drawing (not its children) covers a local point.
+fn self_hit(o: &Obj, lx: f64, ly: f64) -> bool {
+    use crate::render::shape;
+    let d = disp(o);
+    let own = match &d.kind {
+        DKind::Shape => d.symbol.and_then(shape::shape).is_some_and(|g| shape::hit(g, lx, ly)),
+        DKind::Morph => d.symbol.and_then(|id| shape::morph_at(id, d.ratio)).is_some_and(|g| shape::hit(g, lx, ly)),
+        DKind::StaticText | DKind::Bitmap { .. } | DKind::Text(_) => self_bounds(o).contains(lx, ly),
+        _ => false,
+    };
+    if own {
+        return true;
+    }
+    match d.graphics.as_obj().and_then(|g| g.native::<super::graphics::GraphicsData>()) {
+        Some(g) if !g.cmds.is_empty() && g.bounds.contains(lx, ly) => match &g.geom {
+            Some((v, geom)) if *v == g.version => shape::hit(geom, lx, ly),
+            _ => shape::hit(&shape::from_commands(&g.cmds), lx, ly),
+        },
+        _ => false,
+    }
+}
+
+/// Shape-accurate hit test in stage coordinates.
 pub fn hit_shape(o: &Obj, sx: f64, sy: f64) -> bool {
     let d = disp(o);
     if !d.visible {
@@ -1010,7 +1034,7 @@ pub fn hit_shape(o: &Obj, sx: f64, sy: f64) -> bool {
     }
     let inv = concat_matrix(o).invert();
     let (lx, ly) = inv.apply(sx, sy);
-    if self_bounds(o).contains(lx, ly) {
+    if self_hit(o, lx, ly) {
         return true;
     }
     d.children.iter().any(|&c| {
@@ -1194,7 +1218,15 @@ fn install_display_object(c: &mut Classes) {
         },
         |t, a| {
             let v = arg(a, 0);
-            dsp(t)?.mask = if v.is_nullish() { std::ptr::null_mut() } else { display_arg(v, "mask")? };
+            let m = if v.is_nullish() { std::ptr::null_mut() } else { display_arg(v, "mask")? };
+            let d = dsp(t)?;
+            if !d.mask.is_null() {
+                disp(unsafe { &*d.mask }).is_mask = false;
+            }
+            d.mask = m;
+            if !m.is_null() {
+                disp(unsafe { &*m }).is_mask = true;
+            }
             Ok(Val::UNDEF)
         },
     );

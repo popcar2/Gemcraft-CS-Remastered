@@ -1,0 +1,148 @@
+//! A persistent pool of render threads. Starting threads for every frame
+//! costs tens of microseconds per thread; these threads wait on a condition
+//! variable between frames instead.
+
+use std::sync::{Condvar, Mutex, OnceLock};
+
+/// A job borrowed for the duration of one `run` call.
+#[derive(Clone, Copy)]
+struct Job(*const (dyn Fn() + Sync));
+unsafe impl Send for Job {}
+
+struct State {
+    /// bumped for every job, so a worker runs each job once
+    generation: u64,
+    job: Option<Job>,
+    /// workers still running the current job
+    running: usize,
+}
+
+pub struct Pool {
+    workers: usize,
+    state: Mutex<State>,
+    wake: Condvar,
+    done: Condvar,
+    /// one job at a time
+    busy: Mutex<()>,
+}
+
+impl Pool {
+    fn start(workers: usize) -> &'static Pool {
+        let p: &'static Pool = Box::leak(Box::new(Pool {
+            workers,
+            state: Mutex::new(State { generation: 0, job: None, running: 0 }),
+            wake: Condvar::new(),
+            done: Condvar::new(),
+            busy: Mutex::new(()),
+        }));
+        for i in 0..workers {
+            std::thread::Builder::new()
+                .name(format!("render-{i}"))
+                .spawn(move || p.worker())
+                .expect("could not start a render thread");
+        }
+        p
+    }
+
+    fn worker(&self) {
+        let mut seen = 0u64;
+        loop {
+            let job = {
+                let mut s = self.state.lock().unwrap();
+                while s.generation == seen {
+                    s = self.wake.wait(s).unwrap();
+                }
+                seen = s.generation;
+                s.job
+            };
+            if let Some(Job(f)) = job {
+                // `run` keeps the closure alive until every worker reports back
+                unsafe { (*f)() };
+            }
+            let mut s = self.state.lock().unwrap();
+            s.running -= 1;
+            if s.running == 0 {
+                self.done.notify_one();
+            }
+        }
+    }
+
+    /// Threads that run a job, counting the caller.
+    pub fn threads(&self) -> usize {
+        self.workers + 1
+    }
+
+    /// Run `f` on every pool thread and on the caller, and return when all
+    /// of them have finished. `f` usually pulls work items from a shared
+    /// counter until none are left.
+    pub fn run(&self, f: &(dyn Fn() + Sync)) {
+        if self.workers == 0 {
+            f();
+            return;
+        }
+        let Ok(_one) = self.busy.try_lock() else {
+            // a job started from inside a job: run it here
+            f();
+            return;
+        };
+        // erase the lifetime: the wait below outlives every use
+        let job: *const (dyn Fn() + Sync + 'static) = unsafe { std::mem::transmute(f as *const (dyn Fn() + Sync)) };
+        {
+            let mut s = self.state.lock().unwrap();
+            s.job = Some(Job(job));
+            s.running = self.workers;
+            s.generation += 1;
+            self.wake.notify_all();
+        }
+        f();
+        let mut s = self.state.lock().unwrap();
+        while s.running > 0 {
+            s = self.done.wait(s).unwrap();
+        }
+        s.job = None;
+    }
+}
+
+/// The render pool: GCCS_RENDER_THREADS threads, else one per CPU (max 16).
+pub fn pool() -> &'static Pool {
+    static P: OnceLock<&'static Pool> = OnceLock::new();
+    P.get_or_init(|| Pool::start(super::render_threads() - 1))
+}
+
+/// A pool of an exact size, for tests and the band-equality check.
+pub fn with_threads(n: usize) -> &'static Pool {
+    static SMALL: OnceLock<Mutex<Vec<(usize, &'static Pool)>>> = OnceLock::new();
+    if n == super::render_threads() {
+        return pool();
+    }
+    let mut v = SMALL.get_or_init(Default::default).lock().unwrap();
+    if let Some(&(_, p)) = v.iter().find(|(k, _)| *k == n) {
+        return p;
+    }
+    let p = Pool::start(n.max(1) - 1);
+    v.push((n, p));
+    p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn every_item_runs_once() {
+        let p = Pool::start(3);
+        for _ in 0..200 {
+            let next = AtomicUsize::new(0);
+            let sum = AtomicUsize::new(0);
+            p.run(&|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= 100 {
+                    break;
+                }
+                sum.fetch_add(i, Ordering::Relaxed);
+            });
+            assert_eq!(sum.load(Ordering::Relaxed), 4950);
+        }
+    }
+}

@@ -16,6 +16,7 @@ mod loader;
 mod log;
 mod object;
 mod props;
+mod render;
 mod swfdata;
 mod vm;
 
@@ -251,6 +252,32 @@ fn main() {
         let mut out = String::new();
         flash::display::dump_tree(flash::display::player().stage, 0, &mut out);
         print!("{out}");
+    }
+    if let Some(path) = &opts.screenshot {
+        let lib = swfdata::lib();
+        let k = opts.scale.clamp(0.25, 8.0);
+        let (w, h) = ((lib.stage_w * k).round() as i32, (lib.stage_h * k).round() as i32);
+        // GCCS_RENDER_REPEAT=N renders N times, for timing
+        let n: u32 = std::env::var("GCCS_RENDER_REPEAT").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+        render::stats::reset();
+        let t0 = std::time::Instant::now();
+        let mut px = Vec::new();
+        for _ in 0..n {
+            px = render::render_stage(k, w, h);
+        }
+        eprintln!("rendered {w}x{h} in {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0 / n as f64);
+        render::stats::report(n);
+        if std::env::var_os("GCCS_RENDER_VERIFY").is_some() {
+            let one = render::render_stage_with(k, w, h, 1);
+            let diff = one.iter().zip(&px).filter(|(a, b)| a != b).count();
+            eprintln!("1 thread vs {}: {diff} pixels differ", render::render_threads());
+            for (i, (a, b)) in one.iter().zip(&px).enumerate().filter(|(_, (a, b))| a != b).take(5) {
+                eprintln!("  at ({}, {}): {a:08x} vs {b:08x}", i as i32 % w, i as i32 / w);
+            }
+        }
+        if let Err(e) = std::fs::write(path, render::png::encode(&px, w as u32, h as u32)) {
+            eprintln!("could not write {}: {e}", path.display());
+        }
     }
     let n = vm().missing.len();
     if n > 0 {

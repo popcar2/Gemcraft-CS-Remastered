@@ -44,6 +44,8 @@ pub struct GraphicsData {
     pub pen: (f64, f64),
     stroke_half: f64,
     pub version: u64,
+    /// geometry built for the renderer, and the version it was built from
+    pub geom: Option<(u64, std::sync::Arc<crate::render::shape::Geom>)>,
 }
 
 impl NativeData for GraphicsData {
@@ -108,7 +110,7 @@ fn gd(t: Val) -> RF<&'static mut GraphicsData> {
 }
 
 pub fn new_graphics(owner: Val) -> Val {
-    let g = GraphicsData { owner, cmds: Vec::new(), bounds: Rect::EMPTY, pen: (0.0, 0.0), stroke_half: 0.0, version: 0 };
+    let g = GraphicsData { owner, cmds: Vec::new(), bounds: Rect::EMPTY, pen: (0.0, 0.0), stroke_half: 0.0, version: 0, geom: None };
     Val::obj(vm().alloc(cls().graphics, ObjKind::Native(Box::new(g))))
 }
 
