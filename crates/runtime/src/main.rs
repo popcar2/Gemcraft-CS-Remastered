@@ -240,6 +240,9 @@ fn main() {
         }
         return;
     }
+    // the output scale decides the resolution of high-resolution bitmap
+    // copies, so it is set before the game runs
+    render::set_output(opts.scale_mode, opts.scale.clamp(0.25, 8.0));
     if let Err(e) = boot(&game) {
         eprintln!("error: {e}");
         std::process::exit(1);
@@ -263,12 +266,16 @@ fn main() {
         let t0 = std::time::Instant::now();
         let mut px = Vec::new();
         for _ in 0..n {
-            px = render::render_stage(k, w, h);
+            px = render::render_frame(w, h);
         }
         eprintln!("rendered {w}x{h} in {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0 / n as f64);
         render::stats::report(n);
+        if render::stats::on() {
+            let (c, b) = flash::bitmapdata::hi_usage();
+            eprintln!("  {c} high-resolution bitmap copies, {:.1} MiB", b as f64 / (1 << 20) as f64);
+        }
         if std::env::var_os("GCCS_RENDER_VERIFY").is_some() {
-            let one = render::render_stage_with(k, w, h, 1);
+            let one = render::render_frame_with(w, h, 1);
             let diff = one.iter().zip(&px).filter(|(a, b)| a != b).count();
             eprintln!("1 thread vs {}: {diff} pixels differ", render::render_threads());
             for (i, (a, b)) in one.iter().zip(&px).enumerate().filter(|(_, (a, b))| a != b).take(5) {

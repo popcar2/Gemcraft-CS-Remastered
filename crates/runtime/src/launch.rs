@@ -33,6 +33,8 @@ pub struct Options {
     pub screenshot: Option<PathBuf>,
     /// output scale for the screenshot (1 = the game's own 1088x612)
     pub scale: f64,
+    /// native resolution rendering, or Flash's own pixels enlarged
+    pub scale_mode: crate::render::ScaleMode,
 }
 
 pub struct Game {
@@ -58,6 +60,7 @@ pub fn parse_args() -> Result<Options, String> {
         dump_tree: false,
         screenshot: None,
         scale: 1.0,
+        scale_mode: crate::render::ScaleMode::Native,
     };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
@@ -69,6 +72,13 @@ pub fn parse_args() -> Result<Options, String> {
             "--dump-tree" => o.dump_tree = true,
             "--screenshot" => o.screenshot = Some(it.next().ok_or("--screenshot needs a path")?.into()),
             "--scale" => o.scale = it.next().ok_or("--scale needs a number")?.parse().map_err(|_| "bad --scale")?,
+            "--scale-mode" => {
+                o.scale_mode = match it.next().as_deref() {
+                    Some("native") => crate::render::ScaleMode::Native,
+                    Some("exact") => crate::render::ScaleMode::Exact,
+                    _ => return Err("--scale-mode needs native or exact".into()),
+                }
+            }
             "--frames" => o.frames = it.next().ok_or("--frames needs a number")?.parse().map_err(|_| "bad --frames")?,
             "--module-out" => o.module_out = Some(it.next().ok_or("--module-out needs a path")?.into()),
             "--threads" => {
@@ -88,6 +98,9 @@ pub fn parse_args() -> Result<Options, String> {
                      --dump-tree       print the display list at the end of the run\n  \
                      --screenshot F    save the stage as a PNG at the end of the run\n  \
                      --scale K         screenshot scale (default 1)\n  \
+                     --scale-mode M    native: draw vectors, text and the game's own bitmaps\n                    \
+                     at the output resolution (default); exact: draw Flash's\n                    \
+                     pixels at 1088x612 and enlarge them\n  \
                      --threads N       translation threads (default: all cores)"
                 );
                 std::process::exit(0);

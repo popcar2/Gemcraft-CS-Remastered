@@ -3,6 +3,14 @@
 //! Pixels are kept premultiplied (0xAARRGGBB), as Flash keeps them, so the
 //! values the game reads back go through the same rounding. Library bitmaps
 //! are decoded on first use.
+//!
+//! High resolution: when the output is larger than the stage, a bitmap the
+//! game draws vectors or text into also gets a copy at S times its size
+//! (`Hi`), used only for display. The logical pixels stay exactly what
+//! Flash computes, and every read goes to them. Operations keep the copy in
+//! step: drawing, fills, copies and filters work on it at full resolution;
+//! anything else rewrites the changed area from the logical pixels, or
+//! drops the copy.
 
 use std::io::Read;
 
@@ -24,6 +32,95 @@ pub struct BmpData {
     pub locked: bool,
     /// bumped on every change (render caches compare it)
     pub version: u64,
+    /// the high-resolution copy, if any
+    pub hi: Option<Box<Hi>>,
+}
+
+/// A copy of a bitmap's pixels at a higher resolution, for display.
+pub struct Hi {
+    pub w: u32,
+    pub h: u32,
+    /// copy pixels per logical pixel, across and down
+    pub sx: f64,
+    pub sy: f64,
+    pub px: Vec<u32>,
+}
+
+/// Memory held by all copies.
+static HI_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Memory all copies may hold: GCCS_hi_budget()_MB, else 768 MiB.
+fn hi_budget() -> usize {
+    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("GCCS_hi_budget()_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(768) << 20)
+}
+/// largest copy, in pixels
+const HI_MAX_PX: u64 = 1 << 24;
+
+/// (copies alive, bytes they hold), for GCCS_RENDER_STATS.
+pub fn hi_usage() -> (usize, usize) {
+    (HI_COUNT.load(std::sync::atomic::Ordering::Relaxed), HI_BYTES.load(std::sync::atomic::Ordering::Relaxed))
+}
+static HI_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl Drop for Hi {
+    fn drop(&mut self) {
+        HI_BYTES.fetch_sub(self.px.len() * 4, std::sync::atomic::Ordering::Relaxed);
+        HI_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Hi {
+    /// Copy columns (or rows) covering logical columns x0..x1 at scale s,
+    /// within 0..n: copy pixel i lies in logical pixel floor((i + 0.5) / s).
+    pub fn span(x0: i32, x1: i32, s: f64, n: u32) -> (i32, i32) {
+        let f = |x: i32| ((x as f64 * s - 0.5).ceil()).clamp(0.0, n as f64) as i32;
+        (f(x0), f(x1))
+    }
+
+    /// The logical pixel holding copy pixel i.
+    #[inline]
+    pub fn logical(i: i32, s: f64) -> i32 {
+        ((i as f64 + 0.5) / s).floor() as i32
+    }
+
+    /// The copy's pixels covering a logical rectangle: (x0, y0, x1, y1).
+    pub fn rect(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> (i32, i32, i32, i32) {
+        let (a, c) = Hi::span(x0, x1, self.sx, self.w);
+        let (b, d) = Hi::span(y0, y1, self.sy, self.h);
+        (a, b, c, d)
+    }
+}
+
+/// Reads a bitmap at logical positions, from its copy if it has one.
+pub struct Sampler<'a> {
+    px: &'a [u32],
+    w: u32,
+    h: u32,
+    sx: f64,
+    sy: f64,
+    /// logical size
+    lw: i32,
+    lh: i32,
+}
+
+impl Sampler<'_> {
+    /// Column of the pixel at logical x, if inside.
+    #[inline]
+    pub fn col(&self, x: f64) -> Option<u32> {
+        (x >= 0.0 && x < self.lw as f64).then(|| ((x * self.sx) as u32).min(self.w - 1))
+    }
+
+    #[inline]
+    pub fn row(&self, y: f64) -> Option<u32> {
+        (y >= 0.0 && y < self.lh as f64).then(|| ((y * self.sy) as u32).min(self.h - 1))
+    }
+
+    #[inline]
+    pub fn get(&self, col: u32, row: u32) -> u32 {
+        self.px[(row * self.w + col) as usize]
+    }
+
 }
 
 impl NativeData for BmpData {
@@ -33,7 +130,7 @@ impl NativeData for BmpData {
 impl BmpData {
     pub fn new(w: u32, h: u32, transparent: bool, fill: u32) -> BmpData {
         let c = premul(if transparent { fill } else { fill | 0xFF00_0000 });
-        BmpData { w, h, transparent, px: vec![c; (w * h) as usize], pending: None, disposed: false, locked: false, version: 0 }
+        BmpData { w, h, transparent, px: vec![c; (w * h) as usize], pending: None, disposed: false, locked: false, version: 0, hi: None }
     }
 
     /// The pixels, decoding a library bitmap on first access.
@@ -55,8 +152,78 @@ impl BmpData {
         &self.px
     }
 
+    /// After a change the high-resolution copy does not know about: the
+    /// copy is dropped.
     pub fn touch(&mut self) {
         self.version = self.version.wrapping_add(1);
+        self.hi = None;
+    }
+
+    /// After a change to a logical rectangle (x0, y0, x1, y1): the copy's
+    /// pixels there are taken from the logical ones.
+    pub fn touch_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
+        self.version = self.version.wrapping_add(1);
+        self.resync(x0, y0, x1, y1);
+    }
+
+    /// After a change already made to the copy as well.
+    pub fn touch_hi(&mut self) {
+        self.version = self.version.wrapping_add(1);
+    }
+
+    fn resync(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
+        let lw = self.w as usize;
+        let Some(hi) = self.hi.as_deref_mut() else { return };
+        let (i0, j0, i1, j1) = hi.rect(x0.max(0), y0.max(0), x1.min(self.w as i32), y1.min(self.h as i32));
+        let xs: Vec<usize> = (i0..i1).map(|i| (Hi::logical(i, hi.sx).clamp(0, self.w as i32 - 1)) as usize).collect();
+        for j in j0..j1 {
+            let ly = Hi::logical(j, hi.sy).clamp(0, self.h as i32 - 1) as usize;
+            let src = &self.px[ly * lw..][..lw];
+            let dst = &mut hi.px[(j as u32 * hi.w) as usize..][..hi.w as usize];
+            for (d, &x) in dst[i0 as usize..i1 as usize].iter_mut().zip(&xs) {
+                *d = src[x];
+            }
+        }
+    }
+
+    /// Make sure the bitmap has a high-resolution copy, if the output scale
+    /// asks for one and memory allows. True if it has one.
+    pub fn want_hi(&mut self) -> bool {
+        if self.hi.is_some() {
+            return true;
+        }
+        let s = crate::render::backing_scale();
+        if s <= 1.0 || self.w == 0 || self.h == 0 {
+            return false;
+        }
+        // a bitmap larger than the stage already has more pixels than it
+        // shows (maps drawn scaled down)
+        let l = lib();
+        if self.w as f64 * self.h as f64 > l.stage_w * l.stage_h {
+            return false;
+        }
+        let (w, h) = ((self.w as f64 * s).round().max(1.0) as u32, (self.h as f64 * s).round().max(1.0) as u32);
+        let n = w as u64 * h as u64;
+        let bytes = n as usize * 4;
+        if n > HI_MAX_PX || HI_BYTES.load(std::sync::atomic::Ordering::Relaxed) + bytes > hi_budget() {
+            return false;
+        }
+        HI_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        HI_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.pixels();
+        self.hi = Some(Box::new(Hi { w, h, sx: w as f64 / self.w as f64, sy: h as f64 / self.h as f64, px: vec![0; n as usize] }));
+        self.resync(0, 0, self.w as i32, self.h as i32);
+        true
+    }
+
+    /// Reads this bitmap at logical positions (from its copy if any).
+    pub fn sampler(&mut self) -> Sampler<'_> {
+        let (lw, lh) = (self.w as i32, self.h as i32);
+        self.pixels();
+        match self.hi.as_deref() {
+            Some(hi) => Sampler { px: &hi.px, w: hi.w, h: hi.h, sx: hi.sx, sy: hi.sy, lw, lh },
+            None => Sampler { px: &self.px, w: self.w, h: self.h, sx: 1.0, sy: 1.0, lw, lh },
+        }
     }
 
     #[inline]
@@ -429,8 +596,87 @@ fn copy_pixels(t: Val, a: &[Val]) -> R {
             dst.put(px, py, if dst_transparent { out } else { out | 0xFF00_0000 });
         }
     }
-    dst.touch();
+    let src_hi = src.hi.is_some();
+    if dst.hi.is_some() || (src_hi && dst.want_hi()) {
+        let alpha = if alpha_v.is_nullish() { None } else { Some((alpha_v, ax, ay)) };
+        copy_pixels_hi(t, src_v, alpha, (sx, sy, sw, sh), (dx, dy), merge && (src_transparent || alpha.is_some()))?;
+    }
+    dst.touch_hi();
     Ok(Val::UNDEF)
+}
+
+/// Columns of a source sampler for each copy column i0..i1 of a
+/// destination at scale s, the source being offset by `off` logical pixels.
+fn sample_cols(n0: i32, n1: i32, s: f64, off: f64, f: impl Fn(f64) -> Option<u32>) -> Vec<Option<u32>> {
+    (n0..n1).map(|i| f((i as f64 + 0.5) / s + off)).collect()
+}
+
+/// copyPixels on the high-resolution copy of `t` (which has one).
+fn copy_pixels_hi(t: Val, src_v: Val, alpha: Option<(Val, i32, i32)>, (sx, sy, sw, sh): (i32, i32, i32, i32), (dx, dy): (i32, i32), blend: bool) -> RF<()> {
+    let dst = bmp(t)?;
+    let transparent = dst.transparent;
+    let hi = dst.hi.as_deref().unwrap();
+    let (hsx, hsy) = (hi.sx, hi.sy);
+    let (i0, j0, i1, j1) = hi.rect(dx, dy, dx + sw, dy + sh);
+    if i0 >= i1 || j0 >= j1 {
+        return Ok(());
+    }
+    // gather first: the source may be this bitmap
+    let n = ((i1 - i0) * (j1 - j0)) as usize;
+    let mut buf: Vec<u32> = Vec::with_capacity(n);
+    let mut ok: Vec<bool> = Vec::with_capacity(n);
+    {
+        let src = bmp(src_v)?.sampler();
+        let cols = sample_cols(i0, i1, hsx, (sx - dx) as f64, |x| src.col(x));
+        let rows = sample_cols(j0, j1, hsy, (sy - dy) as f64, |y| src.row(y));
+        for r in &rows {
+            for c in &cols {
+                match (r, c) {
+                    (Some(r), Some(c)) => {
+                        buf.push(src.get(*c, *r));
+                        ok.push(true);
+                    }
+                    _ => {
+                        buf.push(0);
+                        ok.push(false);
+                    }
+                }
+            }
+        }
+    }
+    if let Some((av, ax, ay)) = alpha {
+        let a = bmp(av)?.sampler();
+        let cols = sample_cols(i0, i1, hsx, (ax - dx) as f64, |x| a.col(x));
+        let rows = sample_cols(j0, j1, hsy, (ay - dy) as f64, |y| a.row(y));
+        let mut k = 0;
+        for r in &rows {
+            for c in &cols {
+                let m = match (r, c) {
+                    (Some(r), Some(c)) => a.get(*c, *r) >> 24,
+                    _ => 0,
+                };
+                let f = |v: u32| (v * m + 127) / 255;
+                let c = buf[k];
+                buf[k] = (f(c >> 24) << 24) | (f((c >> 16) & 0xFF) << 16) | (f((c >> 8) & 0xFF) << 8) | f(c & 0xFF);
+                k += 1;
+            }
+        }
+    }
+    let hi = dst.hi.as_deref_mut().unwrap();
+    let w = (i1 - i0) as usize;
+    for j in j0..j1 {
+        let row = &mut hi.px[(j as u32 * hi.w) as usize..][i0 as usize..i1 as usize];
+        let k0 = (j - j0) as usize * w;
+        for (i, d) in row.iter_mut().enumerate() {
+            if !ok[k0 + i] {
+                continue;
+            }
+            let c = buf[k0 + i];
+            let out = if blend { blend_over(*d, c) } else { c };
+            *d = if transparent { out } else { out | 0xFF00_0000 };
+        }
+    }
+    Ok(())
 }
 
 fn color_bounds(t: Val, a: &[Val]) -> R {
@@ -464,21 +710,33 @@ fn color_transform(t: Val, a: &[Val]) -> R {
     let b = bmp(t)?;
     let (x0, y0, x1, y1) = b.clip(x, y, w, h);
     let transparent = b.transparent;
+    let xf = |p: u32| {
+        let c = unmul(p);
+        let ch = |s: u32, i: usize| -> u32 {
+            let v = ((c >> s) & 0xFF) as f64 * ct.mul[i] + ct.add[i];
+            (v.clamp(0.0, 255.0) as u32) << s
+        };
+        let mut n = ch(16, 0) | ch(8, 1) | ch(0, 2) | ch(24, 3);
+        if !transparent {
+            n |= 0xFF00_0000;
+        }
+        premul(n)
+    };
     for py in y0..y1 {
         for px in x0..x1 {
-            let c = unmul(b.get(px, py).unwrap());
-            let ch = |s: u32, i: usize| -> u32 {
-                let v = ((c >> s) & 0xFF) as f64 * ct.mul[i] + ct.add[i];
-                (v.clamp(0.0, 255.0) as u32) << s
-            };
-            let mut n = ch(16, 0) | ch(8, 1) | ch(0, 2) | ch(24, 3);
-            if !transparent {
-                n |= 0xFF00_0000;
-            }
-            b.put(px, py, premul(n));
+            let c = b.get(px, py).unwrap();
+            b.put(px, py, xf(c));
         }
     }
-    b.touch();
+    if let Some(hi) = b.hi.as_deref_mut() {
+        let (i0, j0, i1, j1) = hi.rect(x0, y0, x1, y1);
+        for j in j0..j1 {
+            for p in &mut hi.px[(j as u32 * hi.w) as usize..][i0 as usize..i1 as usize] {
+                *p = xf(*p);
+            }
+        }
+    }
+    b.touch_hi();
     Ok(Val::UNDEF)
 }
 
@@ -526,7 +784,7 @@ fn copy_channel(t: Val, a: &[Val]) -> R {
             }
         }
     }
-    dst.touch();
+    dst.touch_rect(dx as i32, dy as i32, dx as i32 + sw, dy as i32 + sh as i32);
     Ok(Val::UNDEF)
 }
 
@@ -554,13 +812,33 @@ fn draw(t: Val, a: &[Val]) -> R {
         None => IRect::wh(w, h),
     };
     let px = dst.data();
-    crate::render::draw_into(px, w, h, source, &matrix, &cx, mode, clip, smoothing);
+    crate::render::draw_into(px, w, h, source, &matrix, &cx, mode, clip, smoothing, 1.0, false);
     if !transparent {
         for p in px.iter_mut() {
             *p |= 0xFF00_0000;
         }
     }
-    dst.touch();
+    // vectors and text, or a bitmap with a copy of its own, are drawn into
+    // this bitmap's copy at full resolution
+    let crisp = crate::render::gains_resolution(source);
+    if std::env::var_os("GCCS_TRACE_HI").is_some() && crisp && dst.hi.is_none() {
+        let what = source.as_obj().map(|o| o.class().full_name.to_string()).unwrap_or_default();
+        eprintln!("[hi] draw {what} into {}x{} at {:?}", w, h, (matrix.a, matrix.d, matrix.tx, matrix.ty));
+    }
+    if dst.hi.is_some() || (crisp && dst.want_hi()) {
+        let hi = dst.hi.as_deref_mut().unwrap();
+        let hm = geom::Mat { a: hi.sx, d: hi.sy, ..geom::Mat::IDENTITY }.mul(&matrix);
+        let (x0, y0, x1, y1) = hi.rect(clip.x0, clip.y0, clip.x1, clip.y1);
+        let hclip = IRect { x0, y0, x1, y1 };
+        let scale = hi.sx.min(hi.sy);
+        crate::render::draw_into(&mut hi.px, hi.w as i32, hi.h as i32, source, &hm, &cx, mode, hclip, smoothing, scale, true);
+        if !transparent {
+            for p in hi.px.iter_mut() {
+                *p |= 0xFF00_0000;
+            }
+        }
+    }
+    dst.touch_hi();
     Ok(Val::UNDEF)
 }
 
@@ -597,6 +875,7 @@ fn apply_filter(t: Val, a: &[Val]) -> R {
         }
     }
     crate::render::filters::apply(&f, &mut layer, lw as usize, lh as usize);
+    let src_hi = src.hi.is_some();
     let dst = bmp(t)?;
     let opaque = !dst.transparent;
     let (ox, oy) = (dx as i32 - ml, dy as i32 - mt);
@@ -606,8 +885,57 @@ fn apply_filter(t: Val, a: &[Val]) -> R {
             dst.put(ox + x, oy + y, if opaque { c | 0xFF00_0000 } else { c });
         }
     }
-    dst.touch();
+    if dst.hi.is_some() || (src_hi && dst.want_hi()) {
+        apply_filter_hi(t, src_v, &f, (sx, sy, sw, sh), (dx as i32, dy as i32), (ox, oy, lw, lh))?;
+    }
+    dst.touch_hi();
     Ok(Val::UNDEF)
+}
+
+/// applyFilter on the high-resolution copy of `t` (which has one): the
+/// layer (ox, oy, lw, lh) in logical pixels is built at the copy's
+/// resolution and filtered with the filter scaled to it.
+fn apply_filter_hi(t: Val, src_v: Val, f: &Filter, (sx, sy, sw, sh): (i32, i32, i32, i32), (dx, dy): (i32, i32), (ox, oy, lw, lh): (i32, i32, i32, i32)) -> RF<()> {
+    let dst = bmp(t)?;
+    let opaque = !dst.transparent;
+    let (hsx, hsy, hw, hh) = {
+        let hi = dst.hi.as_deref().unwrap();
+        (hi.sx, hi.sy, hi.w as i32, hi.h as i32)
+    };
+    // the layer, unclipped, so the filter sees the same surroundings
+    let c = |x: i32, s: f64| (x as f64 * s - 0.5).ceil() as i32;
+    let (i0, j0, i1, j1) = (c(ox, hsx), c(oy, hsy), c(ox + lw, hsx), c(oy + lh, hsy));
+    let (w, h) = (i1 - i0, j1 - j0);
+    if w <= 0 || h <= 0 || (w as i64) * (h as i64) > 64 * 1024 * 1024 {
+        return Ok(());
+    }
+    let mut layer = vec![0u32; (w * h) as usize];
+    {
+        let src = bmp(src_v)?.sampler();
+        // inside the source rectangle only
+        let inside = |v: f64, lo: i32, n: i32| v >= lo as f64 && v < (lo + n) as f64;
+        let cols = sample_cols(i0, i1, hsx, (sx - dx) as f64, |x| if inside(x, sx, sw) { src.col(x) } else { None });
+        let rows = sample_cols(j0, j1, hsy, (sy - dy) as f64, |y| if inside(y, sy, sh) { src.row(y) } else { None });
+        for (r, row) in rows.iter().zip(layer.chunks_mut(w as usize)) {
+            let Some(r) = r else { continue };
+            for (c, p) in cols.iter().zip(row) {
+                if let Some(c) = c {
+                    *p = src.get(*c, *r);
+                }
+            }
+        }
+    }
+    crate::render::filters::apply(&f.scaled(hsx, hsy), &mut layer, w as usize, h as usize);
+    let hi = dst.hi.as_deref_mut().unwrap();
+    for j in j0.max(0)..j1.min(hh) {
+        let src = &layer[((j - j0) * w) as usize..][..w as usize];
+        let row = &mut hi.px[(j * hw) as usize..][..hw as usize];
+        for i in i0.max(0)..i1.min(hw) {
+            let c = src[(i - i0) as usize];
+            row[i as usize] = if opaque { c | 0xFF00_0000 } else { c };
+        }
+    }
+    Ok(())
 }
 
 fn generate_filter_rect(_t: Val, a: &[Val]) -> R {
@@ -648,7 +976,7 @@ pub fn install(c: &mut Classes) {
         if let Some(old) = b.get(x, y) {
             let alpha = unmul(old) & 0xFF00_0000;
             b.put(x, y, premul(alpha | c));
-            b.touch();
+            b.touch_rect(x, y, x + 1, y + 1);
         }
         Ok(Val::UNDEF)
     });
@@ -660,7 +988,7 @@ pub fn install(c: &mut Classes) {
             c |= 0xFF00_0000;
         }
         b.put(x, y, premul(c));
-        b.touch();
+        b.touch_rect(x, y, x + 1, y + 1);
         Ok(Val::UNDEF)
     });
     method(b, "fillRect", |t, a| {
@@ -678,7 +1006,7 @@ pub fn install(c: &mut Classes) {
             let row = (py as u32 * bw) as usize;
             px[row + x0 as usize..row + x1 as usize].fill(c);
         }
-        b.touch();
+        b.touch_rect(x0, y0, x1, y1);
         Ok(Val::UNDEF)
     });
     method(b, "copyPixels", copy_pixels);
@@ -698,6 +1026,28 @@ pub fn install(c: &mut Classes) {
                 }
             }
         }
+        // the copy scrolls with it when the shift is whole copy pixels
+        if let Some(hi) = b.hi.as_deref_mut() {
+            let (hx, hy) = (dx as f64 * hi.sx, dy as f64 * hi.sy);
+            if (hx - hx.round()).abs() < 1e-6 && (hy - hy.round()).abs() < 1e-6 {
+                let (hx, hy, w, h) = (hx.round() as i64, hy.round() as i64, hi.w as i64, hi.h as i64);
+                let old = hi.px.clone();
+                for y in 0..h {
+                    let sy = y - hy;
+                    if sy < 0 || sy >= h {
+                        continue;
+                    }
+                    for x in 0..w {
+                        let sx = x - hx;
+                        if sx >= 0 && sx < w {
+                            hi.px[(y * w + x) as usize] = old[(sy * w + sx) as usize];
+                        }
+                    }
+                }
+                b.touch_hi();
+                return Ok(Val::UNDEF);
+            }
+        }
         b.touch();
         Ok(Val::UNDEF)
     });
@@ -714,14 +1064,16 @@ pub fn install(c: &mut Classes) {
             return Ok(Val::UNDEF);
         }
         let mut stack = vec![(x, y)];
+        let (mut x0, mut y0, mut x1, mut y1) = (x, y, x, y);
         while let Some((px, py)) = stack.pop() {
             if b.get(px, py) != Some(target) {
                 continue;
             }
             b.put(px, py, c);
+            (x0, y0, x1, y1) = (x0.min(px), y0.min(py), x1.max(px), y1.max(py));
             stack.extend([(px + 1, py), (px - 1, py), (px, py + 1), (px, py - 1)]);
         }
-        b.touch();
+        b.touch_rect(x0, y0, x1 + 1, y1 + 1);
         Ok(Val::UNDEF)
     });
     method(b, "clone", |t, _| {
@@ -734,12 +1086,21 @@ pub fn install(c: &mut Classes) {
         } else {
             n.px = src.px.clone();
         }
+        if let Some(hi) = src.hi.as_deref() {
+            let bytes = hi.px.len() * 4;
+            if HI_BYTES.load(std::sync::atomic::Ordering::Relaxed) + bytes <= hi_budget() {
+                HI_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                HI_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                n.hi = Some(Box::new(Hi { w: hi.w, h: hi.h, sx: hi.sx, sy: hi.sy, px: hi.px.clone() }));
+            }
+        }
         Ok(Val::obj(vm().alloc(cls().bitmap_data, ObjKind::Native(Box::new(n)))))
     });
     method(b, "dispose", |t, _| {
         let o = this_obj(t)?;
         if let Some(b) = o.native_mut::<BmpData>() {
             b.px = Vec::new();
+            b.hi = None;
             b.pending = None;
             b.w = 0;
             b.h = 0;
@@ -754,7 +1115,7 @@ pub fn install(c: &mut Classes) {
     method(b, "unlock", |t, _| {
         let b = bmp(t)?;
         b.locked = false;
-        b.touch();
+        b.touch_hi();
         Ok(Val::UNDEF)
     });
     method(b, "getPixels", |t, a| {

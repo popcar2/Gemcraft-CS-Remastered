@@ -327,7 +327,7 @@ fn threshold(t: Val, a: &[Val]) -> R {
             }
         }
     }
-    dst.touch();
+    dst.touch_rect(dx as i32, dy as i32, dx as i32 + sw, dy as i32 + sh);
     Ok(Val::uint(n))
 }
 
@@ -361,7 +361,7 @@ fn merge(t: Val, a: &[Val]) -> R {
             dst.put(px, py, premul(out));
         }
     }
-    dst.touch();
+    dst.touch_rect(dx as i32, dy as i32, dx as i32 + sw, dy as i32 + sh);
     Ok(Val::UNDEF)
 }
 
@@ -412,7 +412,7 @@ fn palette_map(t: Val, a: &[Val]) -> R {
             dst.put(px, py, premul(out));
         }
     }
-    dst.touch();
+    dst.touch_rect(dx as i32, dy as i32, dx as i32 + sw, dy as i32 + sh);
     Ok(Val::UNDEF)
 }
 

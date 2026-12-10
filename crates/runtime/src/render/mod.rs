@@ -117,6 +117,9 @@ pub struct Renderer {
     pub scale: f64,
     /// drawing a mask: every paint is opaque white
     mask_mode: bool,
+    /// the target is for display only: bitmaps may be drawn from their
+    /// high-resolution copies
+    pub hires: bool,
 }
 
 impl Renderer {
@@ -129,6 +132,7 @@ impl Renderer {
             stage_to_target,
             scale,
             mask_mode: false,
+            hires: false,
         }
     }
 
@@ -158,14 +162,15 @@ impl Renderer {
                 spread: g.spread,
             },
             FillSpec::Bitmap { src, matrix, repeat, smooth } => {
-                let (px, w, h) = bitmap_pixels(src)?;
+                let (px, w, h, k) = bitmap_pixels(src, self.hires)?;
                 let px = if px.as_ptr() == target {
                     *keep = px.to_vec();
                     &keep[..]
                 } else {
                     px
                 };
-                Paint::Bitmap { bits: Bits { px, w, h }, inv: m.mul(matrix).invert(), repeat: *repeat, smooth: *smooth, cx: *cx }
+                let inv = m.mul(matrix).mul(&Mat { a: 1.0 / k.0, d: 1.0 / k.1, ..Mat::IDENTITY }).invert();
+                Paint::Bitmap { bits: Bits { px, w, h }, inv, repeat: *repeat, smooth: *smooth, cx: *cx }
             }
         })
     }
@@ -327,7 +332,11 @@ impl Renderer {
             self.fill_rect((0.0, 0.0, w as f64, h as f64), None, 0xFFFF_FFFF, m, cx, t);
             return;
         }
-        let px: &[u32] = b.px_ref();
+        let (px, w, h, m) = match (&b.hi, self.hires) {
+            (Some(hi), true) => (&hi.px[..], hi.w, hi.h, snap(m.mul(&Mat { a: 1.0 / hi.sx, d: 1.0 / hi.sy, ..Mat::IDENTITY }), hi.w, hi.h)),
+            _ => (b.px_ref(), w, h, *m),
+        };
+        let m = &m;
         let keep;
         let px = if px.as_ptr() == t.px.as_ptr() {
             keep = px.to_vec();
@@ -627,22 +636,42 @@ impl Renderer {
     }
 }
 
-/// Pixels of a fill's bitmap.
-fn bitmap_pixels(src: &BmpRef) -> Option<(&'static [u32], u32, u32)> {
+/// Pixels of a fill's bitmap, and how many of them span one logical pixel
+/// (more than one for a high-resolution copy, used when `hires`).
+type Pixels = (&'static [u32], u32, u32, (f64, f64));
+
+fn bitmap_pixels(src: &BmpRef, hires: bool) -> Option<Pixels> {
     match src {
         BmpRef::Symbol(id) => {
             let b = symbol_bits(*id)?;
-            Some((&b.2[..], b.0, b.1))
+            Some((&b.2[..], b.0, b.1, (1.0, 1.0)))
         }
         BmpRef::Data(v) => {
             let b = unsafe { &*bmp_ptr(*v)? };
+            if let (Some(hi), true) = (&b.hi, hires) {
+                let px: &'static [u32] = unsafe { &*(&hi.px[..] as *const [u32]) };
+                return Some((px, hi.w, hi.h, (hi.sx, hi.sy)));
+            }
             let px: &'static [u32] = unsafe { &*(b.px_ref() as *const [u32]) };
             if px.len() < (b.w * b.h) as usize {
                 return None;
             }
-            Some((px, b.w, b.h))
+            Some((px, b.w, b.h, (1.0, 1.0)))
         }
     }
+}
+
+/// A scale within half a pixel of 1 across the whole bitmap becomes 1, so a
+/// high-resolution copy shown at its own size is copied, not resampled.
+fn snap(mut m: Mat, w: u32, h: u32) -> Mat {
+    if m.b == 0.0 && m.c == 0.0 && (m.a - 1.0).abs() * (w as f64) < 0.5 && (m.d - 1.0).abs() * (h as f64) < 0.5 {
+        m.a = 1.0;
+        m.d = 1.0;
+        let near = |v: f64| if (v - v.round()).abs() < 1e-3 { v.round() } else { v };
+        m.tx = near(m.tx);
+        m.ty = near(m.ty);
+    }
+    m
 }
 
 /// Multiply a layer by a mask's alpha.
@@ -754,6 +783,37 @@ fn prepare_tree(o: *mut Obj, depth: u32) {
     }
 }
 
+/// Does drawing `v` (a display object or BitmapData) gain from a higher
+/// resolution: does it hold vector shapes, text, or bitmaps that have
+/// high-resolution copies of their own?
+pub fn gains_resolution(v: Val) -> bool {
+    if let Some(b) = bmp_ptr(v) {
+        return unsafe { (*b).hi.is_some() };
+    }
+    match v.as_obj() {
+        Some(o) => tree_gains(o, 0),
+        None => false,
+    }
+}
+
+fn tree_gains(o: *mut Obj, depth: u32) -> bool {
+    if o.is_null() || depth > 256 {
+        return false;
+    }
+    let Some(d) = try_disp(Val::obj(unsafe { &mut *o })) else { return false };
+    let own = match &d.kind {
+        DKind::Shape | DKind::Morph | DKind::StaticText | DKind::Text(_) => true,
+        DKind::Bitmap { data, .. } => gains_resolution(*data),
+        _ => false,
+    };
+    let graphics = d
+        .graphics
+        .as_obj()
+        .and_then(|g| g.native::<crate::flash::graphics::GraphicsData>())
+        .is_some_and(|g| !g.cmds.is_empty());
+    own || graphics || d.children.iter().any(|&c| disp(unsafe { &*c }).visible && tree_gains(c, depth + 1))
+}
+
 /// Raw pointers handed to band threads; the display tree is not touched by
 /// anything else while they run.
 struct Shared(*mut Obj);
@@ -766,30 +826,23 @@ impl Shared {
     }
 }
 
-/// Draw the whole stage at `scale` into a new w x h frame, in bands on
-/// several threads.
-pub fn render_stage(scale: f64, w: i32, h: i32) -> Vec<u32> {
-    render_stage_with(scale, w, h, render_threads())
-}
-
-pub fn render_stage_with(scale: f64, w: i32, h: i32, threads: usize) -> Vec<u32> {
-    let p = player();
-    prepare(p.stage);
-    let bg = 0xFF00_0000 | (p.background & 0xFF_FFFF);
-    let mut buf = vec![bg; (w * h) as usize];
-    let m = Mat { a: scale, b: 0.0, c: 0.0, d: scale, tx: 0.0, ty: 0.0 };
-    let stage = Shared(p.stage);
+/// Draw the rows of `clip` in bands on the render pool. `draw` gets a fresh
+/// renderer per thread and a target holding one band; results are the same
+/// for any number of threads.
+fn in_bands(px: &mut [u32], w: i32, clip: IRect, threads: usize, make: &(dyn Fn() -> Renderer + Sync), draw: &(dyn Fn(&mut Renderer, &mut Target) + Sync)) {
+    if clip.is_empty() {
+        return;
+    }
+    let h = clip.h();
     // more bands than threads balances uneven content
     let bands = (threads * 2).min(h.max(1) as usize).max(1);
     let rows = (h as usize).div_ceil(bands);
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let chunks: Vec<std::sync::Mutex<(i32, &mut [u32])>> = buf
-        .chunks_mut(rows * w as usize)
-        .enumerate()
-        .map(|(i, c)| std::sync::Mutex::new(((i * rows) as i32, c)))
-        .collect();
+    let body = &mut px[(clip.y0 * w) as usize..(clip.y1 * w) as usize];
+    let chunks: Vec<std::sync::Mutex<(i32, &mut [u32])>> =
+        body.chunks_mut(rows * w as usize).enumerate().map(|(i, c)| std::sync::Mutex::new((clip.y0 + (i * rows) as i32, c))).collect();
     let work = || {
-        let mut r = Renderer::new(m, scale);
+        let mut r = make();
         loop {
             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some(c) = chunks.get(i) else { break };
@@ -797,11 +850,40 @@ pub fn render_stage_with(scale: f64, w: i32, h: i32, threads: usize) -> Vec<u32>
             let (y0, ref mut px) = *g;
             let y1 = y0 + (px.len() / w as usize) as i32;
             let mut t = Target::band(px, w, y0, y1);
-            r.render_object(stage.get(), &m, &CxForm::IDENTITY, &mut t, Mode::Root);
+            t.clip = t.clip.intersect(&clip);
+            draw(&mut r, &mut t);
         }
     };
-    pool::with_threads(threads).run(&work);
-    drop(chunks);
+    if threads <= 1 {
+        work();
+    } else {
+        pool::with_threads(threads).run(&work);
+    }
+}
+
+/// Draw the whole stage at `scale` into a new w x h frame, in bands on
+/// several threads.
+pub fn render_stage(scale: f64, w: i32, h: i32) -> Vec<u32> {
+    render_stage_with((scale, scale), w, h, render_threads())
+}
+
+/// Draw the stage scaled by (kx, ky) into a new w x h frame.
+pub fn render_stage_with(k: (f64, f64), w: i32, h: i32, threads: usize) -> Vec<u32> {
+    let p = player();
+    prepare(p.stage);
+    let bg = 0xFF00_0000 | (p.background & 0xFF_FFFF);
+    let mut buf = vec![bg; (w * h) as usize];
+    let m = Mat { a: k.0, b: 0.0, c: 0.0, d: k.1, tx: 0.0, ty: 0.0 };
+    let stage = Shared(p.stage);
+    // GCCS_RENDER_LOGICAL=1 ignores high-resolution copies (for checks)
+    static LOGICAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let hires = !*LOGICAL.get_or_init(|| std::env::var_os("GCCS_RENDER_LOGICAL").is_some());
+    let make = || {
+        let mut r = Renderer::new(m, k.0.min(k.1));
+        r.hires = hires;
+        r
+    };
+    in_bands(&mut buf, w, IRect::wh(w, h), threads, &make, &|r, t| r.render_object(stage.get(), &m, &CxForm::IDENTITY, t, Mode::Root));
     buf
 }
 
@@ -817,49 +899,164 @@ pub fn render_threads() -> usize {
     })
 }
 
+// ------------------------------------------------------------------ output
+
+/// How the stage reaches the screen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScaleMode {
+    /// vectors, text and the bitmaps the game draws into are rendered at the
+    /// output resolution (the default)
+    Native,
+    /// Flash's own pixels: the stage is drawn at its logical size, then
+    /// enlarged with nearest-neighbour sampling
+    Exact,
+}
+
+struct Output {
+    mode: ScaleMode,
+    scale: f64,
+}
+
+static OUTPUT: std::sync::Mutex<Output> = std::sync::Mutex::new(Output { mode: ScaleMode::Native, scale: 1.0 });
+
+/// Set the scale mode and the expected stage-to-output scale. The scale
+/// decides the resolution of new high-resolution bitmap copies.
+pub fn set_output(mode: ScaleMode, scale: f64) {
+    *OUTPUT.lock().unwrap() = Output { mode, scale };
+}
+
+pub fn scale_mode() -> ScaleMode {
+    OUTPUT.lock().unwrap().mode
+}
+
+/// Resolution multiplier S for BitmapData copies the game draws vectors
+/// into: the output scale, at most 4; 1 (no copies) in exact mode or when
+/// GCCS_BACKING_SCALE=1. GCCS_BACKING_SCALE=k forces k.
+pub fn backing_scale() -> f64 {
+    static FORCED: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    let o = OUTPUT.lock().unwrap();
+    if o.mode == ScaleMode::Exact {
+        return 1.0;
+    }
+    let s = FORCED.get_or_init(|| std::env::var("GCCS_BACKING_SCALE").ok().and_then(|v| v.parse().ok())).unwrap_or(o.scale);
+    // below about 1.1x a copy would cost memory for no visible gain
+    if s < 1.1 {
+        1.0
+    } else {
+        s.min(4.0)
+    }
+}
+
+/// Draw a frame for an out_w x out_h output: the stage fitted inside it
+/// keeping its aspect ratio, centred, with black bars where it does not
+/// fill the output.
+pub fn render_frame(out_w: i32, out_h: i32) -> Vec<u32> {
+    render_frame_with(out_w, out_h, render_threads())
+}
+
+pub fn render_frame_with(out_w: i32, out_h: i32, threads: usize) -> Vec<u32> {
+    let l = lib();
+    let (sw, sh) = (l.stage_w, l.stage_h);
+    let fit = (out_w as f64 / sw).min(out_h as f64 / sh);
+    let (mut fw, mut fh) = (((sw * fit).round() as i32).min(out_w), ((sh * fit).round() as i32).min(out_h));
+    // within a pixel of the output's shape: fill it exactly
+    if out_w - fw <= 1 && out_h - fh <= 1 {
+        (fw, fh) = (out_w, out_h);
+    }
+    let frame = match scale_mode() {
+        ScaleMode::Native => render_stage_with((fw as f64 / sw, fh as f64 / sh), fw, fh, threads),
+        ScaleMode::Exact => {
+            let (lw, lh) = (sw.round() as i32, sh.round() as i32);
+            let one = render_stage_with((1.0, 1.0), lw, lh, threads);
+            scale_nearest(&one, lw, lh, fw, fh)
+        }
+    };
+    if (fw, fh) == (out_w, out_h) {
+        return frame;
+    }
+    let mut out = vec![0xFF00_0000u32; (out_w * out_h) as usize];
+    let (ox, oy) = ((out_w - fw) / 2, (out_h - fh) / 2);
+    for y in 0..fh {
+        let d = ((y + oy) * out_w + ox) as usize;
+        out[d..d + fw as usize].copy_from_slice(&frame[(y * fw) as usize..][..fw as usize]);
+    }
+    out
+}
+
+/// Enlarge (or shrink) a w x h image to dw x dh, nearest pixel.
+pub fn scale_nearest(src: &[u32], w: i32, h: i32, dw: i32, dh: i32) -> Vec<u32> {
+    if (w, h) == (dw, dh) {
+        return src.to_vec();
+    }
+    let xs: Vec<usize> = (0..dw).map(|x| ((x as i64 * w as i64) / dw as i64) as usize).collect();
+    let mut out = Vec::with_capacity((dw * dh) as usize);
+    for y in 0..dh {
+        let row = &src[((y as i64 * h as i64 / dh as i64) as usize) * w as usize..][..w as usize];
+        out.extend(xs.iter().map(|&x| row[x]));
+    }
+    out
+}
+
+/// Threads for BitmapData.draw into large bitmaps (GCCS_DRAW_THREADS, else
+/// the render threads).
+fn draw_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("GCCS_DRAW_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(render_threads).max(1))
+}
+
 /// BitmapData.draw: draw `source` (a display object or BitmapData) into
-/// `dst` pixels.
+/// `dst` pixels. `scale` is the target's resolution multiplier (filter
+/// sizes, hairlines); `hires` lets bitmaps be drawn from their
+/// high-resolution copies (for display-only targets).
 #[allow(clippy::too_many_arguments)]
-pub fn draw_into(dst: &mut [u32], w: i32, h: i32, source: Val, matrix: &Mat, cx: &CxForm, mode: u8, clip: IRect, smoothing: bool) {
-    let mut t = Target::new(dst, w, h);
-    t.clip = clip.intersect(&IRect::wh(w, h));
-    if t.clip.is_empty() {
+pub fn draw_into(dst: &mut [u32], w: i32, h: i32, source: Val, matrix: &Mat, cx: &CxForm, mode: u8, clip: IRect, smoothing: bool, scale: f64, hires: bool) {
+    let clip = clip.intersect(&IRect::wh(w, h));
+    if clip.is_empty() {
         return;
     }
-    let mut r = Renderer::new(Mat::IDENTITY, 1.0);
+    let make = || {
+        let mut r = Renderer::new(Mat::IDENTITY, scale);
+        r.hires = hires;
+        r
+    };
+    let mut r = make();
     if let Some(b) = bmp_ptr(source) {
         let b = unsafe { &mut *b };
-        let (bw, bh) = (b.w, b.h);
-        if bw == 0 || bh == 0 {
+        if b.w == 0 || b.h == 0 {
             return;
         }
-        let spec = FillSpec::Bitmap { src: BmpRef::Data(source), matrix: Mat::IDENTITY, repeat: false, smooth: smoothing };
-        let mut keep = Vec::new();
-        let target = t.px.as_ptr();
+        b.data();
+        let mut t = Target::new(dst, w, h);
+        t.clip = clip;
+        let Some((px, bw, bh, k)) = bitmap_pixels(&BmpRef::Data(source), hires) else { return };
+        let m = matrix.mul(&Mat { a: 1.0 / k.0, d: 1.0 / k.1, ..Mat::IDENTITY });
+        let m = if k != (1.0, 1.0) { snap(m, bw, bh) } else { m };
+        let keep;
+        let px = if px.as_ptr() == t.px.as_ptr() {
+            keep = px.to_vec();
+            &keep[..]
+        } else {
+            px
+        };
+        let bits = Bits { px, w: bw, h: bh };
         let c = Cx::from(cx);
+        let mode = if mode == B_LAYER { B_NORMAL } else { mode };
         let int = |v: f64| (v - v.round()).abs() < 1e-6;
-        if matrix.a == 1.0 && matrix.d == 1.0 && matrix.b == 0.0 && matrix.c == 0.0 && int(matrix.tx) && int(matrix.ty) {
-            let px: &[u32] = b.data();
-            let px = if px.as_ptr() == target {
-                keep = px.to_vec();
-                &keep[..]
-            } else {
-                px
-            };
-            blit(&Bits { px, w: bw, h: bh }, matrix.tx.round() as i32, matrix.ty.round() as i32, &c, &mut t, if mode == B_LAYER { B_NORMAL } else { mode });
+        if m.a == 1.0 && m.d == 1.0 && m.b == 0.0 && m.c == 0.0 && int(m.tx) && int(m.ty) {
+            blit(&bits, m.tx.round() as i32, m.ty.round() as i32, &c, &mut t, mode);
             return;
         }
-        let Some(paint) = r.paint(&spec, matrix, &c, None, target, &mut keep) else { return };
+        let paint = Paint::Bitmap { bits, inv: m.invert(), repeat: false, smooth: smoothing, cx: c };
         r.path.clear();
         let (fw, fh) = (bw as f64, bh as f64);
-        let a = tp(matrix, 0.0, 0.0);
+        let a = tp(&m, 0.0, 0.0);
         r.path.move_to(a.0, a.1);
         for (x, y) in [(fw, 0.0), (fw, fh), (0.0, fh)] {
-            let q = tp(matrix, x, y);
+            let q = tp(&m, x, y);
             r.path.line_to(q.0, q.1);
         }
         r.path.close();
-        r.fill_lines(false, Rule::NonZero, &paint, &mut t, if mode == B_LAYER { B_NORMAL } else { mode });
+        r.fill_lines(false, Rule::NonZero, &paint, &mut t, mode);
         return;
     }
     let Some(o) = source.as_obj() else { return };
@@ -867,16 +1064,27 @@ pub fn draw_into(dst: &mut [u32], w: i32, h: i32, source: Val, matrix: &Mat, cx:
         return;
     }
     prepare(o);
-    r.stage_to_target = matrix.mul(&concat_matrix(o).invert());
+    let to_target = matrix.mul(&concat_matrix(o).invert());
+    let make = || {
+        let mut r = make();
+        r.stage_to_target = to_target;
+        r
+    };
+    let src = Shared(o);
     if mode <= B_LAYER {
-        r.render_object(o, matrix, cx, &mut t, Mode::Root);
+        // large targets are drawn in bands on the render pool
+        let threads = if (clip.w() as i64) * (clip.h() as i64) >= 1 << 17 { draw_threads() } else { 1 };
+        in_bands(dst, w, clip, threads, &make, &|r, t| r.render_object(src.get(), matrix, cx, t, Mode::Root));
     } else {
         let mut buf = vec![0u32; (w * h) as usize];
+        let mut r = make();
         {
             let mut lt = Target::new(&mut buf, w, h);
-            lt.clip = t.clip;
+            lt.clip = clip;
             r.render_object(o, matrix, cx, &mut lt, Mode::Root);
         }
+        let mut t = Target::new(dst, w, h);
+        t.clip = clip;
         composite(&buf, IRect::wh(w, h), &Cx::IDENTITY, mode, &mut t);
     }
 }
