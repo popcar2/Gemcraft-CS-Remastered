@@ -29,6 +29,8 @@ pub struct ChannelData {
     pub transform: Val,
     pub stopped: bool,
     pub stop_position: f64,
+    /// the mixer's voice playing it (0 when silent)
+    pub voice: u64,
 }
 
 impl NativeData for ChannelData {
@@ -124,6 +126,18 @@ pub fn tick() {
     }
 }
 
+/// A SoundTransform's gains for the mixer: left-to-left, left-to-right,
+/// right-to-left, right-to-right, times the volume.
+fn gains(t: Val) -> [f32; 4] {
+    match t.as_obj() {
+        Some(o) if o.slots.len() >= 6 => {
+            let v = snum(o, 0);
+            [2, 3, 4, 5].map(|i| (snum(o, i) * v) as f32)
+        }
+        _ => [1.0, 0.0, 0.0, 1.0],
+    }
+}
+
 /// A copy of a SoundTransform (a new default one for null).
 pub fn sound_transform_copy(v: Val) -> R {
     let o = new_obj(cls().sound_transform);
@@ -141,6 +155,10 @@ fn new_channel(sound: Option<u16>, length: f64, start: f64, loops: i32, transfor
     let o = vm().alloc(cls().sound_channel, ObjKind::Native(Box::new(FlashData::new())));
     let v = Val::obj(o);
     let f = super::events::fd(v)?;
+    let voice = sound.map(|id| crate::audio::play(id, start, loops, gains(transform))).unwrap_or(0);
+    if crate::audio::tracing() {
+        eprintln!("[sound] play {sound:?} ({length:.0} ms) from {start} ms, {loops} loops, gain {:?} -> voice {voice}", gains(transform));
+    }
     f.ext = Some(Box::new(ChannelData {
         sound,
         started: now_ms(),
@@ -150,6 +168,7 @@ fn new_channel(sound: Option<u16>, length: f64, start: f64, loops: i32, transfor
         transform,
         stopped: false,
         stop_position: 0.0,
+        voice,
     }));
     mixer().channels.push(o);
     Ok(v)
@@ -218,7 +237,9 @@ pub fn install(c: &mut Classes) {
         "soundTransform",
         |t, _| sound_transform_copy(chan(t)?.transform),
         |t, a| {
-            chan(t)?.transform = sound_transform_copy(arg(a, 0))?;
+            let d = chan(t)?;
+            d.transform = sound_transform_copy(arg(a, 0))?;
+            crate::audio::set_gain(d.voice, gains(d.transform));
             Ok(Val::UNDEF)
         },
     );
@@ -228,6 +249,7 @@ pub fn install(c: &mut Classes) {
             d.stop_position = d.position();
             d.stopped = true;
         }
+        crate::audio::stop(std::mem::take(&mut d.voice));
         let o = t.obj_ptr();
         mixer().channels.retain(|&c| c != o);
         Ok(Val::UNDEF)
@@ -240,10 +262,12 @@ pub fn install(c: &mut Classes) {
         |_, _| sound_transform_copy(mixer().transform),
         |_, a| {
             mixer().transform = sound_transform_copy(arg(a, 0))?;
+            crate::audio::set_master(gains(mixer().transform));
             Ok(Val::UNDEF)
         },
     );
     smethod(m, "stopAll", |_, _| {
+        crate::audio::stop_all();
         for c in std::mem::take(&mut mixer().channels) {
             if let Some(d) = ext::<ChannelData>(Val::obj(c)) {
                 d.stop_position = d.position();

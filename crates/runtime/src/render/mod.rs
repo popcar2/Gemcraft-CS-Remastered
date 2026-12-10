@@ -1087,7 +1087,7 @@ pub fn draw_into(dst: &mut [u32], w: i32, h: i32, source: Val, matrix: &Mat, cx:
         r
     };
     let src = Shared(o);
-    let b = matrix.transform_rect(&local_bounds(unsafe { &*o }));
+    let b = matrix.transform_rect(&local_bounds(&*o));
     if mode <= B_LAYER {
         // large drawings are drawn in bands on the render pool; the object's
         // bounds decide (filters inside may reach a little further, which

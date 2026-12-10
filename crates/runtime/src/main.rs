@@ -5,6 +5,7 @@
 //! and runs the game without Flash or AIR.
 
 mod abcrt;
+mod audio;
 mod builtins;
 mod conv;
 mod errors;
@@ -303,7 +304,7 @@ fn disasm(abc_bytes: &[u8], pattern: &str) -> Result<(), String> {
         }
     };
     let body_of: std::collections::HashMap<u32, usize> = abc.method_bodies.iter().enumerate().map(|(i, b)| (b.method.0, i)).collect();
-    let mut print = |owner: &str, t: &Trait| {
+    let print = |owner: &str, t: &Trait| {
         let m = match &t.kind {
             TraitKind::Method { method, .. } | TraitKind::Getter { method, .. } | TraitKind::Setter { method, .. } | TraitKind::Function { function: method, .. } => method.0,
             _ => return,
@@ -395,9 +396,17 @@ fn main() {
     // the output scale decides the resolution of high-resolution bitmap
     // copies, so it is set before the game runs
     render::set_output(opts.scale_mode, opts.scale.clamp(0.25, 8.0));
+    // sound plays only in the window (headless runs stay silent)
+    if !opts.headless {
+        audio::start();
+    }
     if let Err(e) = boot(&game) {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+    audio::predecode();
+    if std::env::var_os("GCCS_AUDIO_CHECK").is_some() {
+        audio::check();
     }
     if !opts.headless {
         window::run(window::WindowOptions { width: opts.window.0, height: opts.window.1, fullscreen: opts.fullscreen, scale_mode: opts.scale_mode });

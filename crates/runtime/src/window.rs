@@ -161,7 +161,7 @@ impl EventHandler for App {
         while self.behind >= step {
             self.behind -= step;
             if crate::frame() {
-                window::request_quit();
+                window::order_quit();
                 return;
             }
             self.dirty = true;
@@ -171,7 +171,7 @@ impl EventHandler for App {
         }
         self.sync_window();
         if self.quit_at.is_some_and(|t| now >= t) {
-            window::request_quit();
+            window::order_quit();
         }
         if let Some((since, frames, drawn, ms)) = &mut self.stats {
             if now - *since >= 1.0 {
