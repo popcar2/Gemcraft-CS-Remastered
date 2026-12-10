@@ -80,6 +80,34 @@ fn boot(game: &launch::Game) -> Result<Val, String> {
 enum Step {
     Input(flash::input::Input),
     Shot(std::path::PathBuf),
+    /// call PKG::Class.prop.method (a development aid: jump to a screen)
+    Call(String),
+}
+
+/// Run a `call` step: look the class up by its full name, follow the
+/// properties and call the last one with no arguments.
+fn call_path(path: &str) {
+    let run = || -> Result<(), String> {
+        // the class name ends at the first dot after the package
+        let start = path.find("::").map(|i| i + 2).unwrap_or(0);
+        let dot = path[start..].find('.').ok_or("call needs Class.member")? + start;
+        let (class, rest) = (&path[..dot], &path[dot + 1..]);
+        let (pkg, name) = class.rsplit_once("::").unwrap_or(("", class));
+        let v = vm();
+        let ns = v.ns_public_uri(pkg);
+        let err = |_: object::Thrown| errors::message_of(vm().take_pending());
+        let mut this = props::get_global(v.intern(name), &object::NsSpec::One(ns)).map_err(err)?.ok_or("no such class")?;
+        let parts: Vec<&str> = rest.split('.').collect();
+        for p in &parts[..parts.len() - 1] {
+            this = props::get_public(this, v.intern(p)).map_err(err)?;
+        }
+        let f = props::get_public(this, v.intern(parts[parts.len() - 1])).map_err(err)?;
+        props::call_value(f, this, &[]).map_err(err)?;
+        Ok(())
+    };
+    if let Err(e) = run() {
+        eprintln!("call {path}: {e}");
+    }
 }
 
 /// Parse "FRAME:ACTION ARGS; ..." (positions in stage pixels).
@@ -108,6 +136,7 @@ fn parse_script(s: &str) -> Result<Vec<(u32, Step)>, String> {
                 out.push((f, Step::Input(Input::Key { down: false, code, char_code: ch })));
             }
             Some("shot") => out.push((f, Step::Shot(w.get(1).ok_or("shot needs a file")?.into()))),
+            Some("call") => out.push((f, Step::Call(w.get(1).ok_or("call needs a path")?.to_string()))),
             _ => return Err(format!("unknown input action in {part:?}")),
         }
     }
@@ -146,6 +175,7 @@ fn run_headless(frames: u32, script: &[(u32, Step)], k: f64) -> i32 {
             match step {
                 Step::Input(e) => flash::input::push(*e),
                 Step::Shot(p) => screenshot(p, k),
+                Step::Call(p) => call_path(p),
             }
         }
         let t0 = std::time::Instant::now();
@@ -397,6 +427,13 @@ fn main() {
     // the output scale decides the resolution of high-resolution bitmap
     // copies, so it is set before the game runs
     render::set_output(opts.scale_mode, opts.scale.clamp(0.25, 8.0));
+    // headless runs are tests: they never touch the player's saves unless
+    // asked to (GCCS_SAVE_DIR)
+    let temp_saves = (opts.headless && std::env::var_os("GCCS_SAVE_DIR").is_none()).then(|| {
+        let d = std::env::temp_dir().join(format!("gccs-headless-{}", std::process::id()));
+        std::env::set_var("GCCS_SAVE_DIR", d.join("Local Store"));
+        d
+    });
     // sound plays only in the window (headless runs stay silent)
     if !opts.headless {
         audio::start();
@@ -422,6 +459,9 @@ fn main() {
         }
     };
     let code = run_headless(opts.frames, &script, opts.scale.clamp(0.25, 8.0));
+    if let Some(d) = &temp_saves {
+        let _ = std::fs::remove_dir_all(d);
+    }
     if opts.dump_tree {
         let mut out = String::new();
         flash::display::dump_tree(flash::display::player().stage, 0, &mut out);

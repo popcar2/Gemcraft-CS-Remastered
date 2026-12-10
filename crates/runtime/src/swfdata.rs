@@ -136,7 +136,9 @@ impl Library {
                 let t = ratio as f64 / 65535.0;
                 Rect { x0: a.x0 + (b.x0 - a.x0) * t, y0: a.y0 + (b.y0 - a.y0) * t, x1: a.x1 + (b.x1 - a.x1) * t, y1: a.y1 + (b.y1 - a.y1) * t }
             }
-            Some(Char::Text(t)) => Mat::from_swf(&t.matrix).transform_rect(&Rect::from_swf(&t.bounds)),
+            // a static text's bounds are in its own space already (its
+            // matrix places the glyphs, which fall inside them)
+            Some(Char::Text(t)) => Rect::from_swf(&t.bounds),
             Some(Char::EditText(e)) => Rect::from_swf(e.bounds()),
             Some(Char::Bitmap(b)) => {
                 let (w, h) = b.size();

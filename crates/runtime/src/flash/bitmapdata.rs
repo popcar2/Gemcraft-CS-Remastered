@@ -890,7 +890,7 @@ fn draw(t: Val, a: &[Val]) -> R {
     crate::render::draw_into(px, w, h, source, &matrix, &cx, mode, clip, smoothing, 1.0, false);
     if let Some(t0) = t0 {
         let what = source.as_obj().map(|o| o.class().full_name.to_string()).unwrap_or_default();
-        eprintln!("[draw] {:.2} ms {what} into {w}x{h} clip {}x{}", t0.elapsed().as_secs_f64() * 1000.0, clip.w().min(w), clip.h().min(h));
+        eprintln!("[draw] {:.2} ms {what} into {w}x{h} clip {}x{} matrix {:?} mode {mode} clip {:?}", t0.elapsed().as_secs_f64() * 1000.0, clip.w().min(w), clip.h().min(h), (matrix.a, matrix.b, matrix.c, matrix.d, matrix.tx, matrix.ty), (clip.x0, clip.y0, clip.x1, clip.y1));
     }
     if !transparent {
         for p in px.iter_mut() {
