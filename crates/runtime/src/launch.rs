@@ -39,8 +39,8 @@ pub struct Options {
     pub input: Option<String>,
     /// print the bytecode of methods matching this (developer aid)
     pub disasm: Option<String>,
-    /// window size at start
-    pub window: (i32, i32),
+    /// window size at start (default: the size it had last time)
+    pub window: Option<(i32, i32)>,
     pub fullscreen: bool,
 }
 
@@ -70,7 +70,7 @@ pub fn parse_args() -> Result<Options, String> {
         scale_mode: crate::render::ScaleMode::Native,
         input: None,
         disasm: None,
-        window: (1632, 918),
+        window: None,
         fullscreen: false,
     };
     let mut it = std::env::args().skip(1);
@@ -94,7 +94,7 @@ pub fn parse_args() -> Result<Options, String> {
             "--window" => {
                 let v = it.next().ok_or("--window needs WIDTHxHEIGHT")?;
                 let (w, h) = v.split_once('x').ok_or("--window needs WIDTHxHEIGHT")?;
-                o.window = (w.parse().map_err(|_| "bad --window")?, h.parse().map_err(|_| "bad --window")?);
+                o.window = Some((w.parse().map_err(|_| "bad --window")?, h.parse().map_err(|_| "bad --window")?));
             }
             "--disasm" => o.disasm = Some(it.next().ok_or("--disasm needs a pattern")?),
             "--input" => o.input = Some(it.next().ok_or("--input needs a script")?),
@@ -112,7 +112,7 @@ pub fn parse_args() -> Result<Options, String> {
                      --compile-only    translate, print hashes and exit\n  \
                      --module-out F    also write the native module to F\n  \
                      --api-report      list the Flash APIs the game uses and their status\n  \
-                     --window WxH      window size (default 1632x918); Alt+Enter or F11\n                    \
+                     --window WxH      window size (default: as last time); Alt+Enter or F11\n                    \
                      toggles fullscreen\n  \
                      --fullscreen      start in fullscreen\n  \
                      --headless        run without a window, on a fixed 30 fps clock\n  \

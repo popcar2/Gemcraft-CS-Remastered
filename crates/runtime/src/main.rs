@@ -409,7 +409,8 @@ fn main() {
         audio::check();
     }
     if !opts.headless {
-        window::run(window::WindowOptions { width: opts.window.0, height: opts.window.1, fullscreen: opts.fullscreen, scale_mode: opts.scale_mode });
+        let (width, height) = opts.window.or_else(window::saved_size).unwrap_or((1632, 918));
+        window::run(window::WindowOptions { width, height, fullscreen: opts.fullscreen, scale_mode: opts.scale_mode });
         std::process::exit(flash::display::player().exit_requested.unwrap_or(0));
     }
     let script = match opts.input.as_deref().map(parse_script).transpose() {
