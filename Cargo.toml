@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = ["crates/abi", "crates/codegen", "crates/runtime", "crates/recomp"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+# Ruffle's SWF/ABC parser, pinned (last revision building on stable rustc 1.99)
+swf = { git = "https://github.com/ruffle-rs/ruffle", rev = "37482e352aa28a395ae7cc83db0a97cf20287f2f" }
+abi = { path = "crates/abi" }
+codegen = { path = "crates/codegen" }
+cranelift-codegen = "0.138"
+cranelift-frontend = "0.138"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+panic = "abort"
+debug = 1
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

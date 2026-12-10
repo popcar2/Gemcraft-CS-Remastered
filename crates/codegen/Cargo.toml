@@ -1,0 +1,12 @@
+[package]
+name = "codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AVM2 bytecode to native code via Cranelift"
+
+[dependencies]
+swf.workspace = true
+abi.workspace = true
+cranelift-codegen.workspace = true
+cranelift-frontend.workspace = true

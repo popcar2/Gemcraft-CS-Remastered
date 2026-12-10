@@ -1,0 +1,8 @@
+[package]
+name = "abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Contract between recompiled code and the runtime"
+
+[dependencies]
