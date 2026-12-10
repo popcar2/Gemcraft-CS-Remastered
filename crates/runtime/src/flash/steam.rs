@@ -10,7 +10,8 @@
 //!
 //! Headless runs are tests and never connect, unless GCCS_STEAM=1.
 //! GCCS_STEAM_CHECK=ID,ID prints whether the player has those achievements
-//! once the client's stats arrive (it unlocks nothing).
+//! once the client's stats arrive (it unlocks nothing); GCCS_STEAM_UNLOCK=ID
+//! unlocks one achievement (a development check of the unlock path).
 
 use super::*;
 use crate::steamclient::Steam;
@@ -86,6 +87,10 @@ pub fn tick() {
             for id in ids.split(',').map(str::trim).filter(|i| !i.is_empty()) {
                 eprintln!("[steam] {id}: {:?}", st.achievement(id));
             }
+        }
+        if let Ok(id) = std::env::var("GCCS_STEAM_UNLOCK") {
+            let ok = st.set_achievement(id.trim());
+            eprintln!("[steam] unlock {id}: {}", if ok { "accepted" } else { "refused" });
         }
     }
     s.pending.retain(|id| {
