@@ -84,11 +84,12 @@ pub mod profile {
             v => v == 1,
         }
     }
-    pub fn add(name: &'static str, t0: std::time::Instant) {
+    pub fn add(name: &'static str, t0: u64) {
+        let dt = crate::clock::ticks().wrapping_sub(t0);
         T.with(|t| {
             let mut t = t.borrow_mut();
             let e = t.entry(name).or_default();
-            e.0 += t0.elapsed().as_secs_f64() * 1000.0;
+            e.0 += crate::clock::ticks_to_ms(dt);
             e.1 += 1;
         });
     }
@@ -119,7 +120,7 @@ pub fn call_method(m: &MethodRef, this: Val, args: &[Val]) -> RF<Val> {
         Func::Native(f, name) => {
             crate::errors::set_native(name);
             if profile::on() {
-                let t0 = std::time::Instant::now();
+                let t0 = crate::clock::ticks();
                 let r = f(this, args);
                 profile::add(name, t0);
                 return r;

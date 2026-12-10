@@ -28,6 +28,25 @@ impl Seg {
             Seg::Line { x0, y0, .. } | Seg::Quad { x0, y0, .. } | Seg::Cubic { x0, y0, .. } => (x0, y0),
         }
     }
+
+    /// The range of y the segment covers after `m` (from its control
+    /// points, which enclose the curve).
+    #[inline]
+    pub fn y_range(&self, m: &Mat) -> (f64, f64) {
+        let y = |x: f64, y: f64| m.b * x + m.d * y + m.ty;
+        let (a, b, c, d) = match *self {
+            Seg::Line { x0, y0, x1, y1 } => {
+                let (a, b) = (y(x0, y0), y(x1, y1));
+                (a, b, a, b)
+            }
+            Seg::Quad { x0, y0, cx, cy, x1, y1 } => {
+                let c = y(cx, cy);
+                (y(x0, y0), c, c, y(x1, y1))
+            }
+            Seg::Cubic { x0, y0, c1x, c1y, c2x, c2y, x1, y1 } => (y(x0, y0), y(c1x, c1y), y(c2x, c2y), y(x1, y1)),
+        };
+        (a.min(b).min(c).min(d), a.max(b).max(c).max(d))
+    }
 }
 
 #[derive(Clone, Debug)]

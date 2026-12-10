@@ -6,11 +6,13 @@
 
 mod abcrt;
 mod audio;
+mod clock;
 mod builtins;
 mod conv;
 mod errors;
 mod flash;
 mod gc;
+mod gpu;
 mod imports;
 mod launch;
 mod loader;
@@ -156,6 +158,8 @@ fn screenshot(path: &std::path::Path, k: f64) {
 /// One frame of the game: queued input, then the frame's phases. True
 /// when the game has asked to quit.
 pub fn frame() -> bool {
+    clock::anchor();
+    render::fcache::next_frame();
     flash::bitmapdata::promote_shown();
     flash::input::process();
     flash::display::run_frame();
@@ -393,6 +397,8 @@ fn disasm(abc_bytes: &[u8], pattern: &str) -> Result<(), String> {
 }
 
 fn main() {
+    gpu::prefer_discrete();
+    clock::anchor();
     let opts = match launch::parse_args() {
         Ok(o) => o,
         Err(e) => {

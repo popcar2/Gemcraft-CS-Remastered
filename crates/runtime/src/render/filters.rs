@@ -263,11 +263,16 @@ pub fn apply(f: &Filter, px: &mut [u32], w: usize, h: usize) {
             for pl in p.iter_mut() {
                 blur_plane(pl, w, h, bx, by, q);
             }
-            for (i, c) in px.iter_mut().enumerate() {
-                let a = p[0][i] as u32;
-                let ch = |v: u8| (v as u32).min(a);
-                *c = (a << 24) | (ch(p[1][i]) << 16) | (ch(p[2][i]) << 8) | ch(p[3][i]);
-            }
+            let out = super::pool::SharedMut(px.as_mut_ptr());
+            super::pool::par_for(px.len(), 1 << 15, &|range| {
+                // chunks are disjoint
+                let px = unsafe { out.slice(range.start, range.len()) };
+                for (c, i) in px.iter_mut().zip(range) {
+                    let a = p[0][i] as u32;
+                    let ch = |v: u8| (v as u32).min(a);
+                    *c = (a << 24) | (ch(p[1][i]) << 16) | (ch(p[2][i]) << 8) | ch(p[3][i]);
+                }
+            });
         }
         Filter::Shadow { color, bx, by, strength, q, inner, knockout, composite, dx, dy } => {
             let mut a = alpha_plane(px);
@@ -276,9 +281,13 @@ pub fn apply(f: &Filter, px: &mut [u32], w: usize, h: usize) {
             let col = pcolor(color | 0xFF00_0000);
             let ca = (color >> 24) as f32 / 255.0;
             let st = strength as f32;
-            for y in 0..h {
+            let out_px = super::pool::SharedMut(px.as_mut_ptr());
+            super::pool::par_for(h, (16384 / w.max(1)).max(1), &|rows| {
+            // rows are disjoint
+            let px = unsafe { out_px.slice(rows.start * w, rows.len() * w) };
+            for y in rows.clone() {
                 for x in 0..w {
-                    let i = y * w + x;
+                    let i = (y - rows.start) * w + x;
                     let dest = unpack(px[i]);
                     let blur = at(&a, w, h, x as isize - ox, y as isize - oy);
                     let mut out = [0f32; 4];
@@ -306,6 +315,7 @@ pub fn apply(f: &Filter, px: &mut [u32], w: usize, h: usize) {
                     px[i] = pack(out);
                 }
             }
+            });
         }
         Filter::Bevel { hi, sh, bx, by, strength, q, kind, knockout, dx, dy } => {
             let mut a = alpha_plane(px);
@@ -316,9 +326,13 @@ pub fn apply(f: &Filter, px: &mut [u32], w: usize, h: usize) {
             let st = strength as f32;
             let outer = kind == 0 || kind == 2;
             let innr = kind == 1 || kind == 2;
-            for y in 0..h {
+            let out_px = super::pool::SharedMut(px.as_mut_ptr());
+            super::pool::par_for(h, (16384 / w.max(1)).max(1), &|rows| {
+            // rows are disjoint
+            let px = unsafe { out_px.slice(rows.start * w, rows.len() * w) };
+            for y in rows.clone() {
                 for x in 0..w {
-                    let i = y * w + x;
+                    let i = (y - rows.start) * w + x;
                     let dest = unpack(px[i]);
                     let (xi, yi) = (x as isize, y as isize);
                     let left = at(&a, w, h, xi - ox, yi - oy);
@@ -353,10 +367,26 @@ pub fn apply(f: &Filter, px: &mut [u32], w: usize, h: usize) {
                     px[i] = pack(out);
                 }
             }
+            });
         }
         Filter::Matrix(m) => {
             let n = px.len();
             let out = super::pool::SharedMut(px.as_mut_ptr());
+            // only alpha scaled (or nothing at all): color channels pass
+            // through exactly, so a table gives the same result
+            let ident_rgb = (0..3).all(|r| (0..5).all(|c| m[r * 5 + c] == if r == c { 1.0 } else { 0.0 }));
+            if ident_rgb && m[15] == 0.0 && m[16] == 0.0 && m[17] == 0.0 {
+                let table: [u32; 256] = std::array::from_fn(|a| (((m[18] * a as f32 + m[19]).clamp(0.0, 255.0) + 0.5) as u32).min(255));
+                super::pool::par_for(n, 1 << 16, &|range| {
+                    // chunks are disjoint
+                    let px = unsafe { out.slice(range.start, range.len()) };
+                    for c in px.iter_mut() {
+                        let u = unmul(*c);
+                        *c = premul((table[(u >> 24) as usize] << 24) | (u & 0xFF_FFFF));
+                    }
+                });
+                return;
+            }
             super::pool::par_for(n, 1 << 16, &|range| {
                 // chunks are disjoint
                 let px = unsafe { out.slice(range.start, range.len()) };
@@ -394,6 +424,25 @@ mod tests {
         p[8] = 255;
         blur_plane(&mut p, w, h, 3.0, 0.0, 1);
         assert_eq!(&p[6..11], &[0, 85, 85, 85, 0]);
+    }
+
+    #[test]
+    fn alpha_only_color_matrix_matches_general_path() {
+        let px: Vec<u32> = (0..70_000u32).map(|i| premul(i.wrapping_mul(2_654_435_761))).collect();
+        for k in [1.0f32, 0.3, 0.88, 0.0, 1.7] {
+            let mut m = [0f32; 20];
+            for i in [0, 6, 12] {
+                m[i] = 1.0;
+            }
+            m[18] = k;
+            let mut fast = px.clone();
+            apply(&Filter::Matrix(m), &mut fast, px.len(), 1);
+            // a tiny red term forces the general path, then is compared away
+            let mut slow = px.clone();
+            m[4] = 1e-9;
+            apply(&Filter::Matrix(m), &mut slow, px.len(), 1);
+            assert_eq!(fast, slow, "alpha {k}");
+        }
     }
 
     #[test]

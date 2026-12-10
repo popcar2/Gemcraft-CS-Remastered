@@ -245,21 +245,55 @@ fn sort_on(this: Val, a: &[Val]) -> R {
     }
     let first = opts[0] & (UNIQUESORT | RETURNINDEXEDARRAY);
     let mut values: Vec<(usize, Val)> = snapshot(this)?.into_iter().enumerate().collect();
-    let ok = sort_pairs(&mut values, first, |x, y| {
+    // read and convert every key once, not at every comparison
+    enum Key {
+        Num(f64),
+        Text(Vec<u16>),
+    }
+    let mut keys: Vec<Vec<Key>> = Vec::with_capacity(values.len());
+    for &(_, x) in &values {
+        let mut row = Vec::with_capacity(names.len());
         for (n, o) in names.iter().zip(opts.iter()) {
-            let fx = if x.is_nullish() { Val::UNDEF } else { props::get_public(x, *n)? };
-            let fy = if y.is_nullish() { Val::UNDEF } else { props::get_public(y, *n)? };
-            let c = if o & NUMERIC != 0 {
-                cmp_numeric(fx, fy)?
+            let f = if x.is_nullish() { Val::UNDEF } else { props::get_public(x, *n)? };
+            row.push(if o & NUMERIC != 0 {
+                Key::Num(conv::to_number(f)?)
             } else {
-                cmp_string(fx, fy, o & CASEINSENSITIVE != 0)?
+                let s = unsafe { &*conv::to_str(f)? };
+                Key::Text(if o & CASEINSENSITIVE != 0 { s.chars.iter().map(|&c| lower16(c)).collect() } else { s.chars.to_vec() })
+            });
+        }
+        keys.push(row);
+    }
+    let mut unique = true;
+    qsort(&mut values, &mut |&(i, a): &(usize, Val), &(j, b): &(usize, Val)| -> RF<Ordering> {
+        match (a.is_undef(), b.is_undef()) {
+            (true, true) => {
+                unique = false;
+                return Ok(Ordering::Equal);
+            }
+            (true, false) => return Ok(Ordering::Greater),
+            (false, true) => return Ok(Ordering::Less),
+            _ => {}
+        }
+        for ((kx, ky), o) in keys[i].iter().zip(&keys[j]).zip(opts.iter()) {
+            let c = match (kx, ky) {
+                (Key::Num(x), Key::Num(y)) => match (x.is_nan(), y.is_nan()) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) => Ordering::Greater,
+                    (false, true) => Ordering::Less,
+                    _ => x.partial_cmp(y).unwrap(),
+                },
+                (Key::Text(x), Key::Text(y)) => x.cmp(y),
+                _ => Ordering::Equal,
             };
             if c != Ordering::Equal {
                 return Ok(if o & DESCENDING != 0 { c.reverse() } else { c });
             }
         }
+        unique = false;
         Ok(Ordering::Equal)
     })?;
+    let ok = first & UNIQUESORT == 0 || unique;
     finish_sort(this, values, first, ok)
 }
 

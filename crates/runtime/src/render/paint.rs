@@ -117,8 +117,56 @@ pub const B_OVERLAY: u8 = 12;
 pub const B_HARDLIGHT: u8 = 13;
 
 /// Blend a premultiplied source pixel onto a premultiplied destination.
-#[inline(never)]
+/// Integer arithmetic with the same results as `blend_float`: every
+/// channel is N/255 rounded, where N is an exact integer that can never sit
+/// on a rounding tie, so the float version's tiny errors never matter.
+#[inline]
 pub fn blend(mode: u8, d: u32, s: u32) -> u32 {
+    match mode {
+        B_NORMAL | B_LAYER | B_ADD | B_ERASE | B_ALPHA => blend_float(mode, d, s),
+        _ => {
+            if s >> 24 == 0 {
+                return d;
+            }
+            let (sa, da) = ((s >> 24) as i32, (d >> 24) as i32);
+            let ch = |sh: u32| -> u32 {
+                let (sc, dc) = (((s >> sh) & 0xFF) as i32, ((d >> sh) & 0xFF) as i32);
+                let both = match mode {
+                    B_MULTIPLY => sc * dc,
+                    B_SCREEN => sc * da + dc * sa - sc * dc,
+                    B_LIGHTEN => (sc * da).max(dc * sa),
+                    B_DARKEN => (sc * da).min(dc * sa),
+                    B_DIFFERENCE => (sc * da - dc * sa).abs(),
+                    B_SUBTRACT => (dc * sa - sc * da).max(0),
+                    B_INVERT => (da - dc) * sa,
+                    B_OVERLAY => {
+                        if 2 * dc <= da {
+                            2 * sc * dc
+                        } else {
+                            sa * da - 2 * (da - dc) * (sa - sc)
+                        }
+                    }
+                    B_HARDLIGHT => {
+                        if 2 * sc <= sa {
+                            2 * sc * dc
+                        } else {
+                            sa * da - 2 * (da - dc) * (sa - sc)
+                        }
+                    }
+                    _ => sc * da,
+                };
+                let n = if mode == B_INVERT { both + dc * (255 - sa) } else { both + sc * (255 - da) + dc * (255 - sa) };
+                ((n.clamp(0, 255 * 255) + 127) / 255) as u32
+            };
+            let a = if mode == B_INVERT { da as u32 } else { ((sa * 255 + da * 255 - sa * da + 127) / 255) as u32 };
+            (a << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+        }
+    }
+}
+
+/// The reference version of `blend`, in floating point.
+#[inline(never)]
+pub fn blend_float(mode: u8, d: u32, s: u32) -> u32 {
     match mode {
         B_NORMAL | B_LAYER => over(d, s),
         B_ADD => add_sat(d, s),
@@ -557,6 +605,33 @@ fn lerp2(a: u32, c: u32, t: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_blend_modes_match_float() {
+        // every mode on a spread of premultiplied pixel pairs
+        let mut rng = 0x1234_5678u32;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng
+        };
+        let px = |r: &mut dyn FnMut() -> u32| premul(r());
+        for mode in 2..=13u8 {
+            for _ in 0..200_000 {
+                let (d, s) = (px(&mut next), px(&mut next));
+                assert_eq!(blend(mode, d, s), blend_float(mode, d, s), "mode {mode}: {d:08x} {s:08x}");
+            }
+            for a in (0..=255u32).step_by(15) {
+                for c in 0..=a {
+                    let p = (a << 24) | (c << 16) | ((a - c) << 8) | (c / 2);
+                    let q = (255 << 24) | (c << 16) | (a << 8) | 128;
+                    assert_eq!(blend(mode, p, q), blend_float(mode, p, q), "mode {mode}");
+                    assert_eq!(blend(mode, q, p), blend_float(mode, q, p), "mode {mode}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn over_matches_reference() {

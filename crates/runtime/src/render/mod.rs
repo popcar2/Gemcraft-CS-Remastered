@@ -7,6 +7,7 @@
 //! that covers its device bounds plus the filters' margins, filtered, masked
 //! and composited.
 
+pub mod fcache;
 pub mod filters;
 pub mod paint;
 pub mod png;
@@ -42,18 +43,19 @@ pub mod stats {
     /// The time now, when stats are on (reading the clock is a system call
     /// on some machines).
     #[inline]
-    pub fn start() -> Option<std::time::Instant> {
+    pub fn start() -> Option<u64> {
         if on() {
-            Some(std::time::Instant::now())
+            Some(crate::clock::ticks())
         } else {
             None
         }
     }
-    pub fn add(i: usize, t: Option<std::time::Instant>) {
+    pub fn add(i: usize, t: Option<u64>) {
         if let Some(t) = t {
+            let ms = crate::clock::ticks_to_ms(crate::clock::ticks().wrapping_sub(t));
             T.with(|x| {
                 let mut x = x.borrow_mut();
-                x[i].0 += t.elapsed().as_secs_f64() * 1000.0;
+                x[i].0 += ms;
                 x[i].1 += 1;
             });
         }
@@ -86,11 +88,6 @@ pub struct Target<'a> {
 impl<'a> Target<'a> {
     pub fn new(px: &'a mut [u32], w: i32, h: i32) -> Target<'a> {
         Target { px, w, ox: 0, oy: 0, clip: IRect::wh(w, h) }
-    }
-
-    /// Rows `y0..y1` of a frame `w` wide, held in `px`.
-    pub fn band(px: &'a mut [u32], w: i32, y0: i32, y1: i32) -> Target<'a> {
-        Target { px, w, ox: 0, oy: y0, clip: IRect { x0: 0, y0, x1: w, y1 } }
     }
 
     /// A layer buffer holding the pixels of `r`, addressed in coordinates
@@ -247,7 +244,14 @@ impl Renderer {
                     let mut keep = Vec::new();
                     let Some(paint) = self.paint(spec, m, cx, color, target, &mut keep) else { continue };
                     self.path.clear();
+                    // edges wholly above or below the clip cannot change
+                    // its coverage (bands of a frame skip most of a shape)
+                    let (cy0, cy1) = (t.clip.y0 as f64 - 1.0, t.clip.y1 as f64 + 1.0);
                     for e in edges {
+                        let (lo, hi) = e.y_range(m);
+                        if hi < cy0 || lo > cy1 {
+                            continue;
+                        }
                         let (sx, sy) = e.start();
                         self.pts.clear();
                         self.pts.push(tp(m, sx, sy));
@@ -289,8 +293,22 @@ impl Renderer {
                         },
                     };
                     self.strokes.clear();
+                    // whole paths outside the clip, with room for wide
+                    // joins and caps, are skipped
+                    let reach = width as f64 * match st.join {
+                        Join::Miter(l) => (l as f64).max(1.5),
+                        _ => 1.5,
+                    } + 2.0;
+                    let (cy0, cy1) = (t.clip.y0 as f64 - reach, t.clip.y1 as f64 + reach);
                     for p in paths {
                         let Some(first) = p.first() else { continue };
+                        let (lo, hi) = p.iter().fold((f64::MAX, f64::MIN), |(lo, hi), s| {
+                            let (a, b) = s.y_range(m);
+                            (lo.min(a), hi.max(b))
+                        });
+                        if hi < cy0 || lo > cy1 {
+                            continue;
+                        }
                         let (x, y) = first.start();
                         self.pts.clear();
                         self.pts.push(tp(m, x, y));
@@ -441,7 +459,7 @@ impl Renderer {
     /// transform; otherwise they are its parent's.
     pub fn render_object(&mut self, o: *mut Obj, pm: &Mat, pcx: &CxForm, t: &mut Target, mode: Mode) {
         if stats::on() {
-            stats::add(14, Some(std::time::Instant::now()));
+            stats::add(14, Some(crate::clock::ticks()));
         }
         let ob = unsafe { &*o };
         let d = disp(ob);
@@ -635,9 +653,7 @@ impl Renderer {
             self.render_content(o, &lm, &CxForm::IDENTITY, &mut lt);
         }
         let t0 = stats::start();
-        for f in filters {
-            filters::apply(f, &mut buf, w as usize, h as usize);
-        }
+        fcache::apply(filters, &mut buf, w as usize, h as usize);
         stats::add(5, t0);
         if has_mask {
             let t0 = stats::start();
@@ -717,10 +733,8 @@ fn composite(buf: &[u32], r: IRect, cx: &Cx, mode: u8, t: &mut Target) {
     }
     let ident = cx.is_identity();
     let lw = r.w() as usize;
-    for y in c.y0..c.y1 {
+    let row = |y: i32, dst: &mut [u32]| {
         let src = &buf[(y - r.y0) as usize * lw + (c.x0 - r.x0) as usize..][..c.w() as usize];
-        let i = t.idx(c.x0, y);
-        let dst = &mut t.px[i..][..c.w() as usize];
         for (d, &s) in dst.iter_mut().zip(src) {
             let s = if ident { s } else { cx.apply(s) };
             if s == 0 && mode <= B_LAYER {
@@ -728,6 +742,30 @@ fn composite(buf: &[u32], r: IRect, cx: &Cx, mode: u8, t: &mut Target) {
             }
             *d = if mode <= B_LAYER { over(*d, s) } else { blend(mode, *d, s) };
         }
+    };
+    for_rows(c, t, &row);
+}
+
+/// Run `row` over the rows of `c` (inside `t`), on the render pool when
+/// there are many pixels. Each row is handled once, by one thread.
+fn for_rows(c: IRect, t: &mut Target, row: &(dyn Fn(i32, &mut [u32]) + Sync)) {
+    if (c.w() as i64) * (c.h() as i64) >= BIG_DRAW {
+        let (w, x0, y0) = (c.w() as usize, c.x0, c.y0);
+        let out = pool::SharedMut(t.px.as_mut_ptr());
+        let (tw, tox, toy) = (t.w, t.ox, t.oy);
+        pool::par_for(c.h() as usize, (32768 / w).max(1), &|range| {
+            for r in range {
+                let y = y0 + r as i32;
+                let i = ((y - toy) * tw + (x0 - tox)) as usize;
+                // rows are disjoint
+                row(y, unsafe { out.slice(i, w) });
+            }
+        });
+        return;
+    }
+    for y in c.y0..c.y1 {
+        let i = t.idx(c.x0, y);
+        row(y, &mut t.px[i..][..c.w() as usize]);
     }
 }
 
@@ -739,15 +777,20 @@ fn blit(b: &Bits, dx: i32, dy: i32, cx: &Cx, t: &mut Target, mode: u8) {
         return;
     }
     let ident = cx.is_identity();
-    for y in c.y0..c.y1 {
+    let row = |y: i32, dst: &mut [u32]| {
         let src = &b.px[((y - dy) as u32 * b.w) as usize + (c.x0 - dx) as usize..][..c.w() as usize];
-        let i = t.idx(c.x0, y);
-        let dst = &mut t.px[i..][..c.w() as usize];
+        if ident && mode == B_NORMAL {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = over(*d, s);
+            }
+            return;
+        }
         for (d, &s) in dst.iter_mut().zip(src) {
             let s = if ident { s } else { cx.apply(s) };
             *d = if mode == B_NORMAL { over(*d, s) } else { blend(mode, *d, s) };
         }
-    }
+    };
+    for_rows(c, t, &row);
 }
 
 // ------------------------------------------------------------------ entry points
@@ -856,7 +899,18 @@ impl Shared {
 /// Draw the rows of `clip` in bands on the render pool. `draw` gets a fresh
 /// renderer per thread and a target holding one band; results are the same
 /// for any number of threads.
-fn in_bands(px: &mut [u32], w: i32, clip: IRect, threads: usize, make: &(dyn Fn() -> Renderer + Sync), draw: &(dyn Fn(&mut Renderer, &mut Target) + Sync)) {
+/// Draw `clip` of a surface in bands of rows on the render pool. `px` holds
+/// rows `w` wide whose first pixel is at `origin`.
+#[allow(clippy::too_many_arguments)]
+fn in_bands(
+    px: &mut [u32],
+    w: i32,
+    origin: (i32, i32),
+    clip: IRect,
+    threads: usize,
+    make: &(dyn Fn() -> Renderer + Sync),
+    draw: &(dyn Fn(&mut Renderer, &mut Target) + Sync),
+) {
     if clip.is_empty() {
         return;
     }
@@ -865,7 +919,8 @@ fn in_bands(px: &mut [u32], w: i32, clip: IRect, threads: usize, make: &(dyn Fn(
     let bands = (threads * 2).min(h.max(1) as usize).max(1);
     let rows = (h as usize).div_ceil(bands);
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let body = &mut px[(clip.y0 * w) as usize..(clip.y1 * w) as usize];
+    let (ox, oy) = origin;
+    let body = &mut px[((clip.y0 - oy) * w) as usize..((clip.y1 - oy) * w) as usize];
     let chunks: Vec<std::sync::Mutex<(i32, &mut [u32])>> =
         body.chunks_mut(rows * w as usize).enumerate().map(|(i, c)| std::sync::Mutex::new((clip.y0 + (i * rows) as i32, c))).collect();
     let work = || {
@@ -876,7 +931,7 @@ fn in_bands(px: &mut [u32], w: i32, clip: IRect, threads: usize, make: &(dyn Fn(
             let mut g = c.lock().unwrap();
             let (y0, ref mut px) = *g;
             let y1 = y0 + (px.len() / w as usize) as i32;
-            let mut t = Target::band(px, w, y0, y1);
+            let mut t = Target { px, w, ox, oy: y0, clip: IRect { x0: ox, y0, x1: ox + w, y1 } };
             t.clip = t.clip.intersect(&clip);
             draw(&mut r, &mut t);
         }
@@ -904,7 +959,7 @@ pub fn render_stage_with(k: (f64, f64), w: i32, h: i32, threads: usize) -> Vec<u
         r.hires = hires;
         r
     };
-    in_bands(&mut buf, w, IRect::wh(w, h), threads, &make, &|r, t| r.render_object(stage.get(), &m, &CxForm::IDENTITY, t, Mode::Root));
+    in_bands(&mut buf, w, (0, 0), IRect::wh(w, h), threads, &make, &|r, t| r.render_object(stage.get(), &m, &CxForm::IDENTITY, t, Mode::Root));
     buf
 }
 
@@ -1027,6 +1082,10 @@ pub fn scale_nearest(src: &[u32], w: i32, h: i32, dw: i32, dh: i32) -> Vec<u32> 
 
 /// Threads for BitmapData.draw into large bitmaps (GCCS_DRAW_THREADS, else
 /// the render threads).
+/// Drawings into bitmaps covering at least this many pixels are split
+/// among the render threads.
+const BIG_DRAW: i64 = 1 << 14;
+
 fn draw_threads() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("GCCS_DRAW_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(render_threads).max(1))
@@ -1107,10 +1166,10 @@ pub fn draw_into(dst: &mut [u32], w: i32, h: i32, source: Val, matrix: &Mat, cx:
         // bounds decide (filters inside may reach a little further, which
         // only matters for this choice)
         let area = IRect::cover(b.x0, b.y0, b.x1, b.y1).intersect(&clip);
-        let big = !area.is_empty() && (area.w() as i64) * (area.h() as i64) >= 1 << 17;
+        let big = !area.is_empty() && (area.w() as i64) * (area.h() as i64) >= BIG_DRAW;
         let threads = if big { draw_threads() } else { 1 };
         let t0 = stats::start();
-        in_bands(dst, w, clip, threads, &make, &|r, t| r.render_object(src.get(), matrix, cx, t, Mode::Root));
+        in_bands(dst, w, (0, 0), clip, threads, &make, &|r, t| r.render_object(src.get(), matrix, cx, t, Mode::Root));
         stats::add(13, t0);
     } else {
         // a blend mode applies within the object's bounds (plus a pixel of
@@ -1120,11 +1179,11 @@ pub fn draw_into(dst: &mut [u32], w: i32, h: i32, source: Val, matrix: &Mat, cx:
             return;
         }
         let mut buf = vec![0u32; (area.w() * area.h()) as usize];
-        let mut r = make();
-        {
-            let mut lt = Target::part(&mut buf, area, (0, 0));
-            r.render_object(o, matrix, cx, &mut lt, Mode::Root);
-        }
+        let big = (area.w() as i64) * (area.h() as i64) >= BIG_DRAW;
+        let threads = if big { draw_threads() } else { 1 };
+        let t0 = stats::start();
+        in_bands(&mut buf, area.w(), (area.x0, area.y0), area, threads, &make, &|r, t| r.render_object(src.get(), matrix, cx, t, Mode::Root));
+        stats::add(13, t0);
         let mut t = Target::new(dst, w, h);
         t.clip = clip;
         composite(&buf, area, &Cx::IDENTITY, mode, &mut t);

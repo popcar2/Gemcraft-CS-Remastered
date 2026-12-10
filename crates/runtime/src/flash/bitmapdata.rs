@@ -591,7 +591,7 @@ fn ctor(t: Val, a: &[Val]) -> R {
     let transparent = arg_bool(a, 2, true);
     let fill = if a.len() > 3 { color_arg(a, 3)? } else { 0xFFFF_FFFF };
     if w <= 0 || h <= 0 || w > 8191 || h > 8191 || (w as i64) * (h as i64) > 16_777_215 {
-        if std::env::var_os("GCCS_TRACE_ERRORS").is_some() {
+        if crate::log::env_flag!("GCCS_TRACE_ERRORS") {
             eprintln!("[trace] new BitmapData({w}, {h}) of {}", o.class().full_name);
         }
         return Err(throw_error(ErrKind::Argument, "Error #2015: Invalid BitmapData."));
@@ -630,7 +630,33 @@ fn copy_pixels(t: Val, a: &[Val]) -> R {
     let (x0, y0) = (0.max(-sx).max(-dx), 0.max(-sy).max(-dy));
     let x1 = sw.min(src.w as i32 - sx).min(dst.w as i32 - dx);
     let y1 = sh.min(src.h as i32 - sy).min(dst.h as i32 - dy);
-    if x0 < x1 && y0 < y1 {
+    if x0 < x1 && y0 < y1 && alpha_v.is_nullish() && src_v != t {
+        // two different bitmaps: copy straight across, by rows
+        let n = (x1 - x0) as usize;
+        let sw_ = src.w as usize;
+        let spx = &src.pixels()[..];
+        let dw = dst.w as usize;
+        let dpx = dst.pixels();
+        let out = crate::render::pool::SharedMut(dpx.as_mut_ptr());
+        let rows = (y1 - y0) as usize;
+        let piece = if n * rows >= 1 << 17 { (32768 / n).max(1) } else { rows };
+        crate::render::pool::par_for(rows, piece, &|range| {
+            for r in range {
+                let y = y0 + r as i32;
+                let row = &spx[(sy + y) as usize * sw_ + (sx + x0) as usize..][..n];
+                // rows are disjoint
+                let d = unsafe { out.slice((dy + y) as usize * dw + (dx + x0) as usize, n) };
+                match (blend, dst_transparent) {
+                    (false, true) => d.copy_from_slice(row),
+                    (false, false) => d.iter_mut().zip(row).for_each(|(d, &c)| *d = c | 0xFF00_0000),
+                    (true, t) => d.iter_mut().zip(row).for_each(|(d, &c)| {
+                        let out = blend_over(*d, c);
+                        *d = if t { out } else { out | 0xFF00_0000 };
+                    }),
+                }
+            }
+        });
+    } else if x0 < x1 && y0 < y1 {
         let n = (x1 - x0) as usize;
         // copy through a buffer: source and destination may be the same bitmap
         let mut buf = Vec::with_capacity(n * (y1 - y0) as usize);
@@ -892,7 +918,10 @@ fn draw(t: Val, a: &[Val]) -> R {
         let what = source.as_obj().map(|o| o.class().full_name.to_string()).unwrap_or_default();
         eprintln!("[draw] {:.2} ms {what} into {w}x{h} clip {}x{} matrix {:?} mode {mode} clip {:?}", t0.elapsed().as_secs_f64() * 1000.0, clip.w().min(w), clip.h().min(h), (matrix.a, matrix.b, matrix.c, matrix.d, matrix.tx, matrix.ty), (clip.x0, clip.y0, clip.x1, clip.y1));
     }
-    if !transparent {
+    // only erase and alpha can lower an opaque pixel's alpha: every other
+    // blend keeps it at 255 exactly
+    let lowers_alpha = mode == crate::render::paint::B_ERASE || mode == crate::render::paint::B_ALPHA;
+    if !transparent && lowers_alpha {
         for p in px.iter_mut() {
             *p |= 0xFF00_0000;
         }
@@ -904,13 +933,13 @@ fn draw(t: Val, a: &[Val]) -> R {
         dst.unshown_draws += 1;
         if dst.unshown_draws > SCRATCH_DRAWS {
             dst.scratch = true;
-            if std::env::var_os("GCCS_TRACE_HI").is_some() {
+            if crate::log::env_flag!("GCCS_TRACE_HI") {
                 eprintln!("[hi] scratch {}x{} (had copy: {})", dst.w, dst.h, dst.hi.is_some());
             }
             dst.hi = None;
         }
     }
-    if std::env::var_os("GCCS_TRACE_HI").is_some() && crisp && dst.hi.is_none() {
+    if crate::log::env_flag!("GCCS_TRACE_HI") && crisp && dst.hi.is_none() {
         let what = source.as_obj().map(|o| o.class().full_name.to_string()).unwrap_or_default();
         eprintln!("[hi] draw {what} into {}x{} at {:?}", w, h, (matrix.a, matrix.d, matrix.tx, matrix.ty));
     }
@@ -921,7 +950,7 @@ fn draw(t: Val, a: &[Val]) -> R {
         let hclip = IRect { x0, y0, x1, y1 };
         let scale = hi.sx.min(hi.sy);
         crate::render::draw_into(&mut hi.px, hi.w as i32, hi.h as i32, source, &hm, &cx, mode, hclip, smoothing, scale, true);
-        if !transparent {
+        if !transparent && lowers_alpha {
             for p in hi.px.iter_mut() {
                 *p |= 0xFF00_0000;
             }
@@ -940,6 +969,16 @@ fn filter_arg(v: Val) -> RF<Filter> {
 }
 
 fn apply_filter(t: Val, a: &[Val]) -> R {
+    if !crate::log::env_flag!("GCCS_TRACE_FILTERS") {
+        return apply_filter_now(t, a);
+    }
+    let t0 = crate::clock::ticks();
+    let r = apply_filter_now(t, a);
+    eprintln!("[filter]   took {:.2} ms", crate::clock::ticks_to_ms(crate::clock::ticks() - t0));
+    r
+}
+
+fn apply_filter_now(t: Val, a: &[Val]) -> R {
     let src_v = arg(a, 0);
     if src_v.is_nullish() {
         return Err(null_arg("sourceBitmapData"));
@@ -954,8 +993,33 @@ fn apply_filter(t: Val, a: &[Val]) -> R {
     if sw == 0 || sh == 0 || (lw as i64) * (lh as i64) > 64 * 1024 * 1024 {
         return Ok(Val::UNDEF);
     }
-    if std::env::var_os("GCCS_TRACE_FILTERS").is_some() {
-        eprintln!("[filter] {:?} on {sw}x{sh} (layer {lw}x{lh})", std::mem::discriminant(&f));
+    if crate::log::env_flag!("GCCS_TRACE_FILTERS") {
+        eprintln!("[filter] {f:?} rect ({sx},{sy},{sw},{sh}) to ({dx},{dy}) same={}", src_v == t);
+    }
+    // a blur of at most 1 pixel changes nothing
+    if let Filter::Blur { bx, by, q } = f {
+        if src_v == t && (dx as i32, dy as i32) == (sx, sy) && (q == 0 || (bx <= 1.0 && by <= 1.0)) {
+            return Ok(Val::UNDEF);
+        }
+    }
+    // a color matrix over whole rows of a bitmap onto itself works in place
+    // (no layer to fill and copy back: the game recolors its whole map so)
+    if let Filter::Matrix(_) = f {
+        let dst = bmp(t)?;
+        let (bw, bh) = (dst.w as i32, dst.h as i32);
+        if src_v == t && (dx as i32, dy as i32) == (sx, sy) && sx == 0 && sw == bw && sy >= 0 && sy + sh <= bh {
+            let opaque = !dst.transparent;
+            let rows = &mut dst.pixels()[(sy * bw) as usize..((sy + sh) * bw) as usize];
+            crate::render::filters::apply(&f, rows, bw as usize, sh as usize);
+            if opaque {
+                rows.iter_mut().for_each(|p| *p |= 0xFF00_0000);
+            }
+            if dst.hi.is_some() {
+                apply_filter_hi(t, src_v, &f, (sx, sy, sw, sh), (sx, sy), (sx, sy, sw, sh))?;
+            }
+            dst.touch_hi();
+            return Ok(Val::UNDEF);
+        }
     }
     let src = bmp(src_v)?;
     let mut layer = vec![0u32; (lw * lh) as usize];

@@ -87,7 +87,6 @@ pub struct Vm {
     /// run after marking, before sweeping: drop unmarked entries from weak lists
     pub weak_hooks: Vec<fn()>,
     pub missing: FxHashSet<String>,
-    pub start: std::time::Instant,
     /// fixed clock for headless and replay runs (advanced by the frame loop)
     pub virtual_ms: Option<f64>,
 }
@@ -158,7 +157,6 @@ impl Vm {
             root_hooks: Vec::new(),
             weak_hooks: Vec::new(),
             missing: FxHashSet::default(),
-            start: std::time::Instant::now(),
             virtual_ms: None,
         }
     }
@@ -308,5 +306,5 @@ pub fn now_ms() -> f64 {
     if let Some(t) = v.virtual_ms {
         return t;
     }
-    v.start.elapsed().as_secs_f64() * 1000.0
+    crate::clock::now_ms()
 }

@@ -89,6 +89,10 @@ struct App {
     /// time not yet run as game frames, in seconds
     behind: f64,
     last: f64,
+    /// when the frame was last drawn
+    last_drawn: f64,
+    /// the GPU in use was printed
+    gpu_reported: bool,
     /// a game frame ran since the last drawing
     dirty: bool,
     fullscreen: bool,
@@ -170,6 +174,8 @@ impl App {
             mode: o.scale_mode,
             behind: 0.0,
             last: date::now(),
+            last_drawn: 0.0,
+            gpu_reported: false,
             dirty: true,
             fullscreen: o.fullscreen,
             mods: (false, false, false),
@@ -324,6 +330,13 @@ impl EventHandler for App {
             if let Some(s) = &mut self.stats {
                 s.1 += 1;
             }
+            // while frames are slow (loading), show one at least every
+            // tenth of a second instead of running slow frames unseen
+            let t = date::now();
+            if t - now > step && t - self.last_drawn >= 0.1 {
+                self.behind = 0.0;
+                break;
+            }
         }
         self.sync_window();
         if self.quit_at.is_some_and(|t| now >= t) {
@@ -342,6 +355,7 @@ impl EventHandler for App {
         let (w, h) = self.size;
         if self.dirty && w > 0 && h > 0 {
             self.dirty = false;
+            self.last_drawn = date::now();
             let t0 = date::now();
             let px = render::render_frame(w, h);
             if let Some(s) = &mut self.stats {
@@ -364,6 +378,10 @@ impl EventHandler for App {
         self.draw_cursor();
         self.ctx.end_render_pass();
         self.ctx.commit_frame();
+        if !self.gpu_reported {
+            self.gpu_reported = true;
+            crate::gpu::report();
+        }
     }
 
     fn resize_event(&mut self, w: f32, h: f32) {

@@ -67,7 +67,7 @@ pub fn set_native(name: &'static str) {
 
 /// Raise a runtime error as an AS3 exception.
 pub fn throw_error(kind: ErrKind, msg: &str) -> Thrown {
-    if std::env::var_os("GCCS_TRACE_ERRORS").is_some() {
+    if crate::log::env_flag!("GCCS_TRACE_ERRORS") {
         eprintln!("[throw] {:?}: {} (in native {})", kind, msg, unsafe { CUR_NATIVE });
     }
     let v = new_error(kind, msg);
