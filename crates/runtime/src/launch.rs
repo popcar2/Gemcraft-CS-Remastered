@@ -23,11 +23,18 @@ pub struct Options {
     pub module_out: Option<PathBuf>,
     /// list the Flash/AIR classes the game uses and which are implemented
     pub api_report: bool,
+    /// run without a window, on a fixed clock
+    pub headless: bool,
+    /// frames to run headless
+    pub frames: u32,
+    /// print the display list when the run ends
+    pub dump_tree: bool,
 }
 
 pub struct Game {
     pub swf_path: PathBuf,
-    pub swf_bytes: Vec<u8>,
+    /// the parsed game file; it lives as long as the program
+    pub swf: &'static swf::Swf<'static>,
     pub abc: Vec<u8>,
     /// fully qualified name of the document class (SymbolClass id 0)
     pub doc_class: String,
@@ -42,6 +49,9 @@ pub fn parse_args() -> Result<Options, String> {
         compile_only: false,
         module_out: None,
         api_report: false,
+        headless: false,
+        frames: 300,
+        dump_tree: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
@@ -49,6 +59,9 @@ pub fn parse_args() -> Result<Options, String> {
             "--recompile" => o.recompile = true,
             "--compile-only" => o.compile_only = true,
             "--api-report" => o.api_report = true,
+            "--headless" => o.headless = true,
+            "--dump-tree" => o.dump_tree = true,
+            "--frames" => o.frames = it.next().ok_or("--frames needs a number")?.parse().map_err(|_| "bad --frames")?,
             "--module-out" => o.module_out = Some(it.next().ok_or("--module-out needs a path")?.into()),
             "--threads" => {
                 o.threads = it.next().ok_or("--threads needs a number")?.parse().map_err(|_| "bad --threads")?
@@ -62,6 +75,9 @@ pub fn parse_args() -> Result<Options, String> {
                      --compile-only    translate, print hashes and exit\n  \
                      --module-out F    also write the native module to F\n  \
                      --api-report      list the Flash APIs the game uses and their status\n  \
+                     --headless        run without a window, on a fixed 30 fps clock\n  \
+                     --frames N        frames to run headless (default 300)\n  \
+                     --dump-tree       print the display list at the end of the run\n  \
                      --threads N       translation threads (default: all cores)"
                 );
                 std::process::exit(0);
@@ -92,9 +108,16 @@ fn find_swf(given: Option<PathBuf>) -> Result<PathBuf, String> {
 }
 
 /// The SWF's single ABC block and its document class name.
-pub fn extract_abc(swf_bytes: &[u8]) -> Result<(Vec<u8>, String), String> {
-    let buf = swf::decompress_swf(swf_bytes).map_err(|e| format!("not a readable SWF: {e}"))?;
-    let parsed = swf::parse_swf(&buf).map_err(|e| format!("SWF parse error: {e}"))?;
+/// Decompress and parse the game file. It is kept for the whole run: assets
+/// are read straight from it.
+pub fn load_swf(swf_bytes: &[u8]) -> Result<&'static swf::Swf<'static>, String> {
+    let buf: &'static swf::SwfBuf =
+        Box::leak(Box::new(swf::decompress_swf(swf_bytes).map_err(|e| format!("not a readable SWF: {e}"))?));
+    let parsed = swf::parse_swf(buf).map_err(|e| format!("SWF parse error: {e}"))?;
+    Ok(Box::leak(Box::new(parsed)))
+}
+
+pub fn extract_abc(parsed: &swf::Swf) -> Result<(Vec<u8>, String), String> {
     let mut blocks = vec![];
     let mut doc = None;
     for t in &parsed.tags {
@@ -221,7 +244,9 @@ pub fn prepare(o: &Options) -> Result<Game, String> {
     let swf_path = find_swf(o.swf.clone())?;
     let swf_bytes = std::fs::read(&swf_path).map_err(|e| format!("{}: {e}", swf_path.display()))?;
     let swf_sha = Sha256::digest(&swf_bytes);
-    let (abc, doc_class) = extract_abc(&swf_bytes)?;
+    let swf = load_swf(&swf_bytes)?;
+    drop(swf_bytes);
+    let (abc, doc_class) = extract_abc(swf)?;
     let abc_hash = codegen::swf_hash(&abc);
     let name = cache_name(&swf_sha);
 
@@ -242,5 +267,5 @@ pub fn prepare(o: &Options) -> Result<Game, String> {
             m
         }
     };
-    Ok(Game { swf_path, swf_bytes, abc, doc_class, module })
+    Ok(Game { swf_path, swf, abc, doc_class, module })
 }

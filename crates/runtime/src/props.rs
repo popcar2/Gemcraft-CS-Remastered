@@ -75,7 +75,10 @@ pub fn call_method(m: &MethodRef, this: Val, args: &[Val]) -> RF<Val> {
                 Ok(Val(r))
             }
         }
-        Func::Native(f, _) => f(this, args),
+        Func::Native(f, name) => {
+            crate::errors::set_native(name);
+            f(this, args)
+        }
         Func::Abstract(i) => Err(throw_error(ErrKind::Type, &format!("Error #1001: method {} is abstract", i))),
     }
 }

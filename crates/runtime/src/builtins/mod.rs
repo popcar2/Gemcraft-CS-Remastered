@@ -7,6 +7,7 @@
 
 pub mod array;
 pub mod bytearray;
+pub mod json;
 pub mod math;
 pub mod object;
 pub mod primitives;
@@ -272,4 +273,6 @@ pub fn install() {
     vector::install();
     math::install();
     bytearray::install();
+    json::install();
+    crate::flash::install();
 }

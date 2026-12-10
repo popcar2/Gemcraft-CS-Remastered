@@ -8,6 +8,7 @@ mod abcrt;
 mod builtins;
 mod conv;
 mod errors;
+mod flash;
 mod gc;
 mod imports;
 mod launch;
@@ -15,6 +16,7 @@ mod loader;
 mod log;
 mod object;
 mod props;
+mod swfdata;
 mod vm;
 
 use gc::Val;
@@ -30,6 +32,7 @@ fn report_uncaught(context: &str) {
 fn boot(game: &launch::Game) -> Result<Val, String> {
     vm::install(Vm::new());
     builtins::install();
+    swfdata::load(game.swf);
     let entries = loader::map(&game.module)?;
     let abc = swf::avm2::read::Reader::new(&game.abc).read().map_err(|e| format!("ABC parse error: {e}"))?;
     let rt = abcrt::load(abc, entries);
@@ -57,13 +60,40 @@ fn boot(game: &launch::Game) -> Result<Val, String> {
             return Err("could not load the document class".into());
         }
     };
-    match props::construct_value(cls, &[]) {
+    let c = props::class_of_value(cls);
+    if c.is_null() {
+        return Err(format!("{} is not a class", game.doc_class));
+    }
+    match flash::display::start(c) {
         Ok(v) => Ok(v),
         Err(_) => {
             report_uncaught("constructing the document class");
             Err("the document class constructor failed".into())
         }
     }
+}
+
+/// Run the game without a window for a number of frames, on a fixed clock.
+fn run_headless(frames: u32) -> i32 {
+    let rate = flash::display::player().frame_rate.max(1.0);
+    for i in 0..frames {
+        vm().virtual_ms = Some(i as f64 * 1000.0 / rate);
+        flash::display::run_frame();
+        flash::media::tick();
+        if vm().heap.should_collect() {
+            vm().collect();
+        }
+        if let Some(code) = flash::display::player().exit_requested {
+            eprintln!("the game asked to exit (code {code}) at frame {i}");
+            return code;
+        }
+    }
+    let (o, s) = vm().collect();
+    eprintln!(
+        "ran {frames} frames; {} live objects after collecting {o} objects and {s} strings",
+        vm().heap.objects.len()
+    );
+    0
 }
 
 /// Every Flash/AIR class the game names, and whether the runtime provides it.
@@ -98,6 +128,89 @@ fn api_report(abc_bytes: &[u8]) -> Result<(), String> {
         println!("{} {}", if ok { "ok     " } else { "MISSING" }, n);
     }
     println!("\n{have} implemented, {missing} missing");
+
+    // Members: names used by property opcodes that no game trait defines.
+    // These belong to library classes (or are dynamic properties); a name is
+    // "ok" if some native class or the global object defines it.
+    use swf::avm2::types::{Op, Trait};
+    use swf::extensions::ReadSwfExt;
+    let mut defined = std::collections::HashSet::new();
+    let mut def = |ts: &[Trait]| {
+        for t in ts {
+            if let Some(Multiname::QName { name, .. }) = pool.multinames.get(t.name.0 as usize - 1) {
+                defined.insert(s(name.0));
+            }
+        }
+    };
+    for (i, c) in abc.instances.iter().zip(&abc.classes) {
+        def(&i.traits);
+        def(&c.traits);
+    }
+    for sc in &abc.scripts {
+        def(&sc.traits);
+    }
+    for b in &abc.method_bodies {
+        def(&b.traits);
+    }
+    let mn_name = |i: u32| -> Option<String> {
+        match pool.multinames.get(i as usize - 1)? {
+            Multiname::QName { name, .. } | Multiname::Multiname { name, .. } | Multiname::RTQName { name } => {
+                Some(s(name.0))
+            }
+            Multiname::QNameA { name, .. } | Multiname::MultinameA { name, .. } | Multiname::RTQNameA { name } => {
+                Some(s(name.0))
+            }
+            _ => None,
+        }
+    };
+    let mut used = std::collections::BTreeSet::new();
+    for b in &abc.method_bodies {
+        let code = &b.code[..];
+        let mut r = swf::avm2::read::Reader::new(code);
+        while r.pos(code) < code.len() {
+            let Ok(op) = r.read_op() else { break };
+            let idx = match op {
+                Op::GetProperty { index }
+                | Op::SetProperty { index }
+                | Op::InitProperty { index }
+                | Op::GetSuper { index }
+                | Op::SetSuper { index }
+                | Op::CallProperty { index, .. }
+                | Op::CallPropLex { index, .. }
+                | Op::CallPropVoid { index, .. }
+                | Op::CallSuper { index, .. }
+                | Op::CallSuperVoid { index, .. }
+                | Op::ConstructProp { index, .. } => index.0,
+                _ => continue,
+            };
+            if let Some(n) = mn_name(idx) {
+                if !n.is_empty() && !defined.contains(&n) {
+                    used.insert(n);
+                }
+            }
+        }
+    }
+    let vm_ = vm();
+    let mut native_names = std::collections::HashSet::new();
+    for &c in vm_.classes_by_name.values() {
+        for t in unsafe { [&(*c).itraits, &(*c).ctraits] } {
+            for k in t.by_name.keys() {
+                native_names.insert(unsafe { (**k).to_string_lossy() });
+            }
+        }
+    }
+    let gl = unsafe { &(*(*vm_.native_global).class).itraits };
+    for k in gl.by_name.keys() {
+        native_names.insert(unsafe { (**k).to_string_lossy() });
+    }
+    let (mut mh, mut mm) = (0, 0);
+    println!("\nmembers used by the game and not defined by it:");
+    for n in &used {
+        let ok = native_names.contains(n);
+        if ok { mh += 1 } else { mm += 1 }
+        println!("{} .{}", if ok { "ok     " } else { "MISSING" }, n);
+    }
+    println!("\n{mh} member names provided, {mm} not provided (some may be dynamic properties)");
     Ok(())
 }
 
@@ -126,16 +239,22 @@ fn main() {
         }
         return;
     }
-    match boot(&game) {
-        Ok(doc) => {
-            let n = vm().missing.len();
-            eprintln!("booted: document object {:?}; {} unimplemented API(s) reported", doc, n);
-            let (o, s) = vm().collect();
-            eprintln!("gc: freed {o} objects, {s} strings");
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
-            std::process::exit(1);
-        }
+    if let Err(e) = boot(&game) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
     }
+    if !opts.headless {
+        eprintln!("the game window is not available yet; running headless (see --headless)");
+    }
+    let code = run_headless(opts.frames);
+    if opts.dump_tree {
+        let mut out = String::new();
+        flash::display::dump_tree(flash::display::player().stage, 0, &mut out);
+        print!("{out}");
+    }
+    let n = vm().missing.len();
+    if n > 0 {
+        eprintln!("{n} unimplemented API(s) were used");
+    }
+    std::process::exit(code);
 }

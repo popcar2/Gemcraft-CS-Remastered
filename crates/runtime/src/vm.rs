@@ -84,8 +84,12 @@ pub struct Vm {
     pub native_global: *mut Obj,
     pub roots: Vec<Val>,
     pub root_hooks: Vec<fn(&mut Marker)>,
+    /// run after marking, before sweeping: drop unmarked entries from weak lists
+    pub weak_hooks: Vec<fn()>,
     pub missing: FxHashSet<String>,
     pub start: std::time::Instant,
+    /// fixed clock for headless and replay runs (advanced by the frame loop)
+    pub virtual_ms: Option<f64>,
 }
 
 struct VmCell(UnsafeCell<Option<Vm>>);
@@ -152,8 +156,10 @@ impl Vm {
             native_global: std::ptr::null_mut(),
             roots: Vec::new(),
             root_hooks: Vec::new(),
+            weak_hooks: Vec::new(),
             missing: FxHashSet::default(),
             start: std::time::Instant::now(),
+            virtual_ms: None,
         }
     }
 
@@ -290,10 +296,17 @@ impl Vm {
             h(&mut m);
         }
         m.drain();
+        for h in self.weak_hooks.clone() {
+            h();
+        }
         self.heap.sweep()
     }
 }
 
 pub fn now_ms() -> f64 {
-    vm().start.elapsed().as_secs_f64() * 1000.0
+    let v = vm();
+    if let Some(t) = v.virtual_ms {
+        return t;
+    }
+    v.start.elapsed().as_secs_f64() * 1000.0
 }

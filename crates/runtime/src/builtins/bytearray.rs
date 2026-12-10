@@ -10,6 +10,13 @@ pub struct ByteArrayData {
     pub data: Vec<u8>,
     pub pos: usize,
     pub little: bool,
+    /// set for a FileStream: the open file, written back on close
+    pub file: Option<Box<FileBinding>>,
+}
+
+pub struct FileBinding {
+    pub path: std::path::PathBuf,
+    pub writable: bool,
 }
 
 pub fn ba(this: Val) -> RF<&'static mut ByteArrayData> {
