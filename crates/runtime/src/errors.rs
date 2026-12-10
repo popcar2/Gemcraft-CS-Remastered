@@ -17,9 +17,10 @@ pub enum ErrKind {
     Eof,
     Io,
     Security,
+    Syntax,
 }
 
-const KINDS: [(ErrKind, &str, &str); 9] = [
+const KINDS: [(ErrKind, &str, &str); 10] = [
     (ErrKind::Error, "", "Error"),
     (ErrKind::Type, "", "TypeError"),
     (ErrKind::Range, "", "RangeError"),
@@ -29,13 +30,14 @@ const KINDS: [(ErrKind, &str, &str); 9] = [
     (ErrKind::Eof, "flash.errors", "EOFError"),
     (ErrKind::Io, "flash.errors", "IOError"),
     (ErrKind::Security, "", "SecurityError"),
+    (ErrKind::Syntax, "", "SyntaxError"),
 ];
 
 pub struct ErrorClasses {
-    pub classes: [*mut ClassRt; 9],
+    pub classes: [*mut ClassRt; 10],
 }
 
-static mut ERRORS: ErrorClasses = ErrorClasses { classes: [std::ptr::null_mut(); 9] };
+static mut ERRORS: ErrorClasses = ErrorClasses { classes: [std::ptr::null_mut(); 10] };
 
 fn error_id(msg: &str) -> i32 {
     // "Error #1009: ..." -> 1009
@@ -55,10 +57,18 @@ pub fn new_error(kind: ErrKind, msg: &str) -> Val {
     v
 }
 
+static mut CUR_NATIVE: &str = "";
+
+/// Remember the native method being entered (named in traced errors).
+#[inline(always)]
+pub fn set_native(name: &'static str) {
+    unsafe { CUR_NATIVE = name };
+}
+
 /// Raise a runtime error as an AS3 exception.
 pub fn throw_error(kind: ErrKind, msg: &str) -> Thrown {
     if std::env::var_os("GCCS_TRACE_ERRORS").is_some() {
-        eprintln!("[throw] {:?}: {}", kind, msg);
+        eprintln!("[throw] {:?}: {} (in native {})", kind, msg, unsafe { CUR_NATIVE });
     }
     let v = new_error(kind, msg);
     vm().throw(v)
