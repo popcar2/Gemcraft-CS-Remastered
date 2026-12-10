@@ -34,7 +34,39 @@ pub struct BmpData {
     pub version: u64,
     /// the high-resolution copy, if any
     pub hi: Option<Box<Hi>>,
+    /// shown at the output resolution: on the stage, or drawn into a bitmap
+    /// that has a high-resolution copy
+    pub shown: std::sync::atomic::AtomicBool,
+    /// drawings into it while it had never been shown; past
+    /// SCRATCH_DRAWS it is taken for a scratch bitmap (textures the game
+    /// builds from many stamps) and keeps no high-resolution copy
+    unshown_draws: u32,
+    pub scratch: bool,
 }
+
+/// Scratch bitmaps the renderer has just shown; they get a smoothly
+/// upscaled copy before the next frame runs (see `promote_shown`).
+pub static SHOWN_SCRATCH: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Give the scratch bitmaps shown since the last frame a high-resolution
+/// copy, upscaled smoothly from their pixels (their drawings were not kept
+/// at full resolution). Runs before game code, so the bitmaps the renderer
+/// saw are all still alive.
+pub fn promote_shown() {
+    let list = std::mem::take(&mut *SHOWN_SCRATCH.lock().unwrap());
+    for p in list {
+        let b = unsafe { &mut *(p as *mut BmpData) };
+        if b.disposed || b.hi.is_some() {
+            continue;
+        }
+        b.scratch = false;
+        if b.want_hi() {
+            b.upscale_hi();
+        }
+    }
+}
+
+const SCRATCH_DRAWS: u32 = 32;
 
 /// A copy of a bitmap's pixels at a higher resolution, for display.
 pub struct Hi {
@@ -130,7 +162,7 @@ impl NativeData for BmpData {
 impl BmpData {
     pub fn new(w: u32, h: u32, transparent: bool, fill: u32) -> BmpData {
         let c = premul(if transparent { fill } else { fill | 0xFF00_0000 });
-        BmpData { w, h, transparent, px: vec![c; (w * h) as usize], pending: None, disposed: false, locked: false, version: 0, hi: None }
+        BmpData { w, h, transparent, px: vec![c; (w * h) as usize], pending: None, disposed: false, locked: false, version: 0, hi: None, shown: Default::default(), unshown_draws: 0, scratch: false }
     }
 
     /// The pixels, decoding a library bitmap on first access.
@@ -193,7 +225,7 @@ impl BmpData {
             return true;
         }
         let s = crate::render::backing_scale();
-        if s <= 1.0 || self.w == 0 || self.h == 0 {
+        if s <= 1.0 || self.w == 0 || self.h == 0 || self.scratch {
             return false;
         }
         // a bitmap larger than the stage already has more pixels than it
@@ -214,6 +246,31 @@ impl BmpData {
         self.hi = Some(Box::new(Hi { w, h, sx: w as f64 / self.w as f64, sy: h as f64 / self.h as f64, px: vec![0; n as usize] }));
         self.resync(0, 0, self.w as i32, self.h as i32);
         true
+    }
+
+    /// Fill the copy by bilinear upscaling of the logical pixels.
+    fn upscale_hi(&mut self) {
+        let (lw, lh) = (self.w as usize, self.h as usize);
+        let px = &self.px;
+        let Some(hi) = self.hi.as_deref_mut() else { return };
+        let (sx, sy) = (hi.sx, hi.sy);
+        let at = |x: isize, y: isize| px[y.clamp(0, lh as isize - 1) as usize * lw + x.clamp(0, lw as isize - 1) as usize];
+        for j in 0..hi.h as usize {
+            let v = (j as f64 + 0.5) / sy - 0.5;
+            let (y0, fy) = (v.floor() as isize, v - v.floor());
+            for i in 0..hi.w as usize {
+                let u = (i as f64 + 0.5) / sx - 0.5;
+                let (x0, fx) = (u.floor() as isize, u - u.floor());
+                let c = [at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1)];
+                let w = [(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy];
+                let mut o = 0u32;
+                for sh in [0, 8, 16, 24] {
+                    let ch: f64 = (0..4).map(|k| ((c[k] >> sh) & 0xFF) as f64 * w[k]).sum();
+                    o |= ((ch + 0.5) as u32).min(255) << sh;
+                }
+                hi.px[j * hi.w as usize + i] = o;
+            }
+        }
     }
 
     /// Reads this bitmap at logical positions (from its copy if any).
@@ -843,6 +900,16 @@ fn draw(t: Val, a: &[Val]) -> R {
     // vectors and text, or a bitmap with a copy of its own, are drawn into
     // this bitmap's copy at full resolution
     let crisp = crate::render::gains_resolution(source);
+    if !dst.shown.load(std::sync::atomic::Ordering::Relaxed) && !dst.scratch {
+        dst.unshown_draws += 1;
+        if dst.unshown_draws > SCRATCH_DRAWS {
+            dst.scratch = true;
+            if std::env::var_os("GCCS_TRACE_HI").is_some() {
+                eprintln!("[hi] scratch {}x{} (had copy: {})", dst.w, dst.h, dst.hi.is_some());
+            }
+            dst.hi = None;
+        }
+    }
     if std::env::var_os("GCCS_TRACE_HI").is_some() && crisp && dst.hi.is_none() {
         let what = source.as_obj().map(|o| o.class().full_name.to_string()).unwrap_or_default();
         eprintln!("[hi] draw {what} into {}x{} at {:?}", w, h, (matrix.a, matrix.d, matrix.tx, matrix.ty));

@@ -127,6 +127,7 @@ fn screenshot(path: &std::path::Path, k: f64) {
 /// One frame of the game: queued input, then the frame's phases. True
 /// when the game has asked to quit.
 pub fn frame() -> bool {
+    flash::bitmapdata::promote_shown();
     flash::input::process();
     flash::display::run_frame();
     flash::media::tick();

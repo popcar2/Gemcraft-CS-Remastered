@@ -342,6 +342,9 @@ impl Renderer {
             self.fill_rect((0.0, 0.0, w as f64, h as f64), None, 0xFFFF_FFFF, m, cx, t);
             return;
         }
+        if self.hires {
+            mark_shown(b);
+        }
         let (px, w, h, m) = match (&b.hi, self.hires) {
             (Some(hi), true) => (&hi.px[..], hi.w, hi.h, snap(m.mul(&Mat { a: 1.0 / hi.sx, d: 1.0 / hi.sy, ..Mat::IDENTITY }), hi.w, hi.h)),
             _ => (b.px_ref(), w, h, *m),
@@ -653,6 +656,14 @@ impl Renderer {
 /// (more than one for a high-resolution copy, used when `hires`).
 type Pixels = (&'static [u32], u32, u32, (f64, f64));
 
+/// Note that a bitmap was shown at the output resolution.
+fn mark_shown(b: &crate::flash::bitmapdata::BmpData) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !b.shown.load(Relaxed) && !b.shown.swap(true, Relaxed) && b.scratch {
+        crate::flash::bitmapdata::SHOWN_SCRATCH.lock().unwrap().push(b as *const _ as usize);
+    }
+}
+
 fn bitmap_pixels(src: &BmpRef, hires: bool) -> Option<Pixels> {
     match src {
         BmpRef::Symbol(id) => {
@@ -661,6 +672,9 @@ fn bitmap_pixels(src: &BmpRef, hires: bool) -> Option<Pixels> {
         }
         BmpRef::Data(v) => {
             let b = unsafe { &*bmp_ptr(*v)? };
+            if hires {
+                mark_shown(b);
+            }
             if let (Some(hi), true) = (&b.hi, hires) {
                 let px: &'static [u32] = unsafe { &*(&hi.px[..] as *const [u32]) };
                 return Some((px, hi.w, hi.h, (hi.sx, hi.sy)));
