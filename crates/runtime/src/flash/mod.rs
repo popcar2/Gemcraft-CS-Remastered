@@ -12,6 +12,7 @@ pub mod events;
 pub mod filters;
 pub mod geom;
 pub mod graphics;
+pub mod input;
 pub mod media;
 pub mod misc;
 pub mod steam;

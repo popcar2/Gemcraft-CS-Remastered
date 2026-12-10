@@ -570,6 +570,32 @@ fn html_to_text(s: &str) -> String {
     out
 }
 
+/// A key typed while `target` has the focus: edits an input text field.
+pub fn key_typed(target: *mut Obj, key_code: u32, char_code: u32) {
+    let v = Val::obj(target);
+    let Ok(d) = td(v) else { return };
+    if !d.input {
+        return;
+    }
+    let mut text = d.text.clone();
+    match key_code {
+        8 => {
+            text.pop();
+        }
+        _ if char_code >= 32 && char_code != 127 => {
+            if d.max_chars > 0 && text.len() >= d.max_chars as usize {
+                return;
+            }
+            text.extend(char::from_u32(char_code).unwrap_or('?').encode_utf16(&mut [0; 2]).iter());
+        }
+        13 if d.multiline => text.push('\r' as u16),
+        _ => return,
+    }
+    d.set_text(&text);
+    let (e, _) = super::events::new_event(cls().event, "change", true);
+    super::display::report(super::events::dispatch(v, e).map(|_| ()), "change");
+}
+
 pub fn td(this: Val) -> RF<&'static mut TextData> {
     match &mut dsp(this)?.kind {
         DKind::Text(t) => Ok(unsafe { &mut *(&mut **t as *mut TextData) }),

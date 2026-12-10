@@ -74,11 +74,66 @@ fn boot(game: &launch::Game) -> Result<Val, String> {
     }
 }
 
+/// One step of a headless input script.
+enum Step {
+    Input(flash::input::Input),
+    Shot(std::path::PathBuf),
+}
+
+/// Parse "FRAME:ACTION ARGS; ..." (positions in stage pixels).
+fn parse_script(s: &str) -> Result<Vec<(u32, Step)>, String> {
+    use flash::input::Input;
+    let mut out = Vec::new();
+    for part in s.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        let (f, act) = part.split_once(':').ok_or_else(|| format!("bad input step {part:?}: no FRAME:"))?;
+        let f: u32 = f.trim().parse().map_err(|_| format!("bad frame in {part:?}"))?;
+        let w: Vec<&str> = act.split_whitespace().collect();
+        let num = |i: usize| -> Result<f64, String> { w.get(i).and_then(|v| v.parse().ok()).ok_or_else(|| format!("bad number in {part:?}")) };
+        match w.first().copied() {
+            Some("move") => out.push((f, Step::Input(Input::Move(num(1)?, num(2)?)))),
+            Some("down") => out.push((f, Step::Input(Input::Down(num(1)?, num(2)?, 0)))),
+            Some("up") => out.push((f, Step::Input(Input::Up(num(1)?, num(2)?, 0)))),
+            Some(c @ ("click" | "rclick")) => {
+                let b = if c == "click" { 0 } else { 1 };
+                out.push((f, Step::Input(Input::Down(num(1)?, num(2)?, b))));
+                out.push((f, Step::Input(Input::Up(num(1)?, num(2)?, b))));
+            }
+            Some("wheel") => out.push((f, Step::Input(Input::Wheel(num(1)?, num(2)?, num(3)? as i32)))),
+            Some("key") => {
+                let code = num(1)? as u32;
+                let ch = if w.len() > 2 { num(2)? as u32 } else { 0 };
+                out.push((f, Step::Input(Input::Key { down: true, code, char_code: ch })));
+                out.push((f, Step::Input(Input::Key { down: false, code, char_code: ch })));
+            }
+            Some("shot") => out.push((f, Step::Shot(w.get(1).ok_or("shot needs a file")?.into()))),
+            _ => return Err(format!("unknown input action in {part:?}")),
+        }
+    }
+    Ok(out)
+}
+
+/// Save the stage as a PNG at output scale `k`.
+fn screenshot(path: &std::path::Path, k: f64) {
+    let lib = swfdata::lib();
+    let (w, h) = ((lib.stage_w * k).round() as i32, (lib.stage_h * k).round() as i32);
+    let px = render::render_frame(w, h);
+    if let Err(e) = std::fs::write(path, render::png::encode(&px, w as u32, h as u32)) {
+        eprintln!("could not write {}: {e}", path.display());
+    }
+}
+
 /// Run the game without a window for a number of frames, on a fixed clock.
-fn run_headless(frames: u32) -> i32 {
+fn run_headless(frames: u32, script: &[(u32, Step)], k: f64) -> i32 {
     let rate = flash::display::player().frame_rate.max(1.0);
     for i in 0..frames {
         vm().virtual_ms = Some(i as f64 * 1000.0 / rate);
+        for (_, step) in script.iter().filter(|(f, _)| *f == i) {
+            match step {
+                Step::Input(e) => flash::input::push(*e),
+                Step::Shot(p) => screenshot(p, k),
+            }
+        }
+        flash::input::process();
         flash::display::run_frame();
         flash::media::tick();
         if vm().heap.should_collect() {
@@ -215,6 +270,81 @@ fn api_report(abc_bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Developer aid: print the bytecode of the game's methods whose
+/// "Class::method" name contains `pattern`.
+fn disasm(abc_bytes: &[u8], pattern: &str) -> Result<(), String> {
+    use swf::avm2::types::{Multiname, Op, Trait, TraitKind};
+    use swf::extensions::ReadSwfExt;
+    let abc = swf::avm2::read::Reader::new(abc_bytes).read().map_err(|e| format!("ABC parse error: {e}"))?;
+    let pool = &abc.constant_pool;
+    let s = |i: u32| if i == 0 { String::new() } else { String::from_utf8_lossy(&pool.strings[i as usize - 1]).into_owned() };
+    let mn = |i: u32| -> String {
+        match pool.multinames.get((i as usize).wrapping_sub(1)) {
+            Some(Multiname::QName { name, .. } | Multiname::QNameA { name, .. }) => s(name.0),
+            Some(Multiname::Multiname { name, .. } | Multiname::MultinameA { name, .. }) => s(name.0),
+            Some(Multiname::RTQName { name } | Multiname::RTQNameA { name }) => s(name.0),
+            Some(m) => format!("{m:?}"),
+            None => "*".into(),
+        }
+    };
+    let body_of: std::collections::HashMap<u32, usize> = abc.method_bodies.iter().enumerate().map(|(i, b)| (b.method.0, i)).collect();
+    let mut print = |owner: &str, t: &Trait| {
+        let m = match &t.kind {
+            TraitKind::Method { method, .. } | TraitKind::Getter { method, .. } | TraitKind::Setter { method, .. } | TraitKind::Function { function: method, .. } => method.0,
+            _ => return,
+        };
+        let name = format!("{owner}::{}", mn(t.name.0));
+        if !name.contains(pattern) {
+            return;
+        }
+        let Some(&bi) = body_of.get(&m) else { return };
+        println!("\n== {name} (method {m})");
+        let code = &abc.method_bodies[bi].code[..];
+        let mut r = swf::avm2::read::Reader::new(code);
+        while r.pos(code) < code.len() {
+            let at = r.pos(code);
+            let Ok(op) = r.read_op() else { break };
+            let text = match &op {
+                Op::GetProperty { index } => format!("GetProperty {}", mn(index.0)),
+                Op::SetProperty { index } => format!("SetProperty {}", mn(index.0)),
+                Op::InitProperty { index } => format!("InitProperty {}", mn(index.0)),
+                Op::GetLex { index } => format!("GetLex {}", mn(index.0)),
+                Op::FindPropStrict { index } => format!("FindPropStrict {}", mn(index.0)),
+                Op::FindProperty { index } => format!("FindProperty {}", mn(index.0)),
+                Op::CallProperty { index, num_args } => format!("CallProperty {} ({num_args})", mn(index.0)),
+                Op::CallPropVoid { index, num_args } => format!("CallPropVoid {} ({num_args})", mn(index.0)),
+                Op::CallPropLex { index, num_args } => format!("CallPropLex {} ({num_args})", mn(index.0)),
+                Op::ConstructProp { index, num_args } => format!("ConstructProp {} ({num_args})", mn(index.0)),
+                Op::GetSuper { index } => format!("GetSuper {}", mn(index.0)),
+                Op::SetSuper { index } => format!("SetSuper {}", mn(index.0)),
+                Op::CallSuper { index, num_args } => format!("CallSuper {} ({num_args})", mn(index.0)),
+                Op::CallSuperVoid { index, num_args } => format!("CallSuperVoid {} ({num_args})", mn(index.0)),
+                Op::PushString { value } => format!("PushString {:?}", s(value.0)),
+                Op::Coerce { index } => format!("Coerce {}", mn(index.0)),
+                Op::AsType { type_name } => format!("AsType {}", mn(type_name.0)),
+                Op::IsType { index } => format!("IsType {}", mn(index.0)),
+                Op::GetDescendants { index } => format!("GetDescendants {}", mn(index.0)),
+                Op::DeleteProperty { index } => format!("DeleteProperty {}", mn(index.0)),
+                o => format!("{o:?}"),
+            };
+            println!("  {at:5}  {text}");
+        }
+    };
+    for (i, c) in abc.instances.iter().zip(&abc.classes) {
+        let owner = mn(i.name.0);
+        for t in &i.traits {
+            print(&owner, t);
+        }
+        for t in &c.traits {
+            print(&format!("{owner}$"), t);
+        }
+        if let Some(&_b) = body_of.get(&i.init_method.0) {
+            print(&owner, &Trait { name: i.name, kind: TraitKind::Method { disp_id: 0, method: i.init_method }, metadata: vec![], is_final: false, is_override: false });
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let opts = match launch::parse_args() {
         Ok(o) => o,
@@ -231,6 +361,13 @@ fn main() {
         }
     };
     if opts.compile_only {
+        return;
+    }
+    if let Some(p) = &opts.disasm {
+        if let Err(e) = disasm(&game.abc, p) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
         return;
     }
     if opts.api_report {
@@ -250,7 +387,14 @@ fn main() {
     if !opts.headless {
         eprintln!("the game window is not available yet; running headless (see --headless)");
     }
-    let code = run_headless(opts.frames);
+    let script = match opts.input.as_deref().map(parse_script).transpose() {
+        Ok(s) => s.unwrap_or_default(),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
+    let code = run_headless(opts.frames, &script, opts.scale.clamp(0.25, 8.0));
     if opts.dump_tree {
         let mut out = String::new();
         flash::display::dump_tree(flash::display::player().stage, 0, &mut out);

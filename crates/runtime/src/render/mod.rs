@@ -861,12 +861,6 @@ fn in_bands(px: &mut [u32], w: i32, clip: IRect, threads: usize, make: &(dyn Fn(
     }
 }
 
-/// Draw the whole stage at `scale` into a new w x h frame, in bands on
-/// several threads.
-pub fn render_stage(scale: f64, w: i32, h: i32) -> Vec<u32> {
-    render_stage_with((scale, scale), w, h, render_threads())
-}
-
 /// Draw the stage scaled by (kx, ky) into a new w x h frame.
 pub fn render_stage_with(k: (f64, f64), w: i32, h: i32, threads: usize) -> Vec<u32> {
     let p = player();

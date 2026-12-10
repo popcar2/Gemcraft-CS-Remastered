@@ -203,6 +203,14 @@ fn invoke(obj: Val, evv: Val, capture_phase: bool) -> RF<()> {
         return Ok(());
     }
     e.current_target = obj;
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *TRACE.get_or_init(|| std::env::var_os("GCCS_TRACE_EVENTS").is_some()) {
+        let name = unsafe { (*ty).to_string_lossy() };
+        if name != "enterFrame" && name != "exitFrame" && name != "frameConstructed" {
+            let o = obj.as_obj().map(|o| o.class().full_name.to_string()).unwrap_or_default();
+            eprintln!("[event] {name} on {o}: {} listener(s){}", list.len(), if capture_phase { " (capture)" } else { "" });
+        }
+    }
     for l in list {
         // removed during dispatch: Flash still skips it
         let still = fd(obj).map(|d| d.listeners.iter().any(|x| x.ty == ty && x.capture == l.capture && x.f.0 == l.f.0));

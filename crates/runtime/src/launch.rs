@@ -35,6 +35,10 @@ pub struct Options {
     pub scale: f64,
     /// native resolution rendering, or Flash's own pixels enlarged
     pub scale_mode: crate::render::ScaleMode,
+    /// scripted input for headless runs: "FRAME:action args; ..."
+    pub input: Option<String>,
+    /// print the bytecode of methods matching this (developer aid)
+    pub disasm: Option<String>,
 }
 
 pub struct Game {
@@ -61,6 +65,8 @@ pub fn parse_args() -> Result<Options, String> {
         screenshot: None,
         scale: 1.0,
         scale_mode: crate::render::ScaleMode::Native,
+        input: None,
+        disasm: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
@@ -79,6 +85,8 @@ pub fn parse_args() -> Result<Options, String> {
                     _ => return Err("--scale-mode needs native or exact".into()),
                 }
             }
+            "--disasm" => o.disasm = Some(it.next().ok_or("--disasm needs a pattern")?),
+            "--input" => o.input = Some(it.next().ok_or("--input needs a script")?),
             "--frames" => o.frames = it.next().ok_or("--frames needs a number")?.parse().map_err(|_| "bad --frames")?,
             "--module-out" => o.module_out = Some(it.next().ok_or("--module-out needs a path")?.into()),
             "--threads" => {
@@ -101,6 +109,9 @@ pub fn parse_args() -> Result<Options, String> {
                      --scale-mode M    native: draw vectors, text and the game's own bitmaps\n                    \
                      at the output resolution (default); exact: draw Flash's\n                    \
                      pixels at 1088x612 and enlarge them\n  \
+                     --input S         headless input script: \"FRAME:ACTION; ...\" with actions\n                    \
+                     move|down|up|click|rclick X Y, wheel X Y D, key CODE [CHAR],\n                    \
+                     shot FILE (a screenshot at --scale)\n  \
                      --threads N       translation threads (default: all cores)"
                 );
                 std::process::exit(0);

@@ -67,11 +67,6 @@ impl Pool {
         }
     }
 
-    /// Threads that run a job, counting the caller.
-    pub fn threads(&self) -> usize {
-        self.workers + 1
-    }
-
     /// Run `f` on every pool thread and on the caller, and return when all
     /// of them have finished. `f` usually pulls work items from a shared
     /// counter until none are left.

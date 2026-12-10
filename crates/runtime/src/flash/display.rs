@@ -258,6 +258,7 @@ pub struct Player {
     pub linked: FxHashMap<u16, *mut ClassRt>,
     /// set when the game asks to quit
     pub exit_requested: Option<i32>,
+    pub input: super::input::InputState,
 }
 
 static mut PLAYER: Option<Player> = None;
@@ -281,6 +282,7 @@ pub fn trace_roots(m: &mut Marker) {
         m.obj(o);
     }
     m.obj(p.focus);
+    p.input.trace(m);
     for v in [p.scale_mode, p.align, p.quality, p.display_state] {
         m.val(v);
     }
@@ -329,6 +331,7 @@ fn init_player() {
         t_removed: t("removed"),
         linked: FxHashMap::default(),
         exit_requested: None,
+        input: Default::default(),
     };
     unsafe { *std::ptr::addr_of_mut!(PLAYER) = Some(p) };
     vm_.weak_hooks.push(prune_weak);
@@ -1005,7 +1008,7 @@ fn hit_bounds(o: &Obj, sx: f64, sy: f64) -> bool {
 }
 
 /// Whether the object's own drawing (not its children) covers a local point.
-fn self_hit(o: &Obj, lx: f64, ly: f64) -> bool {
+pub fn self_hit(o: &Obj, lx: f64, ly: f64) -> bool {
     use crate::render::shape;
     let d = disp(o);
     let own = match &d.kind {
