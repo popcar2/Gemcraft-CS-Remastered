@@ -443,7 +443,16 @@ impl EventHandler for App {
     }
 
     fn quit_requested_event(&mut self) {
+        crate::flash::air::exiting();
         self.quit();
+    }
+
+    fn window_minimized_event(&mut self) {
+        crate::flash::air::focus_changed(false);
+    }
+
+    fn window_restored_event(&mut self) {
+        crate::flash::air::focus_changed(true);
     }
 }
 

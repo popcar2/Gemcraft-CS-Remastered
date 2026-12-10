@@ -20,6 +20,7 @@ mod log;
 mod object;
 mod props;
 mod render;
+mod steamclient;
 mod swfdata;
 mod vm;
 mod window;
@@ -164,6 +165,7 @@ pub fn frame() -> bool {
     flash::input::process();
     flash::display::run_frame();
     flash::media::tick();
+    flash::steam::tick();
     if vm().heap.should_collect() {
         vm().collect();
     }
@@ -444,6 +446,12 @@ fn main() {
     if !opts.headless {
         audio::start();
     }
+    // the real folder of the game (the SWF may be a link to it)
+    let swf = std::fs::canonicalize(&game.swf_path).unwrap_or_else(|_| game.swf_path.clone());
+    let game_dir = swf.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    flash::steam::configure(game_dir.clone(), opts.headless);
+    flash::air::configure(game_dir);
+    flash::air::import_proton_saves();
     if let Err(e) = boot(&game) {
         eprintln!("error: {e}");
         std::process::exit(1);

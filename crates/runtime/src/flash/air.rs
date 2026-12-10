@@ -1,9 +1,11 @@
 //! AIR: flash.filesystem (File, FileStream, FileMode) and NativeApplication.
 //!
 //! The game keeps its saves in `File.applicationStorageDirectory`. That is
-//! AIR's own folder on Windows, so existing saves keep working; on Linux it
-//! is `~/.local/share/gccs-native/Local Store`. `GCCS_SAVE_DIR` overrides
-//! both (tests use it).
+//! AIR's own folder on Windows (`%APPDATA%\<app id>\Local Store`), so
+//! existing saves keep working; on Linux it is
+//! `~/.local/share/gccs-native/Local Store`, filled once from the game's
+//! Proton prefix if the Windows version was played there. `GCCS_SAVE_DIR`
+//! overrides both (tests use it).
 
 use std::path::{Path, PathBuf};
 
@@ -12,7 +14,32 @@ use super::*;
 use crate::builtins::bytearray::{ByteArrayData, FileBinding};
 use crate::native_any;
 
-const APP_ID: &str = "GCCS";
+static mut GAME_DIR: Option<PathBuf> = None;
+static APP_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Where the game's files are. Called before the game starts.
+pub fn configure(game_dir: PathBuf) {
+    unsafe { GAME_DIR = Some(game_dir) };
+}
+
+fn game_dir() -> Option<PathBuf> {
+    unsafe { (*std::ptr::addr_of!(GAME_DIR)).clone() }
+}
+
+/// The AIR application id (`<id>` in META-INF/AIR/application.xml), which
+/// names AIR's storage folder.
+pub fn app_id() -> &'static str {
+    APP_ID.get_or_init(|| {
+        let xml = game_dir().and_then(|d| std::fs::read_to_string(d.join("META-INF/AIR/application.xml")).ok()).unwrap_or_default();
+        // the application's own <id>, a direct child of <application>
+        xml.split("<id>")
+            .nth(1)
+            .and_then(|r| r.split("</id>").next())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.contains(['/', '\\', '<']))
+            .unwrap_or_else(|| "GCCS".to_string())
+    })
+}
 
 pub fn storage_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("GCCS_SAVE_DIR") {
@@ -20,7 +47,7 @@ pub fn storage_dir() -> PathBuf {
     }
     if cfg!(windows) {
         if let Some(a) = std::env::var_os("APPDATA") {
-            return PathBuf::from(a).join(APP_ID).join("Local Store");
+            return PathBuf::from(a).join(app_id()).join("Local Store");
         }
     }
     let base = std::env::var_os("XDG_DATA_HOME")
@@ -28,6 +55,61 @@ pub fn storage_dir() -> PathBuf {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("gccs-native").join("Local Store")
+}
+
+/// Linux: saves made by the Windows version under Proton live in the
+/// game's Proton prefix. When the native save folder holds no files yet,
+/// they are copied over once. Existing files are never overwritten.
+pub fn import_proton_saves() {
+    if !cfg!(target_os = "linux") || std::env::var_os("GCCS_SAVE_DIR").is_some() {
+        return;
+    }
+    let Some(game) = game_dir() else { return };
+    let Some(src) = proton_storage(&game) else { return };
+    let dst = storage_dir();
+    if has_files(&dst) {
+        return;
+    }
+    match copy_missing(&src, &dst) {
+        Ok(0) => {}
+        Ok(n) => eprintln!("[saves] copied {n} file(s) from the Proton prefix ({})", src.display()),
+        Err(e) => eprintln!("[saves] could not copy the Proton saves from {}: {e}", src.display()),
+    }
+}
+
+/// steamapps/compatdata/<app>/pfx/.../AppData/Roaming/<id>/Local Store for
+/// a game in steamapps/common/<game>.
+fn proton_storage(game: &Path) -> Option<PathBuf> {
+    let steamapps = game.ancestors().find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("steamapps")))?;
+    let app: u32 = std::fs::read_to_string(game.join("steam_appid.txt")).ok()?.trim().parse().ok()?;
+    let d = steamapps
+        .join("compatdata")
+        .join(app.to_string())
+        .join("pfx/drive_c/users/steamuser/AppData/Roaming")
+        .join(app_id())
+        .join("Local Store");
+    d.is_dir().then_some(d)
+}
+
+fn has_files(d: &Path) -> bool {
+    std::fs::read_dir(d).map(|rd| rd.flatten().next().is_some()).unwrap_or(false)
+}
+
+/// Copy the files of `src` (recursively) that `dst` lacks. Returns how many.
+fn copy_missing(src: &Path, dst: &Path) -> std::io::Result<usize> {
+    let mut n = 0;
+    std::fs::create_dir_all(dst)?;
+    for e in std::fs::read_dir(src)?.flatten() {
+        let (from, to) = (e.path(), dst.join(e.file_name()));
+        let ty = e.file_type()?;
+        if ty.is_dir() {
+            n += copy_missing(&from, &to)?;
+        } else if ty.is_file() && !to.exists() {
+            std::fs::copy(&from, &to)?;
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 fn app_dir() -> PathBuf {
@@ -295,6 +377,28 @@ pub fn native_app() -> Val {
     }
 }
 
+/// The window gained or lost focus: Event.ACTIVATE / DEACTIVATE to the
+/// display objects listening for it and to NativeApplication.
+pub fn focus_changed(active: bool) {
+    let ty = if active { "activate" } else { "deactivate" };
+    super::display::broadcast(ty);
+    send_app_event(ty);
+}
+
+/// The player closed the window: NativeApplication's Event.EXITING (the
+/// game closes its Steam connection there).
+pub fn exiting() {
+    send_app_event("exiting");
+}
+
+fn send_app_event(ty: &str) {
+    let (e, _) = super::events::new_event(cls().event, ty, false);
+    if super::events::dispatch(native_app(), e).is_err() {
+        let v = crate::vm::vm().take_pending();
+        eprintln!("uncaught exception in a {ty} listener: {}", crate::errors::message_of(v));
+    }
+}
+
 fn install_native_app(c: &mut Classes) {
     let n = define_class("flash.desktop", "NativeApplication", c.event_dispatcher);
     c.native_application = n;
@@ -308,7 +412,7 @@ fn install_native_app(c: &mut Classes) {
         Ok(Val::UNDEF)
     });
     method(n, "activate", |_, _| Ok(Val::UNDEF));
-    getter(n, "applicationID", |_, _| ok_str(APP_ID));
+    getter(n, "applicationID", |_, _| ok_str(app_id()));
     getter(n, "runtimeVersion", |_, _| ok_str("32.0.0.0"));
     getter(n, "runtimePatchLevel", |_, _| Ok(Val::int(0)));
     getter(n, "publisherID", |_, _| ok_str(""));
@@ -324,4 +428,27 @@ pub fn install(c: &mut Classes) {
     install_file(c);
     install_file_stream(c);
     install_native_app(c);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proton_import_copies_only_missing_files() {
+        let base = std::env::temp_dir().join(format!("gccs-import-test-{}", std::process::id()));
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a.dat"), "proton a").unwrap();
+        std::fs::write(src.join("b.dat"), "proton b").unwrap();
+        std::fs::write(src.join("sub/c.dat"), "proton c").unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join("a.dat"), "native a").unwrap();
+        assert_eq!(copy_missing(&src, &dst).unwrap(), 2);
+        assert_eq!(std::fs::read_to_string(dst.join("a.dat")).unwrap(), "native a");
+        assert_eq!(std::fs::read_to_string(dst.join("b.dat")).unwrap(), "proton b");
+        assert_eq!(std::fs::read_to_string(dst.join("sub/c.dat")).unwrap(), "proton c");
+        assert_eq!(copy_missing(&src, &dst).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
