@@ -65,6 +65,47 @@ fn resolve(v: Val, name: *mut Str, ns: &NsSpec, cache: Option<&mut PropCache>) -
     b.map(|b| (b, holder))
 }
 
+/// GCCS_PROFILE_NATIVES=1: time spent in each native method (inclusive),
+/// printed when the run ends.
+pub mod profile {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static ON: AtomicU8 = AtomicU8::new(2);
+    thread_local! {
+        static T: std::cell::RefCell<rustc_hash::FxHashMap<&'static str, (f64, u64)>> = Default::default();
+    }
+    #[inline]
+    pub fn on() -> bool {
+        match ON.load(Ordering::Relaxed) {
+            2 => {
+                let v = std::env::var_os("GCCS_PROFILE_NATIVES").is_some();
+                ON.store(v as u8, Ordering::Relaxed);
+                v
+            }
+            v => v == 1,
+        }
+    }
+    pub fn add(name: &'static str, t0: std::time::Instant) {
+        T.with(|t| {
+            let mut t = t.borrow_mut();
+            let e = t.entry(name).or_default();
+            e.0 += t0.elapsed().as_secs_f64() * 1000.0;
+            e.1 += 1;
+        });
+    }
+    pub fn report() {
+        if !on() {
+            return;
+        }
+        T.with(|t| {
+            let mut v: Vec<_> = t.borrow().iter().map(|(k, v)| (*k, *v)).collect();
+            v.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
+            for (name, (ms, n)) in v.into_iter().take(25) {
+                eprintln!("  {name:40} {ms:9.1} ms {n:9} calls");
+            }
+        });
+    }
+}
+
 pub fn call_method(m: &MethodRef, this: Val, args: &[Val]) -> RF<Val> {
     match m.f {
         Func::Compiled(f, _) => {
@@ -77,6 +118,12 @@ pub fn call_method(m: &MethodRef, this: Val, args: &[Val]) -> RF<Val> {
         }
         Func::Native(f, name) => {
             crate::errors::set_native(name);
+            if profile::on() {
+                let t0 = std::time::Instant::now();
+                let r = f(this, args);
+                profile::add(name, t0);
+                return r;
+            }
             f(this, args)
         }
         Func::Abstract(i) => Err(throw_error(ErrKind::Type, &format!("Error #1001: method {} is abstract", i))),

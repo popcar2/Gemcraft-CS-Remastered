@@ -104,6 +104,45 @@ pub fn pool() -> &'static Pool {
     P.get_or_init(|| Pool::start(super::render_threads() - 1))
 }
 
+/// Run `f` over the ranges of 0..n, `piece` at a time, on the render pool.
+/// Each index is handled exactly once, so the result does not depend on the
+/// number of threads when `f` writes only to its own indices.
+pub fn par_for(n: usize, piece: usize, f: &(dyn Fn(std::ops::Range<usize>) + Sync)) {
+    let piece = piece.max(1);
+    if n <= piece {
+        f(0..n);
+        return;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    pool().run(&|| loop {
+        let a = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) * piece;
+        if a >= n {
+            break;
+        }
+        f(a..(a + piece).min(n));
+    });
+}
+
+/// A pointer that may be shared between pool threads that write to
+/// disjoint parts of what it points to.
+#[derive(Clone, Copy)]
+pub struct SharedMut<T>(pub *mut T);
+unsafe impl<T> Send for SharedMut<T> {}
+unsafe impl<T> Sync for SharedMut<T> {}
+
+impl<T> SharedMut<T> {
+    /// (a method, so closures capture the whole Sync wrapper)
+    pub fn ptr(&self) -> *mut T {
+        self.0
+    }
+
+    /// # Safety
+    /// No two threads may use overlapping ranges at once.
+    pub unsafe fn slice(&self, at: usize, len: usize) -> &mut [T] {
+        std::slice::from_raw_parts_mut(self.0.add(at), len)
+    }
+}
+
 /// A pool of an exact size, for tests and the band-equality check.
 pub fn with_threads(n: usize) -> &'static Pool {
     static SMALL: OnceLock<Mutex<Vec<(usize, &'static Pool)>>> = OnceLock::new();

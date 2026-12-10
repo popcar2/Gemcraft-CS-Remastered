@@ -158,29 +158,37 @@ impl Filter {
 
 // ------------------------------------------------------------------ blur
 
-/// One box pass along rows (`stride` 1) or columns of a single channel.
+/// One box pass along rows or columns of a single channel. Lines are
+/// independent, so they are shared out among the render threads.
 fn box_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, size: f64, horizontal: bool) {
     let radius = (size - 1.0) / 2.0;
     let ri = radius.floor() as isize;
     let frac = (radius - ri as f64) as f32;
     let inv = 1.0 / size as f32;
     let (n, lines) = if horizontal { (w, h) } else { (h, w) };
-    let idx = |line: usize, i: usize| if horizontal { line * w + i } else { i * w + line };
-    let mut buf = vec![0u8; n];
-    for line in 0..lines {
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = src[idx(line, i)];
+    let out = super::pool::SharedMut(dst.as_mut_ptr());
+    let piece = (65536 / n.max(1)).max(1);
+    super::pool::par_for(lines, piece, &|range| {
+        // each line is padded with zeros so the window needs no bounds checks
+        let pad = ri as usize + 1;
+        let mut buf = vec![0u8; n + 2 * pad];
+        for line in range {
+            for i in 0..n {
+                buf[pad + i] = src[if horizontal { line * w + i } else { i * w + line }];
+            }
+            let get = |i: isize| buf[(i + pad as isize) as usize] as u32;
+            // running sum over [i - ri, i + ri]
+            let mut sum: u32 = (-ri..=ri).map(|i| get(i.clamp(-(pad as isize), n as isize))).sum();
+            for i in 0..n as isize {
+                let outer = (get(i - ri - 1) + get(i + ri + 1)) as f32;
+                let v = (sum as f32 + frac * outer) * inv;
+                let at = if horizontal { line * w + i as usize } else { i as usize * w + line };
+                // lines write only their own pixels
+                unsafe { *out.ptr().add(at) = (v.floor() as i32).clamp(0, 255) as u8 };
+                sum = sum + get(i + ri + 1) - get(i - ri);
+            }
         }
-        let get = |i: isize| if i < 0 || i >= n as isize { 0u32 } else { buf[i as usize] as u32 };
-        // running sum over [i - ri, i + ri]
-        let mut sum: u32 = (-ri..=ri).map(get).sum();
-        for i in 0..n as isize {
-            let outer = (get(i - ri - 1) + get(i + ri + 1)) as f32;
-            let v = (sum as f32 + frac * outer) * inv;
-            dst[idx(line, i as usize)] = (v.floor() as i32).clamp(0, 255) as u8;
-            sum = sum + get(i + ri + 1) - get(i - ri);
-        }
-    }
+    });
 }
 
 /// Blur one channel plane in place.
@@ -347,16 +355,30 @@ pub fn apply(f: &Filter, px: &mut [u32], w: usize, h: usize) {
             }
         }
         Filter::Matrix(m) => {
-            for c in px.iter_mut() {
-                let u = unmul(*c);
-                let v = [((u >> 16) & 0xFF) as f32, ((u >> 8) & 0xFF) as f32, (u & 0xFF) as f32, (u >> 24) as f32];
-                let row = |r: usize| {
-                    let o = m[r * 5] * v[0] + m[r * 5 + 1] * v[1] + m[r * 5 + 2] * v[2] + m[r * 5 + 3] * v[3] + m[r * 5 + 4];
-                    (o.clamp(0.0, 255.0) + 0.5) as u32 & 0x1FF
-                };
-                let (r, g, b, a) = (row(0).min(255), row(1).min(255), row(2).min(255), row(3).min(255));
-                *c = premul((a << 24) | (r << 16) | (g << 8) | b);
-            }
+            let n = px.len();
+            let out = super::pool::SharedMut(px.as_mut_ptr());
+            super::pool::par_for(n, 1 << 16, &|range| {
+                // chunks are disjoint
+                let px = unsafe { out.slice(range.start, range.len()) };
+                // neighbouring pixels are often equal
+                let (mut last_in, mut last_out) = (!px.first().copied().unwrap_or(0), 0);
+                for c in px.iter_mut() {
+                    if *c == last_in {
+                        *c = last_out;
+                        continue;
+                    }
+                    last_in = *c;
+                    let u = unmul(*c);
+                    let v = [((u >> 16) & 0xFF) as f32, ((u >> 8) & 0xFF) as f32, (u & 0xFF) as f32, (u >> 24) as f32];
+                    let row = |r: usize| {
+                        let o = m[r * 5] * v[0] + m[r * 5 + 1] * v[1] + m[r * 5 + 2] * v[2] + m[r * 5 + 3] * v[3] + m[r * 5 + 4];
+                        (o.clamp(0.0, 255.0) + 0.5) as u32 & 0x1FF
+                    };
+                    let (r, g, b, a) = (row(0).min(255), row(1).min(255), row(2).min(255), row(3).min(255));
+                    *c = premul((a << 24) | (r << 16) | (g << 8) | b);
+                    last_out = *c;
+                }
+            });
         }
     }
 }

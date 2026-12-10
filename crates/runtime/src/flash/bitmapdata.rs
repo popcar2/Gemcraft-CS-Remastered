@@ -565,41 +565,56 @@ fn copy_pixels(t: Val, a: &[Val]) -> R {
     let src = bmp(src_v)?;
     let (sx, sy, dx, dy) = (sx as i32, sy as i32, dx as i32, dy as i32);
     let (sw, sh) = (sw as i32, sh as i32);
-    // copy through a buffer: source and destination may be the same bitmap
-    let mut buf = Vec::with_capacity((sw.max(0) * sh.max(0)) as usize);
-    for y in 0..sh {
-        for x in 0..sw {
-            buf.push(src.get(sx + x, sy + y));
-        }
-    }
     let src_transparent = src.transparent;
-    let mut alpha = if alpha_v.is_nullish() { None } else { Some(bmp(alpha_v)?) };
-    let (ax, ay) = (alpha_pt.0 as i32, alpha_pt.1 as i32);
     let dst_transparent = dst.transparent;
-    for y in 0..sh {
-        for x in 0..sw {
-            let Some(mut c) = buf[(y * sw + x) as usize] else { continue };
-            if let Some(ab) = alpha.as_deref_mut() {
-                let m = ab.get(ax + x, ay + y).map(|p| p >> 24).unwrap_or(0);
-                let f = |v: u32| (v * m + 127) / 255;
-                c = (f(c >> 24) << 24) | (f((c >> 16) & 0xFF) << 16) | (f((c >> 8) & 0xFF) << 8) | f(c & 0xFF);
+    let (ax, ay) = (alpha_pt.0 as i32, alpha_pt.1 as i32);
+    let blend = merge && (src_transparent || !alpha_v.is_nullish());
+    // the part of the rectangle inside both bitmaps, as offsets into it
+    let (x0, y0) = (0.max(-sx).max(-dx), 0.max(-sy).max(-dy));
+    let x1 = sw.min(src.w as i32 - sx).min(dst.w as i32 - dx);
+    let y1 = sh.min(src.h as i32 - sy).min(dst.h as i32 - dy);
+    if x0 < x1 && y0 < y1 {
+        let n = (x1 - x0) as usize;
+        // copy through a buffer: source and destination may be the same bitmap
+        let mut buf = Vec::with_capacity(n * (y1 - y0) as usize);
+        {
+            let sw_ = src.w as usize;
+            let spx = src.pixels();
+            for y in y0..y1 {
+                let at = (sy + y) as usize * sw_ + (sx + x0) as usize;
+                buf.extend_from_slice(&spx[at..at + n]);
             }
-            let (px, py) = (dx + x, dy + y);
-            let out = if merge && (src_transparent || alpha.is_some()) {
-                match dst.get(px, py) {
-                    Some(d) => blend_over(d, c),
-                    None => continue,
+        }
+        if !alpha_v.is_nullish() {
+            let ab = bmp(alpha_v)?;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let m = ab.get(ax + x, ay + y).map(|p| p >> 24).unwrap_or(0);
+                    let f = |v: u32| (v * m + 127) / 255;
+                    let c = &mut buf[(y - y0) as usize * n + (x - x0) as usize];
+                    *c = (f(*c >> 24) << 24) | (f((*c >> 16) & 0xFF) << 16) | (f((*c >> 8) & 0xFF) << 8) | f(*c & 0xFF);
                 }
-            } else {
-                c
-            };
-            dst.put(px, py, if dst_transparent { out } else { out | 0xFF00_0000 });
+            }
+        }
+        let dw = dst.w as usize;
+        let dpx = dst.pixels();
+        for (y, row) in (y0..y1).zip(buf.chunks(n)) {
+            let at = (dy + y) as usize * dw + (dx + x0) as usize;
+            let d = &mut dpx[at..at + n];
+            match (blend, dst_transparent) {
+                (false, true) => d.copy_from_slice(row),
+                (false, false) => d.iter_mut().zip(row).for_each(|(d, &c)| *d = c | 0xFF00_0000),
+                (true, t) => d.iter_mut().zip(row).for_each(|(d, &c)| {
+                    let out = blend_over(*d, c);
+                    *d = if t { out } else { out | 0xFF00_0000 };
+                }),
+            }
         }
     }
     let src_hi = src.hi.is_some();
     if dst.hi.is_some() || (src_hi && dst.want_hi()) {
         let alpha = if alpha_v.is_nullish() { None } else { Some((alpha_v, ax, ay)) };
-        copy_pixels_hi(t, src_v, alpha, (sx, sy, sw, sh), (dx, dy), merge && (src_transparent || alpha.is_some()))?;
+        copy_pixels_hi(t, src_v, alpha, (sx, sy, sw, sh), (dx, dy), blend)?;
     }
     dst.touch_hi();
     Ok(Val::UNDEF)
@@ -811,8 +826,15 @@ fn draw(t: Val, a: &[Val]) -> R {
         Some((x, y, cw, ch)) => IRect { x0: x.round() as i32, y0: y.round() as i32, x1: (x + cw).round() as i32, y1: (y + ch).round() as i32 },
         None => IRect::wh(w, h),
     };
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let trace = *TRACE.get_or_init(|| std::env::var_os("GCCS_TRACE_DRAWS").is_some());
+    let t0 = trace.then(std::time::Instant::now);
     let px = dst.data();
     crate::render::draw_into(px, w, h, source, &matrix, &cx, mode, clip, smoothing, 1.0, false);
+    if let Some(t0) = t0 {
+        let what = source.as_obj().map(|o| o.class().full_name.to_string()).unwrap_or_default();
+        eprintln!("[draw] {:.2} ms {what} into {w}x{h} clip {}x{}", t0.elapsed().as_secs_f64() * 1000.0, clip.w().min(w), clip.h().min(h));
+    }
     if !transparent {
         for p in px.iter_mut() {
             *p |= 0xFF00_0000;
@@ -865,13 +887,24 @@ fn apply_filter(t: Val, a: &[Val]) -> R {
     if sw == 0 || sh == 0 || (lw as i64) * (lh as i64) > 64 * 1024 * 1024 {
         return Ok(Val::UNDEF);
     }
+    if std::env::var_os("GCCS_TRACE_FILTERS").is_some() {
+        eprintln!("[filter] {:?} on {sw}x{sh} (layer {lw}x{lh})", std::mem::discriminant(&f));
+    }
     let src = bmp(src_v)?;
     let mut layer = vec![0u32; (lw * lh) as usize];
-    for y in 0..sh {
-        for x in 0..sw {
-            if let Some(c) = src.get(sx + x, sy + y) {
-                layer[((y + mt) * lw + x + ml) as usize] = c;
+    {
+        // the source rectangle's part inside the source bitmap
+        let (x0, y0) = (0.max(-sx), 0.max(-sy));
+        let (x1, y1) = (sw.min(src.w as i32 - sx), sh.min(src.h as i32 - sy));
+        let sw_ = src.w as usize;
+        let spx = src.pixels();
+        for y in y0..y1.max(y0) {
+            if x0 >= x1 {
+                break;
             }
+            let at = (sy + y) as usize * sw_ + (sx + x0) as usize;
+            let to = ((y + mt) * lw + x0 + ml) as usize;
+            layer[to..to + (x1 - x0) as usize].copy_from_slice(&spx[at..at + (x1 - x0) as usize]);
         }
     }
     crate::render::filters::apply(&f, &mut layer, lw as usize, lh as usize);
@@ -879,10 +912,24 @@ fn apply_filter(t: Val, a: &[Val]) -> R {
     let dst = bmp(t)?;
     let opaque = !dst.transparent;
     let (ox, oy) = (dx as i32 - ml, dy as i32 - mt);
-    for y in 0..lh {
-        for x in 0..lw {
-            let c = layer[(y * lw + x) as usize];
-            dst.put(ox + x, oy + y, if opaque { c | 0xFF00_0000 } else { c });
+    {
+        // the layer's part inside the destination
+        let (x0, y0) = (0.max(-ox), 0.max(-oy));
+        let (x1, y1) = (lw.min(dst.w as i32 - ox), lh.min(dst.h as i32 - oy));
+        let dw = dst.w as usize;
+        let dpx = dst.pixels();
+        for y in y0..y1.max(y0) {
+            if x0 >= x1 {
+                break;
+            }
+            let at = (oy + y) as usize * dw + (ox + x0) as usize;
+            let from = &layer[(y * lw + x0) as usize..][..(x1 - x0) as usize];
+            let d = &mut dpx[at..at + (x1 - x0) as usize];
+            if opaque {
+                d.iter_mut().zip(from).for_each(|(d, &c)| *d = c | 0xFF00_0000);
+            } else {
+                d.copy_from_slice(from);
+            }
         }
     }
     if dst.hi.is_some() || (src_hi && dst.want_hi()) {

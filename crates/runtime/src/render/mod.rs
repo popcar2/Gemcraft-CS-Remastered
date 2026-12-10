@@ -32,15 +32,25 @@ use shape::{BmpRef, CapK, FillSpec, Geom, Item, JoinK, Seg};
 pub mod stats {
     use std::cell::RefCell;
     thread_local! {
-        pub static T: RefCell<[(f64, u32); 12]> = const { RefCell::new([(0.0, 0); 12]) };
+        pub static T: RefCell<[(f64, u32); 15]> = const { RefCell::new([(0.0, 0); 15]) };
     }
-    pub const NAMES: [&str; 12] = ["geom", "bitmap-blit", "bitmap-xform", "text", "layer-content", "filters", "composite", "mask", "fill-solid", "fill-gradient", "fill-bitmap", "stroke"];
+    pub const NAMES: [&str; 15] = ["geom", "bitmap-blit", "bitmap-xform", "text", "layer-content", "filters", "composite", "mask", "fill-solid", "fill-gradient", "fill-bitmap", "stroke", "prepare", "draw-render", "objects"];
     pub fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("GCCS_RENDER_STATS").is_some())
     }
-    pub fn add(i: usize, t: std::time::Instant) {
+    /// The time now, when stats are on (reading the clock is a system call
+    /// on some machines).
+    #[inline]
+    pub fn start() -> Option<std::time::Instant> {
         if on() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        }
+    }
+    pub fn add(i: usize, t: Option<std::time::Instant>) {
+        if let Some(t) = t {
             T.with(|x| {
                 let mut x = x.borrow_mut();
                 x[i].0 += t.elapsed().as_secs_f64() * 1000.0;
@@ -49,7 +59,7 @@ pub mod stats {
         }
     }
     pub fn reset() {
-        T.with(|x| *x.borrow_mut() = [(0.0, 0); 12]);
+        T.with(|x| *x.borrow_mut() = [(0.0, 0); 15]);
     }
     pub fn report(frames: u32) {
         if on() {
@@ -224,7 +234,7 @@ impl Renderer {
         if dev.intersect(&t.clip).is_empty() {
             return;
         }
-        let t0 = std::time::Instant::now();
+        let t0 = stats::start();
         self.draw_geom_inner(g, m, cx, color, t, mode);
         stats::add(0, t0);
     }
@@ -248,7 +258,7 @@ impl Renderer {
                             }
                         }
                     }
-                    let t0 = std::time::Instant::now();
+                    let t0 = stats::start();
                     self.fill_lines(false, *rule, &paint, t, mode);
                     stats::add(match paint { Paint::Solid(_) => 8, Paint::Gradient { .. } => 9, _ => 10 }, t0);
                 }
@@ -292,7 +302,7 @@ impl Renderer {
                         let closed = (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3 && self.pts.len() > 2;
                         stroke(&self.pts, closed, &st, &mut self.strokes);
                     }
-                    let t0 = std::time::Instant::now();
+                    let t0 = stats::start();
                     self.fill_lines(true, Rule::NonZero, &paint, t, mode);
                     stats::add(11, t0);
                 }
@@ -347,12 +357,12 @@ impl Renderer {
         let bits = Bits { px, w, h };
         let int = |v: f64| (v - v.round()).abs() < 1e-6;
         if m.a == 1.0 && m.d == 1.0 && m.b == 0.0 && m.c == 0.0 && int(m.tx) && int(m.ty) {
-            let t0 = std::time::Instant::now();
+            let t0 = stats::start();
             blit(&bits, m.tx.round() as i32, m.ty.round() as i32, cx, t, B_NORMAL);
             stats::add(1, t0);
             return;
         }
-        let t0 = std::time::Instant::now();
+        let t0 = stats::start();
         let paint = Paint::Bitmap { bits, inv: m.invert(), repeat: false, smooth: smoothing, cx: *cx };
         self.path.clear();
         let (fw, fh) = (w as f64, h as f64);
@@ -427,6 +437,9 @@ impl Renderer {
     /// Draw an object. For `Mode::Root`, `pm` and `pcx` are the object's full
     /// transform; otherwise they are its parent's.
     pub fn render_object(&mut self, o: *mut Obj, pm: &Mat, pcx: &CxForm, t: &mut Target, mode: Mode) {
+        if stats::on() {
+            stats::add(14, Some(std::time::Instant::now()));
+        }
         let ob = unsafe { &*o };
         let d = disp(ob);
         let (mut m, cx) = match mode {
@@ -566,7 +579,7 @@ impl Renderer {
             return;
         }
         let origin = (area.x0, area.y0);
-        let t0 = std::time::Instant::now();
+        let t0 = stats::start();
         let mbuf = self.mask_buffer(mask, &mm, r, origin);
         stats::add(7, t0);
         let (w, h) = (r.w(), r.h());
@@ -618,19 +631,19 @@ impl Renderer {
             let lm = Mat { tx: m.tx - origin.0 as f64, ty: m.ty - origin.1 as f64, ..*m };
             self.render_content(o, &lm, &CxForm::IDENTITY, &mut lt);
         }
-        let t0 = std::time::Instant::now();
+        let t0 = stats::start();
         for f in filters {
             filters::apply(f, &mut buf, w as usize, h as usize);
         }
         stats::add(5, t0);
         if has_mask {
-            let t0 = std::time::Instant::now();
+            let t0 = stats::start();
             let full = self.stage_to_target.mul(&concat_matrix(unsafe { &*d.mask }));
             let mbuf = self.mask_buffer(d.mask, &full, r, origin);
             apply_mask(&mut buf, &mbuf);
             stats::add(7, t0);
         }
-        let t0 = std::time::Instant::now();
+        let t0 = stats::start();
         composite(&buf, r, &Cx::from(cx), mode, t);
         stats::add(6, t0);
     }
@@ -948,15 +961,23 @@ pub fn render_frame(out_w: i32, out_h: i32) -> Vec<u32> {
     render_frame_with(out_w, out_h, render_threads())
 }
 
-pub fn render_frame_with(out_w: i32, out_h: i32, threads: usize) -> Vec<u32> {
+/// Where the stage goes in an out_w x out_h output: (x, y, width, height).
+pub fn frame_layout(out_w: i32, out_h: i32) -> (i32, i32, i32, i32) {
     let l = lib();
     let (sw, sh) = (l.stage_w, l.stage_h);
     let fit = (out_w as f64 / sw).min(out_h as f64 / sh);
-    let (mut fw, mut fh) = (((sw * fit).round() as i32).min(out_w), ((sh * fit).round() as i32).min(out_h));
+    let (mut fw, mut fh) = (((sw * fit).round() as i32).clamp(1, out_w.max(1)), ((sh * fit).round() as i32).clamp(1, out_h.max(1)));
     // within a pixel of the output's shape: fill it exactly
     if out_w - fw <= 1 && out_h - fh <= 1 {
         (fw, fh) = (out_w, out_h);
     }
+    ((out_w - fw) / 2, (out_h - fh) / 2, fw, fh)
+}
+
+pub fn render_frame_with(out_w: i32, out_h: i32, threads: usize) -> Vec<u32> {
+    let l = lib();
+    let (sw, sh) = (l.stage_w, l.stage_h);
+    let (ox, oy, fw, fh) = frame_layout(out_w, out_h);
     let frame = match scale_mode() {
         ScaleMode::Native => render_stage_with((fw as f64 / sw, fh as f64 / sh), fw, fh, threads),
         ScaleMode::Exact => {
@@ -969,7 +990,6 @@ pub fn render_frame_with(out_w: i32, out_h: i32, threads: usize) -> Vec<u32> {
         return frame;
     }
     let mut out = vec![0xFF00_0000u32; (out_w * out_h) as usize];
-    let (ox, oy) = ((out_w - fw) / 2, (out_h - fh) / 2);
     for y in 0..fh {
         let d = ((y + oy) * out_w + ox) as usize;
         out[d..d + fw as usize].copy_from_slice(&frame[(y * fw) as usize..][..fw as usize]);
@@ -1057,7 +1077,9 @@ pub fn draw_into(dst: &mut [u32], w: i32, h: i32, source: Val, matrix: &Mat, cx:
     if try_disp(source).is_none() {
         return;
     }
+    let t0 = stats::start();
     prepare(o);
+    stats::add(12, t0);
     let to_target = matrix.mul(&concat_matrix(o).invert());
     let make = || {
         let mut r = make();
@@ -1065,20 +1087,32 @@ pub fn draw_into(dst: &mut [u32], w: i32, h: i32, source: Val, matrix: &Mat, cx:
         r
     };
     let src = Shared(o);
+    let b = matrix.transform_rect(&local_bounds(unsafe { &*o }));
     if mode <= B_LAYER {
-        // large targets are drawn in bands on the render pool
-        let threads = if (clip.w() as i64) * (clip.h() as i64) >= 1 << 17 { draw_threads() } else { 1 };
+        // large drawings are drawn in bands on the render pool; the object's
+        // bounds decide (filters inside may reach a little further, which
+        // only matters for this choice)
+        let area = IRect::cover(b.x0, b.y0, b.x1, b.y1).intersect(&clip);
+        let big = !area.is_empty() && (area.w() as i64) * (area.h() as i64) >= 1 << 17;
+        let threads = if big { draw_threads() } else { 1 };
+        let t0 = stats::start();
         in_bands(dst, w, clip, threads, &make, &|r, t| r.render_object(src.get(), matrix, cx, t, Mode::Root));
+        stats::add(13, t0);
     } else {
-        let mut buf = vec![0u32; (w * h) as usize];
+        // a blend mode applies within the object's bounds (plus a pixel of
+        // anti-aliasing), as in Flash
+        let area = IRect::cover(b.x0 - 1.0, b.y0 - 1.0, b.x1 + 1.0, b.y1 + 1.0).intersect(&clip);
+        if area.is_empty() {
+            return;
+        }
+        let mut buf = vec![0u32; (area.w() * area.h()) as usize];
         let mut r = make();
         {
-            let mut lt = Target::new(&mut buf, w, h);
-            lt.clip = clip;
+            let mut lt = Target::part(&mut buf, area, (0, 0));
             r.render_object(o, matrix, cx, &mut lt, Mode::Root);
         }
         let mut t = Target::new(dst, w, h);
         t.clip = clip;
-        composite(&buf, IRect::wh(w, h), &Cx::IDENTITY, mode, &mut t);
+        composite(&buf, area, &Cx::IDENTITY, mode, &mut t);
     }
 }

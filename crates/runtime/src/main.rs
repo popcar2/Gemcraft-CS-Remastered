@@ -19,6 +19,7 @@ mod props;
 mod render;
 mod swfdata;
 mod vm;
+mod window;
 
 use gc::Val;
 use object::NsSpec;
@@ -122,6 +123,18 @@ fn screenshot(path: &std::path::Path, k: f64) {
     }
 }
 
+/// One frame of the game: queued input, then the frame's phases. True
+/// when the game has asked to quit.
+pub fn frame() -> bool {
+    flash::input::process();
+    flash::display::run_frame();
+    flash::media::tick();
+    if vm().heap.should_collect() {
+        vm().collect();
+    }
+    flash::display::player().exit_requested.is_some()
+}
+
 /// Run the game without a window for a number of frames, on a fixed clock.
 fn run_headless(frames: u32, script: &[(u32, Step)], k: f64) -> i32 {
     let rate = flash::display::player().frame_rate.max(1.0);
@@ -133,13 +146,15 @@ fn run_headless(frames: u32, script: &[(u32, Step)], k: f64) -> i32 {
                 Step::Shot(p) => screenshot(p, k),
             }
         }
-        flash::input::process();
-        flash::display::run_frame();
-        flash::media::tick();
-        if vm().heap.should_collect() {
-            vm().collect();
+        let t0 = std::time::Instant::now();
+        let quit = frame();
+        static SLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if ms > 50.0 && *SLOW.get_or_init(|| std::env::var_os("GCCS_SLOW_FRAMES").is_some()) {
+            eprintln!("[frame] {i}: {ms:.0} ms");
         }
-        if let Some(code) = flash::display::player().exit_requested {
+        if quit {
+            let code = flash::display::player().exit_requested.unwrap_or(0);
             eprintln!("the game asked to exit (code {code}) at frame {i}");
             return code;
         }
@@ -385,7 +400,8 @@ fn main() {
         std::process::exit(1);
     }
     if !opts.headless {
-        eprintln!("the game window is not available yet; running headless (see --headless)");
+        window::run(window::WindowOptions { width: opts.window.0, height: opts.window.1, fullscreen: opts.fullscreen, scale_mode: opts.scale_mode });
+        std::process::exit(flash::display::player().exit_requested.unwrap_or(0));
     }
     let script = match opts.input.as_deref().map(parse_script).transpose() {
         Ok(s) => s.unwrap_or_default(),
@@ -429,6 +445,11 @@ fn main() {
         if let Err(e) = std::fs::write(path, render::png::encode(&px, w as u32, h as u32)) {
             eprintln!("could not write {}: {e}", path.display());
         }
+    }
+    props::profile::report();
+    if opts.screenshot.is_none() && render::stats::on() {
+        eprintln!("render totals over the run (main thread):");
+        render::stats::report(1);
     }
     let n = vm().missing.len();
     if n > 0 {
