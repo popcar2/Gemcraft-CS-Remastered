@@ -21,12 +21,16 @@ pub struct Options {
     /// compile, report hashes and exit without starting the game
     pub compile_only: bool,
     pub module_out: Option<PathBuf>,
+    /// list the Flash/AIR classes the game uses and which are implemented
+    pub api_report: bool,
 }
 
 pub struct Game {
     pub swf_path: PathBuf,
     pub swf_bytes: Vec<u8>,
     pub abc: Vec<u8>,
+    /// fully qualified name of the document class (SymbolClass id 0)
+    pub doc_class: String,
     pub module: abi::Module,
 }
 
@@ -37,12 +41,14 @@ pub fn parse_args() -> Result<Options, String> {
         recompile: false,
         compile_only: false,
         module_out: None,
+        api_report: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         match x.as_str() {
             "--recompile" => o.recompile = true,
             "--compile-only" => o.compile_only = true,
+            "--api-report" => o.api_report = true,
             "--module-out" => o.module_out = Some(it.next().ok_or("--module-out needs a path")?.into()),
             "--threads" => {
                 o.threads = it.next().ok_or("--threads needs a number")?.parse().map_err(|_| "bad --threads")?
@@ -55,6 +61,7 @@ pub fn parse_args() -> Result<Options, String> {
                      --recompile       ignore the code cache and translate again\n  \
                      --compile-only    translate, print hashes and exit\n  \
                      --module-out F    also write the native module to F\n  \
+                     --api-report      list the Flash APIs the game uses and their status\n  \
                      --threads N       translation threads (default: all cores)"
                 );
                 std::process::exit(0);
@@ -84,21 +91,31 @@ fn find_swf(given: Option<PathBuf>) -> Result<PathBuf, String> {
     })
 }
 
-pub fn extract_abc(swf_bytes: &[u8]) -> Result<Vec<u8>, String> {
+/// The SWF's single ABC block and its document class name.
+pub fn extract_abc(swf_bytes: &[u8]) -> Result<(Vec<u8>, String), String> {
     let buf = swf::decompress_swf(swf_bytes).map_err(|e| format!("not a readable SWF: {e}"))?;
     let parsed = swf::parse_swf(&buf).map_err(|e| format!("SWF parse error: {e}"))?;
     let mut blocks = vec![];
+    let mut doc = None;
     for t in &parsed.tags {
         match t {
             swf::Tag::DoAbc2(d) => blocks.push(d.data.to_vec()),
             swf::Tag::DoAbc(d) => blocks.push(d.to_vec()),
+            swf::Tag::SymbolClass(links) => {
+                for l in links {
+                    if l.id == 0 {
+                        doc = Some(String::from_utf8_lossy(l.class_name.as_bytes()).into_owned());
+                    }
+                }
+            }
             _ => {}
         }
     }
     if blocks.len() != 1 {
         return Err(format!("expected one ActionScript block, found {}", blocks.len()));
     }
-    Ok(blocks.pop().unwrap())
+    let doc = doc.ok_or("the SWF has no document class")?;
+    Ok((blocks.pop().unwrap(), doc))
 }
 
 pub fn hex(d: &[u8]) -> String {
@@ -204,7 +221,7 @@ pub fn prepare(o: &Options) -> Result<Game, String> {
     let swf_path = find_swf(o.swf.clone())?;
     let swf_bytes = std::fs::read(&swf_path).map_err(|e| format!("{}: {e}", swf_path.display()))?;
     let swf_sha = Sha256::digest(&swf_bytes);
-    let abc = extract_abc(&swf_bytes)?;
+    let (abc, doc_class) = extract_abc(&swf_bytes)?;
     let abc_hash = codegen::swf_hash(&abc);
     let name = cache_name(&swf_sha);
 
@@ -225,5 +242,5 @@ pub fn prepare(o: &Options) -> Result<Game, String> {
             m
         }
     };
-    Ok(Game { swf_path, swf_bytes, abc, module })
+    Ok(Game { swf_path, swf_bytes, abc, doc_class, module })
 }

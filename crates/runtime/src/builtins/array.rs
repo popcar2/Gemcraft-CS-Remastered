@@ -1,0 +1,497 @@
+//! Array, and the sort shared with Vector.
+
+use std::cmp::Ordering;
+
+use super::*;
+use crate::errors::{throw_error, ErrKind};
+use crate::props;
+
+pub const CASEINSENSITIVE: i32 = 1;
+pub const DESCENDING: i32 = 2;
+pub const UNIQUESORT: i32 = 4;
+pub const RETURNINDEXEDARRAY: i32 = 8;
+pub const NUMERIC: i32 = 16;
+
+pub fn items(this: Val) -> RF<&'static mut Vec<Val>> {
+    match this.as_obj().map(|o| &mut o.kind) {
+        Some(ObjKind::Array(a)) => Ok(a),
+        Some(ObjKind::Vector(v)) => Ok(&mut v.items),
+        _ => Err(throw_error(ErrKind::Type, "Error #1034: Type Coercion failed: not an Array.")),
+    }
+}
+
+fn snapshot(this: Val) -> RF<Vec<Val>> {
+    Ok(items(this)?.clone())
+}
+
+pub fn join_value(v: Val, sep: &str) -> RF<*mut Str> {
+    let list = snapshot(v)?;
+    let sep16: Vec<u16> = sep.encode_utf16().collect();
+    join(&list, &sep16)
+}
+
+pub fn join(list: &[Val], sep: &[u16]) -> RF<*mut Str> {
+    let mut out: Vec<u16> = Vec::new();
+    for (i, v) in list.iter().enumerate() {
+        if i > 0 {
+            out.extend_from_slice(sep);
+        }
+        if !v.is_nullish() {
+            out.extend_from_slice(unsafe { &(*conv::to_str(*v)?).chars });
+        }
+    }
+    Ok(vm().new_str16(out))
+}
+
+/// Relative start/end as used by slice/splice.
+pub fn rel_index(v: Val, len: usize, default: f64) -> RF<usize> {
+    let d = if v.is_undef() { default } else { conv::to_number(v)? };
+    let d = if d.is_nan() { 0.0 } else { d.trunc() };
+    Ok(if d < 0.0 { (len as f64 + d).max(0.0) as usize } else { d.min(len as f64) as usize })
+}
+
+// ------------------------------------------------------------------ sorting
+
+/// Port of the avmplus QuickSort (via Ruffle). Matches Flash's order for
+/// elements that compare equal, which a stable sort would not.
+pub fn qsort<T, E>(slice: &mut [T], cmp: &mut impl FnMut(&T, &T) -> Result<Ordering, E>) -> Result<(), E> {
+    match slice {
+        [] | [_] => return Ok(()),
+        [a, b] => {
+            if cmp(a, b)?.is_gt() {
+                std::mem::swap(a, b);
+            }
+            return Ok(());
+        }
+        [a, b, c] => {
+            if cmp(a, b)?.is_gt() {
+                std::mem::swap(a, b);
+            }
+            if cmp(b, c)?.is_gt() {
+                std::mem::swap(b, c);
+                if cmp(a, b)?.is_gt() {
+                    std::mem::swap(a, b);
+                }
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    slice.swap(0, slice.len() / 2);
+    let mut left = 0;
+    let mut right = slice.len();
+    loop {
+        loop {
+            left += 1;
+            if left >= slice.len() || cmp(&slice[left], &slice[0])?.is_gt() {
+                break;
+            }
+        }
+        loop {
+            right -= 1;
+            if right == 0 || cmp(&slice[right], &slice[0])?.is_lt() {
+                break;
+            }
+        }
+        if right < left {
+            break;
+        }
+        slice.swap(left, right);
+    }
+    slice.swap(0, right);
+    let (fst, snd) = slice.split_at_mut(left);
+    let mut fst = &mut fst[..right];
+    let mut snd = snd;
+    if fst.len() >= snd.len() {
+        std::mem::swap(&mut fst, &mut snd);
+    }
+    qsort(fst, cmp)?;
+    qsort(snd, cmp)
+}
+
+pub fn cmp_numeric(a: Val, b: Val) -> RF<Ordering> {
+    let (x, y) = (conv::to_number(a)?, conv::to_number(b)?);
+    Ok(match (x.is_nan(), y.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        _ => x.partial_cmp(&y).unwrap(),
+    })
+}
+
+fn lower16(c: u16) -> u16 {
+    char::from_u32(c as u32)
+        .and_then(|ch| {
+            let mut l = ch.to_lowercase();
+            let f = l.next()?;
+            if l.next().is_none() && (f as u32) < 0x10000 {
+                Some(f as u16)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(c)
+}
+
+pub fn cmp_string(a: Val, b: Val, case_insensitive: bool) -> RF<Ordering> {
+    let (x, y) = unsafe { (&*conv::to_str(a)?, &*conv::to_str(b)?) };
+    if case_insensitive {
+        Ok(x.chars.iter().map(|&c| lower16(c)).cmp(y.chars.iter().map(|&c| lower16(c))))
+    } else {
+        Ok(x.chars.cmp(&y.chars))
+    }
+}
+
+pub fn cmp_with(f: Val, a: Val, b: Val) -> RF<Ordering> {
+    let r = conv::to_number(props::call_value(f, Val::NULL, &[a, b])?)?;
+    Ok(if r > 0.0 {
+        Ordering::Greater
+    } else if r < 0.0 {
+        Ordering::Less
+    } else {
+        Ordering::Equal
+    })
+}
+
+/// Sort (index, value) pairs. Returns false if UNIQUESORT found equal elements.
+pub fn sort_pairs(
+    values: &mut [(usize, Val)],
+    options: i32,
+    mut f: impl FnMut(Val, Val) -> RF<Ordering>,
+) -> RF<bool> {
+    let mut unique = true;
+    qsort(values, &mut |(_, a): &(usize, Val), (_, b): &(usize, Val)| -> RF<Ordering> {
+        match (a.is_undef(), b.is_undef()) {
+            (true, true) => {
+                unique = false;
+                return Ok(Ordering::Equal);
+            }
+            (true, false) => return Ok(Ordering::Greater),
+            (false, true) => return Ok(Ordering::Less),
+            _ => {}
+        }
+        let c = f(*a, *b)?;
+        Ok(if c == Ordering::Equal {
+            unique = false;
+            c
+        } else if options & DESCENDING != 0 {
+            c.reverse()
+        } else {
+            c
+        })
+    })?;
+    Ok(options & UNIQUESORT == 0 || unique)
+}
+
+fn finish_sort(this: Val, values: Vec<(usize, Val)>, options: i32, ok: bool) -> R {
+    if !ok {
+        return Ok(Val::int(0));
+    }
+    if options & RETURNINDEXEDARRAY != 0 {
+        let idx = values.iter().map(|(i, _)| Val::int(*i as i32)).collect();
+        return Ok(Val::obj(vm().new_array(idx)));
+    }
+    let list = items(this)?;
+    *list = values.into_iter().map(|(_, v)| v).collect();
+    Ok(this)
+}
+
+fn sort(this: Val, a: &[Val]) -> R {
+    let (f, options) = match (a.first(), a.get(1)) {
+        (Some(f), o) if props::is_callable(*f) => (Some(*f), o.map(|v| conv::to_int32(*v)).transpose()?.unwrap_or(0)),
+        (Some(o), _) if o.is_number() => (None, conv::to_int32(*o)?),
+        _ => (None, 0),
+    };
+    let mut values: Vec<(usize, Val)> = snapshot(this)?.into_iter().enumerate().collect();
+    let ok = match f {
+        Some(f) => sort_pairs(&mut values, options, |x, y| cmp_with(f, x, y))?,
+        None if options & NUMERIC != 0 => sort_pairs(&mut values, options, cmp_numeric)?,
+        None => sort_pairs(&mut values, options, |x, y| cmp_string(x, y, options & CASEINSENSITIVE != 0))?,
+    };
+    finish_sort(this, values, options, ok)
+}
+
+fn sort_on(this: Val, a: &[Val]) -> R {
+    let names_v = arg(a, 0);
+    let names: Vec<*mut Str> = match names_v.as_obj().map(|o| &o.kind) {
+        Some(ObjKind::Array(l)) => {
+            let l = l.clone();
+            let mut out = vec![];
+            for v in l {
+                let s = conv::to_str(v)?;
+                out.push(vm().intern_ptr(s));
+            }
+            out
+        }
+        _ => {
+            let s = conv::to_str(names_v)?;
+            vec![vm().intern_ptr(s)]
+        }
+    };
+    let opts_v = arg(a, 1);
+    let mut opts: Vec<i32> = match opts_v.as_obj().map(|o| &o.kind) {
+        Some(ObjKind::Array(l)) => {
+            let l = l.clone();
+            l.into_iter().map(conv::to_int32).collect::<RF<_>>()?
+        }
+        _ if opts_v.is_undef() => vec![0],
+        _ => vec![conv::to_int32(opts_v)?],
+    };
+    if opts.is_empty() {
+        opts.push(0);
+    }
+    while opts.len() < names.len() {
+        opts.push(*opts.last().unwrap());
+    }
+    let first = opts[0] & (UNIQUESORT | RETURNINDEXEDARRAY);
+    let mut values: Vec<(usize, Val)> = snapshot(this)?.into_iter().enumerate().collect();
+    let ok = sort_pairs(&mut values, first, |x, y| {
+        for (n, o) in names.iter().zip(opts.iter()) {
+            let fx = if x.is_nullish() { Val::UNDEF } else { props::get_public(x, *n)? };
+            let fy = if y.is_nullish() { Val::UNDEF } else { props::get_public(y, *n)? };
+            let c = if o & NUMERIC != 0 {
+                cmp_numeric(fx, fy)?
+            } else {
+                cmp_string(fx, fy, o & CASEINSENSITIVE != 0)?
+            };
+            if c != Ordering::Equal {
+                return Ok(if o & DESCENDING != 0 { c.reverse() } else { c });
+            }
+        }
+        Ok(Ordering::Equal)
+    })?;
+    finish_sort(this, values, first, ok)
+}
+
+// ------------------------------------------------------------------ iteration helpers
+
+/// Calls `f(item, index, this)` for each element, re-reading the live array.
+pub fn each(this: Val, a: &[Val], mut visit: impl FnMut(Val, Val) -> RF<bool>) -> RF<()> {
+    let f = arg(a, 0);
+    let this_arg = arg(a, 1);
+    let mut i = 0;
+    loop {
+        let item = match items(this)?.get(i) {
+            Some(v) => *v,
+            None => break,
+        };
+        let r = props::call_value(f, this_arg, &[item, Val::int(i as i32), this])?;
+        if !visit(item, r)? {
+            break;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn index_of(this: Val, a: &[Val], last: bool) -> R {
+    let list = snapshot(this)?;
+    let x = arg(a, 0);
+    let len = list.len();
+    if last {
+        let from = if a.len() > 1 { conv::to_number(a[1])? } else { f64::INFINITY };
+        let from = if from < 0.0 { len as f64 + from } else { from };
+        if from < 0.0 {
+            return Ok(Val::int(-1));
+        }
+        let start = (from.min(len as f64 - 1.0)) as isize;
+        for i in (0..=start).rev() {
+            if conv::strict_equals(list[i as usize], x) {
+                return Ok(Val::int(i as i32));
+            }
+        }
+    } else {
+        let from = rel_index(arg(a, 1), len, 0.0)?;
+        for (i, v) in list.iter().enumerate().skip(from) {
+            if conv::strict_equals(*v, x) {
+                return Ok(Val::int(i as i32));
+            }
+        }
+    }
+    Ok(Val::int(-1))
+}
+
+fn splice(this: Val, a: &[Val]) -> R {
+    let len = items(this)?.len();
+    if a.is_empty() {
+        return Ok(Val::obj(vm().new_array(vec![])));
+    }
+    let start = rel_index(a[0], len, 0.0)?;
+    let count = if a.len() > 1 {
+        let d = conv::to_number(a[1])?;
+        if d.is_nan() || d < 0.0 {
+            0
+        } else {
+            (d as usize).min(len - start)
+        }
+    } else {
+        len - start
+    };
+    let insert: Vec<Val> = if a.len() > 2 { a[2..].to_vec() } else { vec![] };
+    let list = items(this)?;
+    let removed: Vec<Val> = list.splice(start..start + count, insert).collect();
+    Ok(Val::obj(vm().new_array(removed)))
+}
+
+fn concat(this: Val, a: &[Val]) -> R {
+    let mut out = snapshot(this)?;
+    for v in a {
+        match v.as_obj().map(|o| &o.kind) {
+            Some(ObjKind::Array(l)) => out.extend_from_slice(l),
+            _ => out.push(*v),
+        }
+    }
+    Ok(Val::obj(vm().new_array(out)))
+}
+
+fn array_ctor(this: Val, a: &[Val]) -> R {
+    let list = items(this)?;
+    if a.len() == 1 && a[0].is_number() {
+        let d = a[0].numv();
+        if d < 0.0 || d.fract() != 0.0 || d > u32::MAX as f64 {
+            return Err(throw_error(ErrKind::Range, &format!("Error #1005: Array index is not a positive integer ({}).", d)));
+        }
+        list.resize(d as usize, Val::UNDEF);
+    } else {
+        list.extend_from_slice(a);
+    }
+    Ok(Val::UNDEF)
+}
+
+pub fn install() {
+    let vm_ = vm();
+    let array = define_class("", "Array", vm_.core.object);
+    unsafe {
+        (*array).builtin = Builtin::Array;
+        (*array).sealed = false;
+        (*array).alloc = Some(|_| ObjKind::Array(Vec::new()));
+        (*array).native_ctor = Some(array_ctor);
+        (*array).call_fn = Some(|_, a| {
+            let v = Val::obj(vm().new_array(vec![]));
+            array_ctor(v, a)?;
+            Ok(v)
+        });
+    }
+    vm_.core.array = array;
+    for (n, v) in [
+        ("CASEINSENSITIVE", CASEINSENSITIVE),
+        ("DESCENDING", DESCENDING),
+        ("UNIQUESORT", UNIQUESORT),
+        ("RETURNINDEXEDARRAY", RETURNINDEXEDARRAY),
+        ("NUMERIC", NUMERIC),
+    ] {
+        sconst(array, n, Val::int(v));
+    }
+    accessor(
+        array,
+        "length",
+        |this, _| Ok(Val::uint(items(this)?.len() as u32)),
+        |this, a| {
+            let n = conv::to_uint32(arg(a, 0))? as usize;
+            items(this)?.resize(n, Val::UNDEF);
+            Ok(Val::UNDEF)
+        },
+    );
+    method(array, "push", |this, a| {
+        let l = items(this)?;
+        l.extend_from_slice(a);
+        Ok(Val::uint(l.len() as u32))
+    });
+    method(array, "pop", |this, _| Ok(items(this)?.pop().unwrap_or(Val::UNDEF)));
+    method(array, "shift", |this, _| {
+        let l = items(this)?;
+        Ok(if l.is_empty() { Val::UNDEF } else { l.remove(0) })
+    });
+    method(array, "unshift", |this, a| {
+        let l = items(this)?;
+        l.splice(0..0, a.iter().copied());
+        Ok(Val::uint(l.len() as u32))
+    });
+    method(array, "insertAt", |this, a| {
+        let l = items(this)?;
+        let i = rel_index(arg(a, 0), l.len(), 0.0)?;
+        items(this)?.insert(i, arg(a, 1));
+        Ok(Val::UNDEF)
+    });
+    method(array, "removeAt", |this, a| {
+        let len = items(this)?.len();
+        let i = rel_index(arg(a, 0), len, 0.0)?;
+        let l = items(this)?;
+        Ok(if i < l.len() { l.remove(i) } else { Val::UNDEF })
+    });
+    method(array, "splice", splice);
+    method(array, "slice", |this, a| {
+        let l = snapshot(this)?;
+        let s = rel_index(arg(a, 0), l.len(), 0.0)?;
+        let e = rel_index(arg(a, 1), l.len(), l.len() as f64)?;
+        let out = if s < e { l[s..e].to_vec() } else { vec![] };
+        Ok(Val::obj(vm().new_array(out)))
+    });
+    method(array, "concat", concat);
+    method(array, "join", |this, a| {
+        let sep = if arg(a, 0).is_undef() { ",".to_string() } else { arg_string(a, 0)? };
+        Ok(Val::str(join_value(this, &sep)?))
+    });
+    method(array, "toString", |this, _| Ok(Val::str(join_value(this, ",")?)));
+    method(array, "toLocaleString", |this, _| Ok(Val::str(join_value(this, ",")?)));
+    method(array, "reverse", |this, _| {
+        items(this)?.reverse();
+        Ok(this)
+    });
+    method(array, "indexOf", |this, a| index_of(this, a, false));
+    method(array, "lastIndexOf", |this, a| index_of(this, a, true));
+    method(array, "every", |this, a| {
+        let mut r = true;
+        each(this, a, |_, x| {
+            r = conv::to_bool(x);
+            Ok(r)
+        })?;
+        Ok(Val::bool(r))
+    });
+    method(array, "some", |this, a| {
+        let mut r = false;
+        each(this, a, |_, x| {
+            r = conv::to_bool(x);
+            Ok(!r)
+        })?;
+        Ok(Val::bool(r))
+    });
+    method(array, "forEach", |this, a| {
+        each(this, a, |_, _| Ok(true))?;
+        Ok(Val::UNDEF)
+    });
+    method(array, "map", |this, a| {
+        let mut out = vec![];
+        each(this, a, |_, x| {
+            out.push(x);
+            Ok(true)
+        })?;
+        Ok(Val::obj(vm().new_array(out)))
+    });
+    method(array, "filter", |this, a| {
+        let mut out = vec![];
+        each(this, a, |item, x| {
+            if conv::to_bool(x) {
+                out.push(item);
+            }
+            Ok(true)
+        })?;
+        Ok(Val::obj(vm().new_array(out)))
+    });
+    method(array, "sort", sort);
+    method(array, "sortOn", sort_on);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qsort_orders_like_avmplus() {
+        // values tagged with their original position to observe instability
+        let mut v: Vec<(i32, usize)> = [3, 1, 2, 1, 3, 2, 1].iter().copied().zip(0..).collect();
+        qsort::<_, ()>(&mut v, &mut |a, b| Ok(a.0.cmp(&b.0))).unwrap();
+        let keys: Vec<i32> = v.iter().map(|x| x.0).collect();
+        assert_eq!(keys, vec![1, 1, 1, 2, 2, 3, 3]);
+    }
+}

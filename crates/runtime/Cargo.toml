@@ -18,3 +18,4 @@ region = "4"
 rustc-hash = "2"
 libm = "0.2"
 smallvec = "1"
+flate2.workspace = true
