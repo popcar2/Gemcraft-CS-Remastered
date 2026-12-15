@@ -53,13 +53,96 @@ impl Cx {
     /// Transform a premultiplied pixel.
     #[inline]
     pub fn apply(&self, p: u32) -> u32 {
-        if let Some(k) = self.alpha_only() {
+        self.prepare().apply(p)
+    }
+
+    /// `apply` without its shortcuts, channel by channel (the reference).
+    pub fn apply_scalar(&self, p: u32) -> u32 {
+        premul(self.apply_straight(unmul(p)))
+    }
+
+    /// The transform made ready for many pixels.
+    #[inline]
+    pub fn prepare(&self) -> CxPrepared {
+        CxPrepared::new(self)
+    }
+}
+
+/// A color transform ready to apply to many pixels: its shortcuts decided
+/// once, its terms in vector lanes.
+#[derive(Clone, Copy)]
+pub struct CxPrepared {
+    cx: Cx,
+    alpha: Option<u32>,
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    mul: std::arch::x86_64::__m128i,
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    add: std::arch::x86_64::__m128i,
+}
+
+impl CxPrepared {
+    #[inline]
+    fn new(cx: &Cx) -> CxPrepared {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+        // SAFETY: the target has SSE4.1
+        let (mul, add) = unsafe {
+            use std::arch::x86_64::_mm_set_epi32;
+            // lanes: blue, green, red, alpha
+            (_mm_set_epi32(cx.mul[3], cx.mul[0], cx.mul[1], cx.mul[2]), _mm_set_epi32(cx.add[3], cx.add[0], cx.add[1], cx.add[2]))
+        };
+        CxPrepared {
+            cx: *cx,
+            alpha: cx.alpha_only(),
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+            mul,
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+            add,
+        }
+    }
+
+    #[inline(always)]
+    pub fn apply(&self, p: u32) -> u32 {
+        if let Some(k) = self.alpha {
             return scale(p, k);
         }
-        if p == 0 && self.add[3] <= 0 {
+        if p == 0 && self.cx.add[3] <= 0 {
             return 0;
         }
-        premul(self.apply_straight(unmul(p)))
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+        // SAFETY: the target has SSE4.1
+        return unsafe { self.apply_sse(p) };
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+        self.cx.apply_scalar(p)
+    }
+
+    /// `unmul`, `apply_straight` and `premul` with the four channels in
+    /// 32-bit lanes: the same arithmetic, so the same results.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    #[inline(always)]
+    unsafe fn apply_sse(&self, p: u32) -> u32 {
+        use std::arch::x86_64::*;
+        let mut v = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(p as i32));
+        let a = p >> 24;
+        if a != 255 {
+            let k = crate::flash::bitmapdata::UNMUL[a as usize];
+            let m = _mm_srli_epi32(_mm_add_epi32(_mm_mullo_epi32(v, _mm_set1_epi32(k as i32)), _mm_set1_epi32(0x8000)), 16);
+            let m = _mm_min_epu32(m, _mm_set1_epi32(255));
+            // alpha stays as it is
+            v = _mm_blend_epi16(m, v, 0b1100_0000);
+        }
+        let t = _mm_add_epi32(_mm_srai_epi32(_mm_mullo_epi32(v, self.mul), 8), self.add);
+        let t = _mm_min_epi32(_mm_max_epi32(t, _mm_setzero_si128()), _mm_set1_epi32(255));
+        let a2 = _mm_extract_epi32(t, 3);
+        let out = if a2 == 255 {
+            t
+        } else {
+            // (v * a + 127) / 255, exactly (see the test)
+            let x = _mm_add_epi32(_mm_mullo_epi32(t, _mm_set1_epi32(a2)), _mm_set1_epi32(127));
+            let q = _mm_srli_epi32(_mm_add_epi32(_mm_add_epi32(x, _mm_set1_epi32(1)), _mm_srli_epi32(x, 8)), 8);
+            _mm_blend_epi16(q, t, 0b1100_0000)
+        };
+        let w = _mm_packus_epi32(out, out);
+        _mm_cvtsi128_si32(_mm_packus_epi16(w, w)) as u32
     }
 }
 
@@ -124,6 +207,9 @@ pub const B_HARDLIGHT: u8 = 13;
 pub fn blend(mode: u8, d: u32, s: u32) -> u32 {
     match mode {
         B_NORMAL | B_LAYER | B_ADD | B_ERASE | B_ALPHA => blend_float(mode, d, s),
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+        // SAFETY: the target has SSE4.1
+        B_MULTIPLY => unsafe { multiply_sse(d, s) },
         _ => {
             if s >> 24 == 0 {
                 return d;
@@ -161,6 +247,72 @@ pub fn blend(mode: u8, d: u32, s: u32) -> u32 {
             let a = if mode == B_INVERT { da as u32 } else { ((sa * 255 + da * 255 - sa * da + 127) / 255) as u32 };
             (a << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
         }
+    }
+}
+
+/// `blend` for multiply with the four channels in 32-bit lanes. Alpha
+/// follows the same formula as the colors there: sa * da + sa * (255 - da)
+/// + da * (255 - sa) is the alpha of every separable blend.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+#[inline]
+unsafe fn multiply_sse(d: u32, s: u32) -> u32 {
+    use std::arch::x86_64::*;
+    if s >> 24 == 0 {
+        return d;
+    }
+    let sv = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(s as i32));
+    let dv = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(d as i32));
+    let k255 = _mm_set1_epi32(255);
+    let sa = _mm_shuffle_epi32(sv, 0xFF);
+    let da = _mm_shuffle_epi32(dv, 0xFF);
+    // sc * dc + sc * (255 - da) + dc * (255 - sa)
+    let n = _mm_add_epi32(
+        _mm_mullo_epi32(sv, dv),
+        _mm_add_epi32(_mm_mullo_epi32(sv, _mm_sub_epi32(k255, da)), _mm_mullo_epi32(dv, _mm_sub_epi32(k255, sa))),
+    );
+    let n = _mm_min_epi32(_mm_max_epi32(n, _mm_setzero_si128()), _mm_set1_epi32(255 * 255));
+    // (n + 127) / 255, exactly (see the test)
+    let x = _mm_add_epi32(n, _mm_set1_epi32(127));
+    let q = _mm_srli_epi32(_mm_add_epi32(_mm_add_epi32(x, _mm_set1_epi32(1)), _mm_srli_epi32(x, 8)), 8);
+    let w = _mm_packus_epi32(q, q);
+    _mm_cvtsi128_si32(_mm_packus_epi16(w, w)) as u32
+}
+
+/// `blend` in multiply mode over a row: four pixels at a time with each
+/// channel in its own 32-bit lanes (the arithmetic of `multiply_sse`).
+pub fn multiply_row(dst: &mut [u32], src: &[u32]) {
+    let n = dst.len().min(src.len());
+    let mut i = 0;
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    // SAFETY: the target has SSE4.1; i + 4 <= n bounds every access
+    unsafe {
+        use std::arch::x86_64::*;
+        let ff = _mm_set1_epi32(0xFF);
+        while i + 4 <= n {
+            let sp = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+            let dp = _mm_loadu_si128(dst.as_ptr().add(i) as *const __m128i);
+            let (sa, da) = (_mm_srli_epi32(sp, 24), _mm_srli_epi32(dp, 24));
+            let (isa, ida) = (_mm_sub_epi32(ff, sa), _mm_sub_epi32(ff, da));
+            let mut out = _mm_setzero_si128();
+            for j in 0..4 {
+                let sh = _mm_cvtsi32_si128(8 * j);
+                let sc = _mm_and_si128(_mm_srl_epi32(sp, sh), ff);
+                let dc = _mm_and_si128(_mm_srl_epi32(dp, sh), ff);
+                let n = _mm_add_epi32(_mm_mullo_epi32(sc, dc), _mm_add_epi32(_mm_mullo_epi32(sc, ida), _mm_mullo_epi32(dc, isa)));
+                let n = _mm_min_epi32(_mm_max_epi32(n, _mm_setzero_si128()), _mm_set1_epi32(255 * 255));
+                let x = _mm_add_epi32(n, _mm_set1_epi32(127));
+                let q = _mm_srli_epi32(_mm_add_epi32(_mm_add_epi32(x, _mm_set1_epi32(1)), _mm_srli_epi32(x, 8)), 8);
+                out = _mm_or_si128(out, _mm_sll_epi32(q, sh));
+            }
+            // a source with alpha 0 leaves the destination as it is
+            let keep = _mm_cmpeq_epi32(sa, _mm_setzero_si128());
+            let out = _mm_blendv_epi8(out, dp, keep);
+            _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, out);
+            i += 4;
+        }
+    }
+    for k in i..n {
+        dst[k] = blend(B_MULTIPLY, dst[k], src[k]);
     }
 }
 
@@ -341,6 +493,56 @@ pub struct Bits<'a> {
     pub h: u32,
 }
 
+/// A smoothed bitmap drawn at half its size or less is sampled from a
+/// box-filtered smaller copy (as Flash does with mipmaps); bilinear alone
+/// skips source pixels there and the picture turns grainy. The copy is
+/// made in `keep`; `inv` (device to source) is adjusted to it.
+pub fn mip<'a>(bits: Bits<'a>, inv: Mat, smooth: bool, keep: &'a mut Vec<u32>) -> (Bits<'a>, Mat) {
+    match mip_owned(&bits, &inv, smooth) {
+        Some((px, w, h, inv)) => {
+            *keep = px;
+            (Bits { px: &keep[..], w, h }, inv)
+        }
+        None => (bits, inv),
+    }
+}
+
+/// `mip`, the smaller copy returned (None: sample `bits` as it is).
+pub fn mip_owned(bits: &Bits, inv: &Mat, smooth: bool) -> Option<(Vec<u32>, u32, u32, Mat)> {
+    let s = (inv.a * inv.d - inv.b * inv.c).abs().sqrt();
+    if !smooth || !(s >= 2.0) || bits.w < 2 || bits.h < 2 {
+        return None;
+    }
+    let (mut w, mut h) = (bits.w as usize, bits.h as usize);
+    let mut cur: Vec<u32> = Vec::new();
+    let mut s = s;
+    while s >= 2.0 && w >= 2 && h >= 2 {
+        let src: &[u32] = if cur.is_empty() { bits.px } else { &cur };
+        let (nw, nh) = (w.div_ceil(2), h.div_ceil(2));
+        let mut out = vec![0u32; nw * nh];
+        for y in 0..nh {
+            let (y0, y1) = (2 * y, (2 * y + 1).min(h - 1));
+            for x in 0..nw {
+                let (x0, x1) = (2 * x, (2 * x + 1).min(w - 1));
+                let q = [src[y0 * w + x0], src[y0 * w + x1], src[y1 * w + x0], src[y1 * w + x1]];
+                let mut c = 0u32;
+                for sh in [0, 8, 16, 24] {
+                    let v: u32 = q.iter().map(|p| (p >> sh) & 0xff).sum();
+                    c |= ((v + 2) / 4) << sh;
+                }
+                out[y * nw + x] = c;
+            }
+        }
+        cur = out;
+        w = nw;
+        h = nh;
+        s /= 2.0;
+    }
+    let (fx, fy) = (w as f64 / bits.w as f64, h as f64 / bits.h as f64);
+    let inv = Mat { a: inv.a * fx, c: inv.c * fx, tx: inv.tx * fx, b: inv.b * fy, d: inv.d * fy, ty: inv.ty * fy };
+    Some((cur, w as u32, h as u32, inv))
+}
+
 pub enum Paint<'a> {
     Solid(u32),
     Gradient { lut: Box<[u32; 256]>, inv: Mat, radial: bool, focal: f64, spread: u8 },
@@ -384,20 +586,19 @@ impl Paint<'_> {
                 }
                 let ident = cx.is_identity();
                 let fast = ident && blend_mode == B_NORMAL;
-                #[inline(always)]
-                fn put_fast(d: &mut u32, c: u32, k: f32) {
-                    if k >= 1.0 {
-                        *d = if c >= 0xFF00_0000 { c } else { over(*d, c) };
-                    } else {
-                        *d = over(*d, scale(c, (k * 256.0) as u32));
-                    }
-                }
+                let normal = blend_mode == B_NORMAL;
+                let xf = cx.prepare();
                 let put = |d: &mut u32, c: u32, k: f32| {
                     if fast {
                         put_fast(d, c, k);
                         return;
                     }
-                    put_slow(d, c, k, cx, blend_mode);
+                    let c = if ident { c } else { xf.apply(c) };
+                    if normal {
+                        put_fast(d, c, k);
+                    } else {
+                        put_slow(d, c, k, blend_mode);
+                    }
                 };
                 let (u0, v0) = inv.apply(x0 as f64 + 0.5, y as f64 + 0.5);
                 // whole-pixel translation: copy rows directly
@@ -410,11 +611,7 @@ impl Paint<'_> {
                         let inside = sy >= 0 && sy < bits.h as i64 && sx >= 0 && sx + n <= bits.w as i64;
                         if inside {
                             let row = &bits.px[(sy as usize) * bits.w as usize + sx as usize..][..cov.len()];
-                            for ((d, &k), &c) in dst.iter_mut().zip(cov).zip(row) {
-                                if k > 0.0 {
-                                    put(d, c, k);
-                                }
-                            }
+                            paint_row(dst, cov, row, ident, blend_mode, &xf);
                         } else {
                             let yy = wrap(sy, bits.h, *repeat) as usize * bits.w as usize;
                             for (i, (d, &k)) in dst.iter_mut().zip(cov).enumerate() {
@@ -436,11 +633,7 @@ impl Paint<'_> {
                         let mut row = row.borrow_mut();
                         row.resize(cov.len(), 0);
                         bilinear_row(bits, u, v, du, dv, *repeat, cov, &mut row);
-                        for ((d, &k), &c) in dst.iter_mut().zip(cov).zip(row.iter()) {
-                            if k > 0.0 {
-                                put(d, c, k);
-                            }
-                        }
+                        paint_row(dst, cov, &row, ident, blend_mode, &xf);
                     });
                     return;
                 }
@@ -456,9 +649,129 @@ impl Paint<'_> {
     }
 }
 
+/// Paint one pixel over the destination through coverage `k`.
+#[inline(always)]
+fn put_fast(d: &mut u32, c: u32, k: f32) {
+    if k >= 1.0 {
+        *d = if c >= 0xFF00_0000 { c } else { over(*d, c) };
+    } else {
+        *d = over(*d, scale(c, (k * 256.0) as u32));
+    }
+}
+
+/// Paint a row of source pixels through coverage, a color transform (unless
+/// `ident`) and a blend, with the choices made once for the row.
+#[inline(always)]
+fn paint_row(dst: &mut [u32], cov: &[f32], src: &[u32], ident: bool, mode: u8, xf: &CxPrepared) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    if mode == B_NORMAL && (ident || xf.alpha.is_none()) {
+        // SAFETY: the target has SSE4.1
+        unsafe { paint_row_sse(dst, cov, src, if ident { None } else { Some(xf) }) };
+        return;
+    }
+    paint_row_scalar(dst, cov, src, ident, mode, xf);
+}
+
+/// Pixels painted one by one (the reference for `paint_row_sse`).
+#[inline(always)]
+fn paint_row_scalar(dst: &mut [u32], cov: &[f32], src: &[u32], ident: bool, mode: u8, xf: &CxPrepared) {
+    let px = dst.iter_mut().zip(cov).zip(src);
+    match (ident, mode == B_NORMAL) {
+        (true, true) => px.for_each(|((d, &k), &c)| {
+            if k > 0.0 {
+                put_fast(d, c, k)
+            }
+        }),
+        (false, true) => px.for_each(|((d, &k), &c)| {
+            if k > 0.0 {
+                put_fast(d, xf.apply(c), k)
+            }
+        }),
+        _ => px.for_each(|((d, &k), &c)| {
+            if k > 0.0 {
+                put_slow(d, if ident { c } else { xf.apply(c) }, k, mode)
+            }
+        }),
+    }
+}
+
+/// `paint_row` in normal blend mode, four fully covered pixels at a time
+/// with each channel in its own 32-bit lanes: the color transform (if any,
+/// and not alpha-only) and `over` with the same arithmetic as the scalar
+/// code. Two facts let every pixel take one path: an unmultiply factor of
+/// 65536 leaves a channel as it is (alpha 255), and (v * a + 127) / 255
+/// gives v back for a = 255. Partly covered pixels go one by one.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+#[inline(always)]
+unsafe fn paint_row_sse(dst: &mut [u32], cov: &[f32], src: &[u32], xf: Option<&CxPrepared>) {
+    use std::arch::x86_64::*;
+    let n = dst.len().min(cov.len()).min(src.len());
+    let ff = _mm_set1_epi32(0xFF);
+    // (x + 1 + (x >> 8)) >> 8 = x / 255 for x up to 255 * 255 + 127
+    let div255 = |x: __m128i| _mm_srli_epi32(_mm_add_epi32(_mm_add_epi32(x, _mm_set1_epi32(1)), _mm_srli_epi32(x, 8)), 8);
+    let consts = xf.map(|x| {
+        let cx = &x.cx;
+        let m = |i: usize| _mm_set1_epi32(cx.mul[i]);
+        let a = |i: usize| _mm_set1_epi32(cx.add[i]);
+        ([m(2), m(1), m(0), m(3)], [a(2), a(1), a(0), a(3)])
+    });
+    let unmul = &crate::flash::bitmapdata::UNMUL;
+    let mut i = 0;
+    while i < n {
+        if i + 4 <= n && cov[i] >= 1.0 && cov[i + 1] >= 1.0 && cov[i + 2] >= 1.0 && cov[i + 3] >= 1.0 {
+            let sp = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+            // channels: blue, green, red, alpha
+            let mut c = [_mm_and_si128(sp, ff), _mm_and_si128(_mm_srli_epi32(sp, 8), ff), _mm_and_si128(_mm_srli_epi32(sp, 16), ff), _mm_srli_epi32(sp, 24)];
+            if let Some((mul, add)) = &consts {
+                let k = |j: usize| {
+                    let a = (src[i + j] >> 24) as usize;
+                    if a == 255 { 65536 } else { unmul[a] as i32 }
+                };
+                let kv = _mm_set_epi32(k(3), k(2), k(1), k(0));
+                for ch in &mut c[..3] {
+                    let u = _mm_srli_epi32(_mm_add_epi32(_mm_mullo_epi32(*ch, kv), _mm_set1_epi32(0x8000)), 16);
+                    *ch = _mm_min_epu32(u, ff);
+                }
+                for (j, ch) in c.iter_mut().enumerate() {
+                    let t = _mm_add_epi32(_mm_srai_epi32(_mm_mullo_epi32(*ch, mul[j]), 8), add[j]);
+                    *ch = _mm_min_epi32(_mm_max_epi32(t, _mm_setzero_si128()), ff);
+                }
+                let a = c[3];
+                for ch in &mut c[..3] {
+                    *ch = div255(_mm_add_epi32(_mm_mullo_epi32(*ch, a), _mm_set1_epi32(127)));
+                }
+            }
+            // over: d * (255 - sa) / 255 rounded, plus the source, saturated
+            let dp = _mm_loadu_si128(dst.as_ptr().add(i) as *const __m128i);
+            let inv = _mm_sub_epi32(ff, c[3]);
+            let mut out = _mm_setzero_si128();
+            for (j, ch) in c.iter().enumerate() {
+                let sh = _mm_cvtsi32_si128(8 * j as i32);
+                let d = _mm_and_si128(_mm_srl_epi32(dp, sh), ff);
+                let t = _mm_add_epi32(_mm_mullo_epi32(d, inv), _mm_set1_epi32(0x80));
+                let t = _mm_srli_epi32(_mm_add_epi32(t, _mm_srli_epi32(t, 8)), 8);
+                let v = _mm_min_epu32(_mm_add_epi32(t, *ch), ff);
+                out = _mm_or_si128(out, _mm_sll_epi32(v, sh));
+            }
+            _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, out);
+            i += 4;
+            continue;
+        }
+        let k = cov[i];
+        if k > 0.0 {
+            let c = match xf {
+                Some(x) => x.apply(src[i]),
+                None => src[i],
+            };
+            put_fast(&mut dst[i], c, k);
+        }
+        i += 1;
+    }
+}
+
+/// Paint one pixel already color-transformed: coverage, then the blend.
 #[inline(never)]
-fn put_slow(d: &mut u32, c: u32, k: f32, cx: &Cx, mode: u8) {
-    let c = cx.apply(c);
+fn put_slow(d: &mut u32, c: u32, k: f32, mode: u8) {
     let s = if k >= 1.0 { c } else { scale(c, (k * 256.0) as u32) };
     *d = if mode == B_NORMAL { over(*d, s) } else { blend(mode, *d, s) };
 }
@@ -544,6 +857,39 @@ fn bilinear_row(b: &Bits, mut u: i64, mut v: i64, du: i64, dv: i64, repeat: bool
                 // in bounds: a..z holds only columns inside the bitmap
                 *o = unsafe { bilerp(row.add(x0), w as usize, tx, ty) };
                 su += du;
+            }
+            return;
+        }
+    }
+    if n > 0 {
+        // u and v step linearly, so the pixels whose 2x2 samples lie inside
+        // the bitmap form one run a..z: sample it without edge handling
+        let inside = |i: i64| {
+            let (x, y) = ((u + du * i - 0x8000) >> 16, (v + dv * i - 0x8000) >> 16);
+            x >= 0 && x + 1 < w && y >= 0 && y + 1 < h
+        };
+        let (mut a, mut z) = (0i64, n);
+        while a < n && !inside(a) {
+            a += 1;
+        }
+        while z > a && !inside(z - 1) {
+            z -= 1;
+        }
+        if z - a >= 8 {
+            for i in (0..a).chain(z..n) {
+                if cov[i as usize] > 0.0 {
+                    out[i as usize] = sample_bilinear_fx(b, u + du * i, v + dv * i, repeat);
+                }
+            }
+            let (mut su, mut sv) = (u + du * a - 0x8000, v + dv * a - 0x8000);
+            let px = b.px.as_ptr();
+            for o in &mut out[a as usize..z as usize] {
+                let (x0, y0) = (su >> 16, sv >> 16);
+                let (tx, ty) = (((su >> 8) & 0xFF) as u32, ((sv >> 8) & 0xFF) as u32);
+                // in bounds: a..z holds only samples inside the bitmap
+                *o = unsafe { bilerp(px.add((y0 * w + x0) as usize), w as usize, tx, ty) };
+                su += du;
+                sv += dv;
             }
             return;
         }
@@ -634,6 +980,92 @@ mod tests {
     }
 
     #[test]
+    fn multiply_row_matches_blend() {
+        let mut rng = 0x2545_F491u32;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng
+        };
+        for _ in 0..5000 {
+            let n = (next() % 23) as usize;
+            // premultiplied, plus some invalid pixels (color over alpha)
+            let px = |r: u32| match r % 5 { 0 => 0, 1 => r & 0x00FF_FFFF, 2 => premul(r | 0xFF00_0000), _ => premul(r) };
+            let src: Vec<u32> = (0..n).map(|_| px(next())).collect();
+            let dst: Vec<u32> = (0..n).map(|_| px(next())).collect();
+            let mut a = dst.clone();
+            multiply_row(&mut a, &src);
+            let b: Vec<u32> = dst.iter().zip(&src).map(|(&d, &s)| blend_float(B_MULTIPLY, d, s)).collect();
+            assert_eq!(a, b);
+        }
+    }
+
+    #[test]
+    fn paint_row_matches_scalar() {
+        let mut rng = 0x9E37_79B9u32;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng
+        };
+        let cxs = [
+            Cx::IDENTITY,
+            Cx { mul: [200, 180, 150, 256], add: [10, 0, -5, 0] },
+            Cx { mul: [-256, 300, 0, 200], add: [255, -30, 7, -20] },
+            Cx { mul: [256, 256, 256, 256], add: [0, 0, 0, 40] },
+            Cx { mul: [65536, 1, 257, 255], add: [-65536, 65536, 0, 3] },
+        ];
+        for cx in &cxs {
+            let xf = cx.prepare();
+            for _ in 0..2000 {
+                let n = (next() % 40) as usize;
+                // premultiplied pixels, many opaque or empty, as in real art
+                let px = |r: u32| match r % 4 {
+                    0 => 0,
+                    1 => premul(r | 0xFF00_0000),
+                    _ => premul(r),
+                };
+                let src: Vec<u32> = (0..n).map(|_| px(next())).collect();
+                let dst0: Vec<u32> = (0..n).map(|_| px(next())).collect();
+                let cov: Vec<f32> = (0..n).map(|_| match next() % 4 { 0 => 0.0, 1 => (next() % 256) as f32 / 256.0, _ => 1.0 }).collect();
+                let (mut a, mut b) = (dst0.clone(), dst0.clone());
+                paint_row(&mut a, &cov, &src, cx.is_identity(), B_NORMAL, &xf);
+                paint_row_scalar(&mut b, &cov, &src, cx.is_identity(), B_NORMAL, &xf);
+                assert_eq!(a, b, "{cx:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cx_apply_matches_reference() {
+        // every premultiplied pixel shape (alpha, one channel value) under
+        // transforms with negative, large and fractional terms
+        let cxs = [
+            Cx { mul: [200, 180, 150, 256], add: [10, 0, -5, 0] },
+            Cx { mul: [256, 256, 256, 128], add: [0, 0, 0, 40] },
+            Cx { mul: [-256, 300, 0, 200], add: [255, -30, 7, -20] },
+            Cx { mul: [65536, 1, 257, 255], add: [-65536, 65536, 0, 3] },
+            Cx { mul: [77, 151, 28, 256], add: [0, 0, 0, 0] },
+        ];
+        for cx in &cxs {
+            for a in 0..256u32 {
+                for v in 0..=a {
+                    for p in [(a << 24) | (v << 16) | ((a - v) << 8) | (v / 2), (a << 24) | (v << 8) | v, (a << 24) | (v << 16)] {
+                        assert_eq!(cx.apply(p), cx.apply_scalar(p), "{cx:?} {p:08x}");
+                    }
+                }
+            }
+        }
+        // (x + 1 + (x >> 8)) >> 8 divides by 255 over the whole range used
+        // (255 * 255 + 127 at most, in multiply)
+        for x in 0..=255 * 255 + 127u32 {
+            assert_eq!((x + 1 + (x >> 8)) >> 8, x / 255, "{x}");
+        }
+    }
+
+    #[test]
     fn over_matches_reference() {
         assert_eq!(over(0xFF00_00FF, 0xFFFF_0000), 0xFFFF_0000);
         assert_eq!(over(0xFF00_00FF, 0), 0xFF00_00FF);
@@ -699,9 +1131,12 @@ mod bench {
         let bits = Bits { px: &src, w: 1800, h: 1020 };
         // GCCS_BENCH_INV=k: device-to-source scale (default 1.65, a downscale)
         let k: f64 = std::env::var("GCCS_BENCH_INV").ok().and_then(|v| v.parse().ok()).unwrap_or(1.6544);
-        let inv = Mat { a: k, b: 0.0, c: 0.0, d: k, tx: 0.0, ty: 0.0 };
+        // GCCS_BENCH_ROT=radians turns the source; GCCS_BENCH_CX tints it
+        let r: f64 = std::env::var("GCCS_BENCH_ROT").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+        let inv = Mat { a: k * r.cos(), b: k * r.sin(), c: -k * r.sin(), d: k * r.cos(), tx: 300.0, ty: 0.0 };
         let smooth = std::env::var_os("NOSMOOTH").is_none();
-        let p = Paint::Bitmap { bits, inv, repeat: false, smooth, cx: Cx::IDENTITY };
+        let cx = if std::env::var_os("GCCS_BENCH_CX").is_some() { Cx { mul: [200, 180, 150, 256], add: [10, 0, -5, 0] } } else { Cx::IDENTITY };
+        let p = Paint::Bitmap { bits, inv, repeat: false, smooth, cx };
         let mut dst = vec![0xFF00_0000u32; 1088];
         let cov = vec![1.0f32; 1088];
         let t = std::time::Instant::now();
@@ -716,6 +1151,13 @@ mod bench {
             bilinear_row(bits, 0, fx(y as f64 * k), fx(k), 0, false, &cov, &mut dst);
         }
         eprintln!("bilinear samples only: {:.2} ns/px ({:x})", t.elapsed().as_secs_f64() * 1e9 / (1088.0 * 612.0), dst[5]);
+        let t = std::time::Instant::now();
+        let (du, dv) = (fx(k * r.cos()), fx(k * r.sin()));
+        for y in 0..612 {
+            let (u, v) = inv.apply(0.5, y as f64 + 0.5);
+            bilinear_row(bits, fx(u), fx(v), du, dv, false, &cov, &mut dst);
+        }
+        eprintln!("bilinear samples, turned: {:.2} ns/px ({:x})", t.elapsed().as_secs_f64() * 1e9 / (1088.0 * 612.0), dst[5]);
     }
 }
 

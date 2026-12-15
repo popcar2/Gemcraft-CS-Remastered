@@ -93,8 +93,9 @@ enum Hit {
     Miss,
     /// this interactive object takes the event
     Target(*mut Obj),
-    /// something was hit that cannot take events itself: its nearest
-    /// mouse-enabled ancestor does
+    /// something was hit that cannot take events itself (a shape, or an
+    /// object with mouseEnabled = false): the nearest mouse-enabled
+    /// ancestor takes it, unless another child of that ancestor is hit
     Up,
 }
 
@@ -111,6 +112,12 @@ fn clip_mask(kids: &[*mut Obj], i: usize) -> Option<*mut Obj> {
     })
 }
 
+/// Picking follows Flash (as Ruffle models it): within a container the
+/// interactive children are tried first, top to bottom, and only then the
+/// shapes and bitmaps, so a decorative frame drawn over a list of buttons
+/// does not swallow their clicks. A hit on a shape, or on an object with
+/// mouseEnabled = false, counts for the container only if nothing else in
+/// it is hit.
 fn pick_in(o: *mut Obj, x: f64, y: f64, depth: u32) -> Hit {
     let ob = unsafe { &*o };
     let d = disp(ob);
@@ -128,45 +135,47 @@ fn pick_in(o: *mut Obj, x: f64, y: f64, depth: u32) -> Hit {
         return Hit::Miss;
     }
     let inter = interactive(&d.kind);
-    let me = inter && d.mouse_enabled;
-    // a hit on the object's own drawing: an interactive object with
-    // mouseEnabled = false lets the pointer through to what lies below;
-    // a shape or bitmap gives it to its parent
-    let take = |h: bool| {
-        if !h {
-            Hit::Miss
-        } else if me {
-            Hit::Target(o)
-        } else if inter {
-            Hit::Miss
-        } else {
-            Hit::Up
-        }
-    };
+    // a hit on this object itself
+    let me = if inter && d.mouse_enabled { Hit::Target(o) } else { Hit::Up };
+    if !inter {
+        let (lx, ly) = local();
+        return if self_hit(ob, lx, ly) { Hit::Up } else { Hit::Miss };
+    }
     if !d.hit_area.is_null() {
-        return take(super::display::hit_shape(unsafe { &*d.hit_area }, x, y));
+        return if super::display::hit_shape(unsafe { &*d.hit_area }, x, y) { me } else { Hit::Miss };
     }
     let kids = &d.children;
-    for i in (0..kids.len()).rev() {
-        let c = kids[i];
-        if disp(unsafe { &*c }).clip_depth > 0 {
-            continue;
-        }
-        if let Some(m) = clip_mask(kids, i) {
-            if !super::display::hit_shape(unsafe { &*m }, x, y) {
+    let mut up = false;
+    for pass_inter in [true, false] {
+        for i in (0..kids.len()).rev() {
+            let c = kids[i];
+            let cd = disp(unsafe { &*c });
+            if cd.clip_depth > 0 || interactive(&cd.kind) != pass_inter {
                 continue;
             }
-        }
-        match pick_in(c, x, y, depth + 1) {
-            Hit::Miss => continue,
-            Hit::Target(t) if d.mouse_children => return Hit::Target(t),
-            // a hit inside: this object takes it; one with mouseEnabled =
-            // false is transparent; a non-interactive one passes it up
-            _ => return take(true),
+            if let Some(m) = clip_mask(kids, i) {
+                if !super::display::hit_shape(unsafe { &*m }, x, y) {
+                    continue;
+                }
+            }
+            match pick_in(c, x, y, depth + 1) {
+                Hit::Miss => {}
+                Hit::Up => up = true,
+                // mouseChildren = false: this object takes its children's
+                // events (or passes them up when it is not mouse-enabled)
+                Hit::Target(t) => return if d.mouse_children { Hit::Target(t) } else { me },
+            }
         }
     }
+    if up {
+        return me;
+    }
     let (lx, ly) = local();
-    take(self_hit(ob, lx, ly))
+    if self_hit(ob, lx, ly) {
+        me
+    } else {
+        Hit::Miss
+    }
 }
 
 /// The object that takes mouse events at a stage point: the stage itself

@@ -338,9 +338,9 @@ pub fn apply_traits(traits: &[Trait], t: &mut Traits, scope: *mut Obj, base_slot
                     }
                     t.slot_defaults[idx] = Val::NULL;
                     t.slot_kinds[idx] = abi::K_ANY;
-                    t.set(name, ns, Binding::Slot { idx: idx as u32, kind: abi::K_ANY, cnst: false });
+                    t.set(name, ns, Binding::Slot { idx: idx as u32, kind: abi::K_ANY, cnst: true });
                 } else {
-                    pending_auto.push((k, name, ns, Val::NULL, abi::K_ANY, false));
+                    pending_auto.push((k, name, ns, Val::NULL, abi::K_ANY, true));
                 }
             }
             TraitKind::Method { method, .. } => {
@@ -470,10 +470,32 @@ pub fn new_class(ci: u32, base: Val, scope: *mut Obj) -> RF<Val> {
             }
         }
     }
+    // what translated code relies on, from here on
+    let sums = unsafe { (slot_sum(&(*c).itraits), slot_sum(&(*c).ctraits)) };
+    let want = vm_.slot_sums.get(ci as usize).copied().unwrap_or((0, 0));
+    if (want.0 != 0 && want.0 != sums.0) || want.1 != sums.1 {
+        eprintln!("error: class {} has other fields than the translated code expects", unsafe { &(*c).full_name });
+        std::process::exit(1);
+    }
+    vm_.class_info[ci as usize] =
+        crate::vm::ClassInfo { class: c as u64, obj: Val::obj(cobj).0, lex: abi::EXC, scope: class_scope as u64 };
     // static initializer
     let cinit = MethodRef { f: a.methods[cls.init_method.0 as usize], scope: class_scope };
     props::call_method(&cinit, Val::obj(cobj), &[])?;
     Ok(Val::obj(cobj))
+}
+
+/// The sum of a class's slots (see abi::slot_sum).
+fn slot_sum(t: &Traits) -> u64 {
+    let mut s = abi::kinds_sum(&t.slot_kinds);
+    for (n, v) in &t.by_name {
+        for (_, b) in v {
+            if let Binding::Slot { idx, kind, cnst } = b {
+                s = s.wrapping_add(abi::slot_sum(&unsafe { (**n).to_string_lossy() }, *idx, *kind, *cnst));
+            }
+        }
+    }
+    s
 }
 
 /// Class named by a type multiname (null for `*`).
@@ -552,4 +574,33 @@ pub fn catch_class(method: u32, exc: u32) -> *mut ClassRt {
     vm_.all_classes.push(c);
     a.catches.insert((method, exc), c);
     c
+}
+
+/// GCCS_PERF_MAP: list the translated methods for `perf` (Linux: it reads
+/// /tmp/perf-PID.map), so that a profile names them.
+pub fn perf_map(a: &AbcRt, code_end: u64) {
+    if std::env::var_os("GCCS_PERF_MAP").is_none() {
+        return;
+    }
+    let mut names = vec![String::new(); a.methods.len()];
+    let name = |m: u32| a.mns[m as usize].name_str();
+    for (inst, cls) in a.abc.instances.iter().zip(&a.abc.classes) {
+        let owner = name(inst.name.0);
+        names[inst.init_method.0 as usize] = format!("{owner}::{owner}");
+        names[cls.init_method.0 as usize] = format!("{owner}$::init");
+        for (t, sep) in inst.traits.iter().map(|t| (t, "::")).chain(cls.traits.iter().map(|t| (t, "$::"))) {
+            if let TraitKind::Method { method, .. } | TraitKind::Getter { method, .. } | TraitKind::Setter { method, .. } = &t.kind {
+                names[method.0 as usize] = format!("{owner}{sep}{}", name(t.name.0));
+            }
+        }
+    }
+    let mut at: Vec<(u64, usize)> =
+        a.methods.iter().enumerate().filter_map(|(i, m)| if let Func::Compiled(f, _) = m { Some((*f as usize as u64, i)) } else { None }).collect();
+    at.sort();
+    let mut out = String::new();
+    for (k, &(p, i)) in at.iter().enumerate() {
+        let end = at.get(k + 1).map_or(code_end, |n| n.0);
+        out += &format!("{p:x} {:x} as3:{}#{i}\n", end - p, names[i]);
+    }
+    let _ = std::fs::write(format!("/tmp/perf-{}.map", std::process::id()), out);
 }

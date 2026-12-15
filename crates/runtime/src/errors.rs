@@ -61,6 +61,11 @@ static mut CUR_NATIVE: &str = "";
 
 /// Remember the native method being entered (named in traced errors).
 #[inline(always)]
+/// The native method running last (for traces).
+pub fn cur_native() -> &'static str {
+    unsafe { CUR_NATIVE }
+}
+
 pub fn set_native(name: &'static str) {
     unsafe { CUR_NATIVE = name };
 }

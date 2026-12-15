@@ -344,12 +344,16 @@ pub struct FuncObj {
     pub bound_this: Option<Val>,
 }
 
+/// `items` first: translated code reads it (abi::layout)
+#[repr(C)]
 pub struct VectorData {
     pub items: Vec<Val>,
     pub fixed: bool,
     pub kind: u8,
 }
 
+/// Array and Vector are read by translated code (abi::layout).
+#[repr(C)]
 pub enum ObjKind {
     Plain,
     Array(Vec<Val>),
@@ -364,12 +368,15 @@ pub enum ObjKind {
     Native(Box<dyn NativeData>),
 }
 
+/// The order of the fields is part of the contract with translated code
+/// (abi::layout, checked by loader::check_layout).
+#[repr(C)]
 pub struct Obj {
-    pub mark: Cell<bool>,
     pub class: *mut ClassRt,
     pub slots: Box<[Val]>,
-    pub dynp: Option<Box<DynProps>>,
     pub kind: ObjKind,
+    pub dynp: Option<Box<DynProps>>,
+    pub mark: Cell<bool>,
 }
 
 impl Obj {

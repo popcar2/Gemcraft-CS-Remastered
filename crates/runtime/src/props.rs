@@ -49,7 +49,8 @@ fn resolve(v: Val, name: *mut Str, ns: &NsSpec, cache: Option<&mut PropCache>) -
         }
     }
     let mut b = t.find(name, ns).copied();
-    if b.is_none() {
+    let own = b.is_some();
+    if !own {
         if let Some(o) = v.as_obj() {
             if matches!(o.kind, ObjKind::Class(_)) {
                 // class objects also have Class/Object instance members
@@ -59,8 +60,7 @@ fn resolve(v: Val, name: *mut Str, ns: &NsSpec, cache: Option<&mut PropCache>) -
         }
     }
     if let Some(c) = cache {
-        c.key = key;
-        c.binding = b;
+        c.fill(v, key, holder, b, own);
     }
     b.map(|b| (b, holder))
 }
@@ -92,6 +92,9 @@ pub mod profile {
             e.0 += crate::clock::ticks_to_ms(dt);
             e.1 += 1;
         });
+    }
+    pub fn reset() {
+        T.with(|t| t.borrow_mut().clear());
     }
     pub fn report() {
         if !on() {
@@ -355,7 +358,12 @@ pub fn set_named(v: Val, name: *mut Str, ns: &NsSpec, x: Val, cache: Option<&mut
     if v.is_nullish() {
         return Err(null_error(v, name));
     }
-    if let Some((b, holder)) = resolve(v, name, ns, cache) {
+    let mut cache = cache;
+    if let Some((b, holder)) = resolve(v, name, ns, cache.as_deref_mut()) {
+        // the class's own initialisation may write its constants
+        if let (true, Some(c)) = (init, cache) {
+            unsafe { (*c.fast).set = (*c.fast).get };
+        }
         return write_binding(v, holder, &b, x, init);
     }
     let o = match v.as_obj() {
@@ -673,12 +681,13 @@ pub fn find_property(
         if scope_has(s, name, ns, false) {
             if let Some(c) = cache {
                 if s.is_obj() {
-                    *c = FindCache { kind: 1, depth: i as u32, key: cache_key(s), val: Val::UNDEF };
+                    *c = FindCache { fixed: abi::EXC, kind: 1, depth: i as u32, key: cache_key(s), val: Val::UNDEF };
                 }
             }
             return Ok(s);
         }
     }
+    let mut fixed = true;
     let mut e = env;
     while !e.is_null() {
         let (val, parent, with) = match unsafe { &(*e).kind } {
@@ -686,21 +695,29 @@ pub fn find_property(
             _ => break,
         };
         if scope_has(val, name, ns, with) {
+            if let Some(c) = cache {
+                if fixed && val.as_obj().is_some_and(|o| matches!(o.kind, ObjKind::Class(_))) {
+                    *c = FindCache { fixed: val.0, kind: 2, depth: 0, key: 0, val };
+                }
+            }
             return Ok(val);
         }
+        // scopes within a class (functions' variables, `with`) may be
+        // others the next time
+        fixed &= !with && val.as_obj().is_some_and(|o| matches!(o.kind, ObjKind::Class(_)));
         e = parent;
     }
     // global definitions
     if let Some(owner) = crate::abcrt::find_script_owner(name, ns)? {
         if let Some(c) = cache {
-            *c = FindCache { kind: 2, depth: 0, key: 0, val: owner };
+            *c = FindCache { fixed: owner.0, kind: 2, depth: 0, key: 0, val: owner };
         }
         return Ok(owner);
     }
     let g = Val::obj(vm().native_global);
     if scope_has(g, name, ns, false) || crate::builtins::stub::try_stub(name, ns) {
         if let Some(c) = cache {
-            *c = FindCache { kind: 2, depth: 0, key: 0, val: g };
+            *c = FindCache { fixed: g.0, kind: 2, depth: 0, key: 0, val: g };
         }
         return Ok(g);
     }
@@ -765,9 +782,11 @@ pub fn get_lex(scopes: &[Val], env: *mut Obj, mn: &Mn, cache: &mut FindCache) ->
         return Ok(cache.val);
     }
     let owner = find_property(scopes, env, mn.name, &mn.ns, true, Some(cache))?;
+    // where it is is known, not yet what it is
+    cache.fixed = abi::EXC;
     if owner.as_obj().map(|o| o as *mut Obj) == Some(vm().native_global) {
         let v = get_global(mn.name, &mn.ns)?.unwrap_or(Val::UNDEF);
-        *cache = FindCache { kind: 3, depth: 0, key: 0, val: v };
+        *cache = FindCache { fixed: v.0, kind: 3, depth: 0, key: 0, val: v };
         return Ok(v);
     }
     let v = get_named(owner, mn.name, &mn.ns, None)?;
@@ -775,7 +794,12 @@ pub fn get_lex(scopes: &[Val], env: *mut Obj, mn: &Mn, cache: &mut FindCache) ->
     if cache.kind == 2 && !v.is_nullish() {
         if let Some((t, _, _)) = traits_of(owner) {
             if let Some(Binding::Slot { cnst: true, .. }) = t.find(mn.name, &mn.ns).copied() {
-                *cache = FindCache { kind: 3, depth: 0, key: 0, val: v };
+                *cache = FindCache { fixed: v.0, kind: 3, depth: 0, key: 0, val: v };
+                if let Some(ObjKind::Class(c)) = v.as_obj().map(|o| &o.kind) {
+                    if let Some(ci) = unsafe { (**c).abc_index } {
+                        vm().class_info[ci as usize].lex = v.0;
+                    }
+                }
             }
         }
     }

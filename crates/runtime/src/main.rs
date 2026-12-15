@@ -17,9 +17,14 @@ mod imports;
 mod launch;
 mod loader;
 mod log;
+mod memstats;
 mod object;
+mod pacing;
 mod props;
+mod remaster;
 mod render;
+mod screen;
+mod settings;
 mod steamclient;
 mod swfdata;
 mod vm;
@@ -35,17 +40,27 @@ fn report_uncaught(context: &str) {
 }
 
 /// Set up the VM, map the native code and run the game's entry script.
-fn boot(game: &launch::Game) -> Result<Val, String> {
+fn boot(game: &launch::Game, screen: Option<(u32, u32)>) -> Result<Val, String> {
     vm::install(Vm::new());
     builtins::install();
     swfdata::load(game.swf);
+    flash::bitmapdata::predecode_symbols();
+    // in the window, copies are made for the largest screen: the window
+    // may be enlarged or made fullscreen after they are made
+    if let Some((w, h)) = screen {
+        let l = swfdata::lib();
+        render::set_largest_scale((w as f64 / l.stage_w).min(h as f64 / l.stage_h));
+    }
+    // the code holds the caches' addresses: they never move again
+    let vm_ = vm();
+    vm::PropCache::table(vm_, game.module.prop_caches as usize);
+    vm_.find_caches = vec![Default::default(); game.module.find_caches as usize];
+    vm::ClassInfo::table(vm_, &game.module.slot_sums);
     let entries = loader::map(&game.module)?;
     let abc = swf::avm2::read::Reader::new(&game.abc).read().map_err(|e| format!("ABC parse error: {e}"))?;
     let rt = abcrt::load(abc, entries);
-    let vm_ = vm();
+    abcrt::perf_map(&rt, u64::MAX >> 16);
     vm_.abc = Some(rt);
-    vm_.prop_caches = vec![Default::default(); game.module.prop_caches as usize];
-    vm_.find_caches = vec![Default::default(); game.module.find_caches as usize];
     abcrt::init_scripts();
 
     let last = abcrt::abc().scripts.len().checked_sub(1).ok_or("the game has no scripts")?;
@@ -84,12 +99,12 @@ enum Step {
     Input(flash::input::Input),
     Shot(std::path::PathBuf),
     /// call PKG::Class.prop.method (a development aid: jump to a screen)
-    Call(String),
+    Call(String, Vec<f64>),
 }
 
 /// Run a `call` step: look the class up by its full name, follow the
 /// properties and call the last one with no arguments.
-fn call_path(path: &str) {
+fn call_path(path: &str, args: &[f64]) {
     let run = || -> Result<(), String> {
         // the class name ends at the first dot after the package
         let start = path.find("::").map(|i| i + 2).unwrap_or(0);
@@ -102,10 +117,16 @@ fn call_path(path: &str) {
         let mut this = props::get_global(v.intern(name), &object::NsSpec::One(ns)).map_err(err)?.ok_or("no such class")?;
         let parts: Vec<&str> = rest.split('.').collect();
         for p in &parts[..parts.len() - 1] {
-            this = props::get_public(this, v.intern(p)).map_err(err)?;
+            // a number is an index (Array/Vector element)
+            this = match p.parse::<u32>() {
+                Ok(i) => props::get_rt(this, &object::NsSpec::One(object::NS_PUBLIC), Val::num(i as f64)),
+                Err(_) => props::get_public(this, v.intern(p)),
+            }
+            .map_err(err)?;
         }
         let f = props::get_public(this, v.intern(parts[parts.len() - 1])).map_err(err)?;
-        props::call_value(f, this, &[]).map_err(err)?;
+        let args: Vec<Val> = args.iter().map(|&a| Val::num(a)).collect();
+        props::call_value(f, this, &args).map_err(err)?;
         Ok(())
     };
     if let Err(e) = run() {
@@ -114,8 +135,17 @@ fn call_path(path: &str) {
 }
 
 /// Parse "FRAME:ACTION ARGS; ..." (positions in stage pixels).
+/// "@FILE" reads the steps from a file.
 fn parse_script(s: &str) -> Result<Vec<(u32, Step)>, String> {
     use flash::input::Input;
+    let file;
+    let s = match s.strip_prefix('@') {
+        Some(p) => {
+            file = std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?;
+            &file
+        }
+        None => s,
+    };
     let mut out = Vec::new();
     for part in s.split(';').map(str::trim).filter(|p| !p.is_empty()) {
         let (f, act) = part.split_once(':').ok_or_else(|| format!("bad input step {part:?}: no FRAME:"))?;
@@ -139,11 +169,48 @@ fn parse_script(s: &str) -> Result<Vec<(u32, Step)>, String> {
                 out.push((f, Step::Input(Input::Key { down: false, code, char_code: ch })));
             }
             Some("shot") => out.push((f, Step::Shot(w.get(1).ok_or("shot needs a file")?.into()))),
-            Some("call") => out.push((f, Step::Call(w.get(1).ok_or("call needs a path")?.to_string()))),
+            Some("call") => {
+                let args = (2..w.len()).map(num).collect::<Result<Vec<_>, _>>()?;
+                out.push((f, Step::Call(w.get(1).ok_or("call needs a path")?.to_string(), args)))
+            }
             _ => return Err(format!("unknown input action in {part:?}")),
         }
     }
     Ok(out)
+}
+
+/// The input script of a window run (--input): steps by game frame.
+static WINDOW_SCRIPT: std::sync::Mutex<Vec<(u32, Step)>> = std::sync::Mutex::new(Vec::new());
+
+// steps hold plain data and paths
+unsafe impl Send for Step {}
+
+/// Run the window's input script steps for game frame `frame` (on the
+/// game thread, before the frame). A shot saves the software renderer's
+/// drawing at the window's size as PATH.cpu.png and asks the window for
+/// its own drawing as PATH.
+pub fn window_script(frame: u32, size: (i32, i32)) {
+    let steps: Vec<Step> = {
+        let mut s = WINDOW_SCRIPT.lock().unwrap();
+        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut *s).into_iter().partition(|(f, _)| *f == frame);
+        *s = later;
+        now.into_iter().map(|(_, st)| st).collect()
+    };
+    for st in steps {
+        match st {
+            Step::Input(e) => flash::input::push(e),
+            Step::Call(p, a) => call_path(&p, &a),
+            Step::Shot(p) => {
+                // GCCS_SHOT_GPU_ONLY: no CPU copy (it stalls the game)
+                if std::env::var_os("GCCS_SHOT_GPU_ONLY").is_none() {
+                    let cpu = p.with_extension("cpu.png");
+                    let px = render::render_frame(size.0, size.1);
+                    let _ = std::fs::write(&cpu, render::png::encode(&px, size.0 as u32, size.1 as u32));
+                }
+                window::request_shot(p.to_string_lossy().into_owned());
+            }
+        }
+    }
 }
 
 /// Save the stage as a PNG at output scale `k`.
@@ -161,9 +228,11 @@ fn screenshot(path: &std::path::Path, k: f64) {
 pub fn frame() -> bool {
     clock::anchor();
     render::fcache::next_frame();
-    flash::bitmapdata::promote_shown();
+    flash::bitmapdata::next_frame();
     flash::input::process();
     flash::display::run_frame();
+    remaster::tick();
+    flash::bitmapdata::flush_hi();
     flash::media::tick();
     flash::steam::tick();
     if vm().heap.should_collect() {
@@ -172,16 +241,57 @@ pub fn frame() -> bool {
     flash::display::player().exit_requested.is_some()
 }
 
+/// GCCS_FRAME_LOG=FILE: append "frame ms" for every headless game frame.
+fn frame_log(i: u32, ms: f64) {
+    use std::io::Write;
+    static LOG: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let log = LOG.get_or_init(|| {
+        let p = std::env::var_os("GCCS_FRAME_LOG")?;
+        std::fs::File::create(p).ok().map(std::sync::Mutex::new)
+    });
+    if let Some(f) = log {
+        let _ = writeln!(f.lock().unwrap(), "{i} {ms:.3}");
+    }
+}
+
 /// Run the game without a window for a number of frames, on a fixed clock.
 fn run_headless(frames: u32, script: &[(u32, Step)], k: f64) -> i32 {
     let rate = flash::display::player().frame_rate.max(1.0);
+    // GCCS_BENCH_DRAWS=FROM:N draws the stage N times per game frame from
+    // frame FROM on, interpolated as the window does, and reports the time
+    // (N = 0: game frames timed only)
+    let bench: Option<(u32, u32)> = std::env::var("GCCS_BENCH_DRAWS").ok().and_then(|v| {
+        let (a, b) = v.split_once(':')?;
+        Some((a.parse().ok()?, b.parse::<u32>().ok()?))
+    });
+    let (mut bench_ms, mut bench_n) = (0.0f64, 0u32);
+    let mut logic_ms: Vec<f64> = Vec::new();
+    // GCCS_HEADLESS_GPU=WxH: bitmaps behave as under the window's GPU
+    // renderer (sprite logs, pixels that wait) and its scene is built after
+    // every frame (and dropped): the window's game thread without a window
+    let gpu: Option<(i32, i32)> = std::env::var("GCCS_HEADLESS_GPU").ok().and_then(|v| {
+        let (w, h) = v.split_once('x')?;
+        Some((w.parse().ok()?, h.parse().ok()?))
+    });
+    let mut builder = gpu.map(|_| {
+        render::gpu::set_active(true, 16384);
+        render::gpu::build::Builder::new()
+    });
+    let mut scene_ms: Vec<f64> = Vec::new();
     for i in 0..frames {
+        let benching = bench.filter(|b| i >= b.0);
+        if bench.is_some_and(|b| i == b.0) {
+            props::profile::reset();
+        }
+        if benching.is_some() && render::interp::enabled() {
+            render::interp::snapshot(flash::display::player().stage);
+        }
         vm().virtual_ms = Some(i as f64 * 1000.0 / rate);
         for (_, step) in script.iter().filter(|(f, _)| *f == i) {
             match step {
                 Step::Input(e) => flash::input::push(*e),
                 Step::Shot(p) => screenshot(p, k),
-                Step::Call(p) => call_path(p),
+                Step::Call(p, a) => call_path(p, a),
             }
         }
         let t0 = std::time::Instant::now();
@@ -191,11 +301,56 @@ fn run_headless(frames: u32, script: &[(u32, Step)], k: f64) -> i32 {
         if ms > 50.0 && *SLOW.get_or_init(|| std::env::var_os("GCCS_SLOW_FRAMES").is_some()) {
             eprintln!("[frame] {i}: {ms:.0} ms");
         }
+        frame_log(i, ms);
+        memstats::tick(i);
+        if benching.is_some() {
+            logic_ms.push(ms);
+        }
+        if let (Some(b), Some(size)) = (builder.as_mut(), gpu) {
+            let t0 = clock::ticks();
+            let scene = std::hint::black_box(b.build(size, i as f64 / rate, 1.0 / rate));
+            if benching.is_some() {
+                scene_ms.push(clock::ticks_to_ms(clock::ticks().wrapping_sub(t0)));
+            }
+            // GCCS_SCENE_LOG: what each scene holds, to compare builds
+            if log::env_flag!("GCCS_SCENE_LOG") {
+                let (h, n) = render::gpu::scene_print(&scene);
+                println!("[scene] {i} {n} {h:016x}");
+            }
+        }
+        if let Some((_, n)) = benching {
+            let lib = swfdata::lib();
+            let (w, h) = ((lib.stage_w * k).round() as i32, (lib.stage_h * k).round() as i32);
+            for d in 0..n {
+                let t0 = clock::ticks();
+                render::interp::begin(render::interp::enabled().then_some((d + 1) as f64 / n as f64));
+                let px = render::render_frame(w, h);
+                render::interp::end();
+                bench_ms += clock::ticks_to_ms(clock::ticks().wrapping_sub(t0));
+                bench_n += 1;
+                std::hint::black_box(px);
+            }
+        }
         if quit {
             let code = flash::display::player().exit_requested.unwrap_or(0);
             eprintln!("the game asked to exit (code {code}) at frame {i}");
             return code;
         }
+    }
+    if bench_n > 0 {
+        eprintln!("[bench] {bench_n} drawings, {:.2} ms per drawing", bench_ms / bench_n as f64);
+    }
+    if !scene_ms.is_empty() {
+        let mut v = scene_ms.clone();
+        v.sort_by(f64::total_cmp);
+        eprintln!("[bench] {} scene builds: mean {:.2} ms, p50 {:.2}, p95 {:.2}", v.len(), v.iter().sum::<f64>() / v.len() as f64, v[v.len() / 2], v[v.len() * 95 / 100]);
+    }
+    if !logic_ms.is_empty() {
+        let n = logic_ms.len();
+        let mean = logic_ms.iter().sum::<f64>() / n as f64;
+        logic_ms.sort_by(f64::total_cmp);
+        let p = |q: f64| logic_ms[((n - 1) as f64 * q) as usize];
+        eprintln!("[bench] {n} game frames: mean {mean:.2} ms, p50 {:.2}, p95 {:.2}, max {:.2}", p(0.5), p(0.95), p(1.0));
     }
     let (o, s) = vm().collect();
     eprintln!(
@@ -373,6 +528,9 @@ fn disasm(abc_bytes: &[u8], pattern: &str) -> Result<(), String> {
                 Op::CallSuper { index, num_args } => format!("CallSuper {} ({num_args})", mn(index.0)),
                 Op::CallSuperVoid { index, num_args } => format!("CallSuperVoid {} ({num_args})", mn(index.0)),
                 Op::PushString { value } => format!("PushString {:?}", s(value.0)),
+                Op::PushInt { value } => format!("PushInt {}", pool.ints.get((value.0 as usize).wrapping_sub(1)).copied().unwrap_or(0)),
+                Op::PushUint { value } => format!("PushUint {}", pool.uints.get((value.0 as usize).wrapping_sub(1)).copied().unwrap_or(0)),
+                Op::PushDouble { value } => format!("PushDouble {}", pool.doubles.get((value.0 as usize).wrapping_sub(1)).copied().unwrap_or(f64::NAN)),
                 Op::Coerce { index } => format!("Coerce {}", mn(index.0)),
                 Op::AsType { type_name } => format!("AsType {}", mn(type_name.0)),
                 Op::IsType { index } => format!("IsType {}", mn(index.0)),
@@ -452,18 +610,32 @@ fn main() {
     flash::steam::configure(game_dir.clone(), opts.headless);
     flash::air::configure(game_dir);
     flash::air::import_proton_saves();
-    if let Err(e) = boot(&game) {
+    settings::load();
+    let start = move |screen: Option<(u32, u32)>| -> Result<(), String> {
+        boot(&game, screen)?;
+        audio::predecode();
+        if std::env::var_os("GCCS_AUDIO_CHECK").is_some() {
+            audio::check();
+        }
+        Ok(())
+    };
+    if !opts.headless {
+        match opts.input.as_deref().map(parse_script).transpose() {
+            Ok(s) => *WINDOW_SCRIPT.lock().unwrap() = s.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            }
+        }
+        // the game boots and runs on a thread of its own, in the window
+        let (width, height) = opts.window.or_else(window::saved_size).unwrap_or((1632, 918));
+        let screen = screen::largest();
+        let code = window::run(window::WindowOptions { width, height, fullscreen: opts.fullscreen, scale_mode: opts.scale_mode }, Box::new(move || start(screen)));
+        std::process::exit(code);
+    }
+    if let Err(e) = start(None) {
         eprintln!("error: {e}");
         std::process::exit(1);
-    }
-    audio::predecode();
-    if std::env::var_os("GCCS_AUDIO_CHECK").is_some() {
-        audio::check();
-    }
-    if !opts.headless {
-        let (width, height) = opts.window.or_else(window::saved_size).unwrap_or((1632, 918));
-        window::run(window::WindowOptions { width, height, fullscreen: opts.fullscreen, scale_mode: opts.scale_mode });
-        std::process::exit(flash::display::player().exit_requested.unwrap_or(0));
     }
     let script = match opts.input.as_deref().map(parse_script).transpose() {
         Ok(s) => s.unwrap_or_default(),

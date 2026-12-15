@@ -299,7 +299,7 @@ impl TextData {
             mouse_wheel: true,
             lines: Vec::new(),
             layout_dirty: true,
-            version: 0,
+            version: crate::render::next_version(),
         }
     }
 
@@ -318,7 +318,7 @@ impl TextData {
 
     fn changed(&mut self) {
         self.layout_dirty = true;
-        self.version = self.version.wrapping_add(1);
+        self.version = crate::render::next_version();
     }
 
     pub fn set_text(&mut self, s: &[u16]) {

@@ -240,6 +240,9 @@ pub fn install(c: &mut Classes) {
             let d = chan(t)?;
             d.transform = sound_transform_copy(arg(a, 0))?;
             crate::audio::set_gain(d.voice, gains(d.transform));
+            if crate::audio::tracing() {
+                eprintln!("[sound] voice {} gain {:?}", d.voice, gains(d.transform));
+            }
             Ok(Val::UNDEF)
         },
     );
@@ -263,6 +266,9 @@ pub fn install(c: &mut Classes) {
         |_, a| {
             mixer().transform = sound_transform_copy(arg(a, 0))?;
             crate::audio::set_master(gains(mixer().transform));
+            if crate::audio::tracing() {
+                eprintln!("[sound] master gain {:?}", gains(mixer().transform));
+            }
             Ok(Val::UNDEF)
         },
     );

@@ -8,7 +8,8 @@
 //! stats. An unlock the client cannot take yet (its stats for the game have
 //! not arrived) is retried every frame.
 //!
-//! Headless runs are tests and never connect, unless GCCS_STEAM=1.
+//! Headless runs are tests and never connect, unless GCCS_STEAM=1;
+//! GCCS_STEAM=0 keeps window runs off Steam too.
 //! GCCS_STEAM_CHECK=ID,ID prints whether the player has those achievements
 //! once the client's stats arrive (it unlocks nothing); GCCS_STEAM_UNLOCK=ID
 //! unlocks one achievement (a development check of the unlock path).
@@ -38,7 +39,9 @@ fn state() -> &'static mut State {
 pub fn configure(game_dir: PathBuf, headless: bool) {
     unsafe {
         GAME_DIR = Some(game_dir);
-        ENABLED = !headless || crate::log::env_flag!("GCCS_STEAM");
+        // GCCS_STEAM=0: never (window test runs keep off the player's account)
+        let env = std::env::var("GCCS_STEAM").ok();
+        ENABLED = env.as_deref() != Some("0") && (!headless || env.is_some());
     }
 }
 

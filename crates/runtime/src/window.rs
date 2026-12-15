@@ -1,12 +1,18 @@
-//! The game window: runs the game's frames at its own rate, draws each new
-//! frame at the window's resolution and shows it through OpenGL, and turns
-//! window input into Flash input.
+//! The game window. The game runs on a thread of its own: it boots, runs
+//! its frames at its own rate and draws each new frame at the window's
+//! resolution. The window's thread shows the newest frame through OpenGL,
+//! draws the cursor and passes input on, so the window and the cursor stay
+//! smooth while a frame takes long (loading, starting a field).
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use miniquad::*;
 
 use crate::flash::{display, input::Input};
 use crate::gc::Val;
 use crate::render;
+use crate::settings;
 
 pub struct WindowOptions {
     pub width: i32,
@@ -60,22 +66,430 @@ struct CursorRect {
     rect: [f32; 4],
 }
 
+fn now() -> f64 {
+    date::now()
+}
+
+/// Seconds, for timing parts of a frame: the TSC clock, as the system
+/// clock can be slow to read (HPET) and some parts are timed per object.
+pub fn hitch_clock() -> f64 {
+    crate::clock::now_ms() / 1000.0
+}
+
+/// GCCS_HITCHES: print game frames, scene builds and GPU work slower than
+/// 8 ms (what makes a visible hitch at high refresh rates).
+pub fn hitch(what: &str, frame: u32, ms: f64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if ms > 8.0 && *ON.get_or_init(|| std::env::var_os("GCCS_HITCHES").is_some()) {
+        eprintln!("[hitch] frame {frame}: {what} {ms:.1} ms");
+    }
+}
+
+/// A screenshot the input script asked for: the path, and the first scene
+/// that shows the frame it was asked on.
+static SHOT: Mutex<Option<(String, u64)>> = Mutex::new(None);
+static SCENES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Save the window's next drawing of the current game state as `path`
+/// (GPU renderer; with the software renderer, nothing).
+pub fn request_shot(path: String) {
+    let next = SCENES.load(std::sync::atomic::Ordering::Relaxed) + 1;
+    *SHOT.lock().unwrap() = Some((path, next));
+}
+
+/// The GPU texture holding the drawn cursor.
+const CURSOR_TEX: render::gpu::TexId = u64::MAX - 1;
+
+// ------------------------------------------------------------------ between the threads
+
+/// What the window tells the game.
+enum Msg {
+    Input(Input),
+    Focus(bool),
+    /// the window's size in pixels
+    Size(i32, i32),
+    ToggleFullscreen,
+    /// the window is closing: send Event.EXITING and stop
+    Exiting,
+    /// the window showed a frame (at about this time, after a vsync)
+    Shown(f64),
+}
+
+/// The cursor the game wants shown.
+#[derive(Clone, Copy, PartialEq)]
+enum Pointer {
+    Hidden,
+    Os(CursorIcon),
+    /// the registered cursor whose image was last sent
+    Drawn,
+}
+
+/// A registered cursor's image (premultiplied, like frames).
+struct CursorImage {
+    px: Vec<u32>,
+    w: u32,
+    h: u32,
+    hot: (f32, f32),
+}
+
+/// What the game tells the window.
+struct Out {
+    /// the newest frame not yet shown: pixels, width, height
+    frame: Option<(Vec<u32>, i32, i32)>,
+    /// the newest scene not yet taken (GPU renderer)
+    scene: Option<Box<render::gpu::Scene>>,
+    fullscreen: bool,
+    /// a window size the game asked for (stage.stageWidth, stageHeight)
+    resize: Option<(f64, f64)>,
+    pointer: Pointer,
+    /// a new image for the drawn cursor
+    cursor_image: Option<CursorImage>,
+    /// the game has stopped, with this exit code
+    done: Option<i32>,
+}
+
+struct Shared {
+    msgs: Mutex<Vec<Msg>>,
+    /// wakes the game thread when a message arrives
+    wake: Condvar,
+    out: Mutex<Out>,
+    /// signalled when the game thread stops
+    stopped: Condvar,
+}
+
+impl Shared {
+    fn send(&self, m: Msg) {
+        self.msgs.lock().unwrap().push(m);
+        self.wake.notify_one();
+    }
+
+    /// Ask the game to stop (it gets Event.EXITING) and wait a few seconds
+    /// at most. Its exit code.
+    fn stop_game(&self) -> i32 {
+        if let Some(code) = self.out.lock().unwrap().done {
+            return code;
+        }
+        self.send(Msg::Exiting);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut out = self.out.lock().unwrap();
+        while out.done.is_none() {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                eprintln!("the game did not stop in time");
+                return 0;
+            }
+            out = self.stopped.wait_timeout(out, left).unwrap().0;
+        }
+        out.done.unwrap_or(0)
+    }
+}
+
+// ------------------------------------------------------------------ the game thread
+
+struct Game {
+    shared: Arc<Shared>,
+    mode: render::ScaleMode,
+    size: (i32, i32),
+    /// (cursor data object, bitmap, bitmap version) of the image last sent
+    cursor_key: Option<(usize, usize, u64)>,
+    /// GCCS_WINDOW_STATS: (since, game frames, renderings, ms rendering)
+    stats: Option<(f64, u32, u32, f64)>,
+    /// GCCS_WINDOW_STATS: ms in game frames this second
+    logic_ms: f64,
+    /// frames drawn between game frames at the refresh rate (render::interp)
+    interp: bool,
+    /// when the window last showed a frame, and the time between them
+    shown_at: f64,
+    refresh: f64,
+    /// scenes for the GPU renderer (when the window uses it)
+    builder: Option<render::gpu::build::Builder>,
+    /// game frames run
+    game_frames: u32,
+}
+
+impl Game {
+    /// Boot, then run frames until the game quits or the window closes.
+    fn run(mut self, boot: Box<dyn FnOnce() -> Result<(), String> + Send>) {
+        let code = match boot() {
+            Ok(()) => self.frames(),
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        };
+        let mut out = self.shared.out.lock().unwrap();
+        out.done = Some(code);
+        self.shared.stopped.notify_all();
+    }
+
+    /// Handle the window's messages. Some(exit code) when the game must stop.
+    fn messages(&mut self, dirty: &mut bool) -> Option<i32> {
+        let msgs = std::mem::take(&mut *self.shared.msgs.lock().unwrap());
+        for m in msgs {
+            match m {
+                Msg::Input(i) => crate::flash::input::push(i),
+                Msg::Focus(active) => crate::flash::air::focus_changed(active),
+                Msg::Size(w, h) => {
+                    self.size = (w, h);
+                    let l = crate::swfdata::lib();
+                    render::set_output(self.mode, (w as f64 / l.stage_w).min(h as f64 / l.stage_h));
+                    *dirty = true;
+                }
+                Msg::ToggleFullscreen => {
+                    let p = display::player();
+                    let full = is_fullscreen(p.display_state);
+                    p.display_state = crate::vm::vm().str_val(if full { "normal" } else { "fullScreenInteractive" });
+                    crate::remaster::fullscreen_changed(!full);
+                }
+                Msg::Shown(t) => {
+                    let dt = t - self.shown_at;
+                    // ignore pauses (a hidden window)
+                    if dt > 0.0 && dt < 0.1 {
+                        self.refresh += (dt - self.refresh) * 0.1;
+                    }
+                    self.shown_at = t;
+                }
+                Msg::Exiting => {
+                    crate::flash::air::exiting();
+                    return Some(display::player().exit_requested.unwrap_or(0));
+                }
+            }
+        }
+        None
+    }
+
+    /// The frame loop. Its result is the exit code.
+    ///
+    /// Game frames run at the game's frame rate. With interpolation, the
+    /// stage is drawn again whenever the window has shown the last drawing
+    /// and something moved, at the screen's refresh rate; each drawing shows
+    /// the moment it will be on screen, between the last two game frames.
+    fn frames(&mut self) -> i32 {
+        use render::interp;
+        let mut behind = 0.0;
+        let mut last = now();
+        let mut dirty = true;
+        // the last drawing blended a transform: another one would differ
+        let mut moving = false;
+        // seconds a drawing takes (running average)
+        let mut render_s = 0.004;
+        loop {
+            if let Some(code) = self.messages(&mut dirty) {
+                return code;
+            }
+            let t = now();
+            let step = 1.0 / display::player().frame_rate.max(1.0);
+            // after a stall, run at most a few frames to catch up
+            behind = (behind + t - last).min(step * 4.0);
+            last = t;
+            while behind >= step {
+                behind -= step;
+                if self.interp {
+                    interp::snapshot(display::player().stage);
+                }
+                let f0 = now();
+                self.game_frames += 1;
+                // GCCS_FRAME_CLOCK: the game's clock counts frames, as in
+                // headless runs, so that (with GCCS_SEED) runs repeat
+                // whatever the speed
+                if crate::log::env_flag!("GCCS_FRAME_CLOCK") {
+                    let rate = display::player().frame_rate.max(1.0);
+                    crate::vm::vm().virtual_ms = Some(self.game_frames as f64 * 1000.0 / rate);
+                }
+                crate::window_script(self.game_frames, self.size);
+                crate::memstats::tick(self.game_frames);
+                if crate::frame() {
+                    return display::player().exit_requested.unwrap_or(0);
+                }
+                self.logic_ms += (now() - f0) * 1000.0;
+                hitch("game frame", self.game_frames, (now() - f0) * 1000.0);
+                dirty = true;
+                if let Some(s) = &mut self.stats {
+                    s.1 += 1;
+                }
+                // slow frames (loading): show each one rather than run
+                // more of them unseen
+                if now() - t > step {
+                    behind = 0.0;
+                    break;
+                }
+            }
+            // when the game's current state was due
+            let state_at = t - behind;
+            let (w, h) = self.size;
+            if render::gpu::active() {
+                if dirty && w > 0 && h > 0 {
+                    dirty = false;
+                    let t0 = now();
+                    let b = self.builder.get_or_insert_with(render::gpu::build::Builder::new);
+                    let mut scene = Box::new(b.build((w, h), state_at, step));
+                    SCENES.store(scene.serial, std::sync::atomic::Ordering::Relaxed);
+                    hitch("scene build", self.game_frames, (now() - t0) * 1000.0);
+                    {
+                        let mut out = self.shared.out.lock().unwrap();
+                        // a scene not taken yet: its texture changes come first
+                        if let Some(old) = out.scene.take() {
+                            let mut tex = old.tex;
+                            tex.append(&mut scene.tex);
+                            scene.tex = tex;
+                        }
+                        out.scene = Some(scene);
+                    }
+                    if let Some(s) = &mut self.stats {
+                        s.2 += 1;
+                        s.3 += (now() - t0) * 1000.0;
+                    }
+                }
+                moving = false;
+                let _ = moving;
+            }
+            let draw = !render::gpu::active() && w > 0 && h > 0 && if self.interp {
+                // draw when the window has taken the last drawing, or will
+                // have by the time this one is done (drawing may take longer
+                // than a refresh); between game frames, only if it is done
+                // before the next one is due
+                let n = now();
+                let p = self.refresh.max(0.001);
+                let next_vsync = self.shown_at + p * ((n - self.shown_at) / p).ceil();
+                let free = self.shared.out.lock().unwrap().frame.is_none() || next_vsync < n + render_s;
+                free && (dirty || moving && n + render_s < state_at + step)
+            } else {
+                dirty
+            };
+            if draw {
+                dirty = false;
+                let t0 = now();
+                let alpha = self.interp.then(|| {
+                    // the vsync it will be shown at
+                    let p = self.refresh.max(0.001);
+                    let ready = t0 + render_s;
+                    let at = self.shown_at + p * ((ready - self.shown_at) / p).ceil().max(1.0);
+                    (at - state_at) / step
+                });
+                interp::begin(alpha);
+                let px = render::render_frame(w, h);
+                interp::end();
+                moving = interp::moved();
+                let took = now() - t0;
+                render_s += (took - render_s) * 0.2;
+                if let Some(s) = &mut self.stats {
+                    s.2 += 1;
+                    s.3 += took * 1000.0;
+                }
+                self.shared.out.lock().unwrap().frame = Some((px, w, h));
+            }
+            self.publish_state();
+            if let Some((since, frames, drawn, ms)) = &mut self.stats {
+                if t - *since >= 1.0 {
+                    eprintln!("[window] {w}x{h}: {frames} game frames/s, {drawn} rendered, {:.1} ms per rendering, {:.1} ms per game frame, screen {:.0} Hz", *ms / (*drawn).max(1) as f64, self.logic_ms / (*frames).max(1) as f64, 1.0 / self.refresh);
+                    self.logic_ms = 0.0;
+                    (*since, *frames, *drawn, *ms) = (t, 0, 0, 0.0);
+                }
+            }
+            // sleep until the next frame is due or a message comes (the
+            // window sends one each time it shows a frame)
+            let due = step - behind - (now() - last);
+            if due > 0.0 {
+                let msgs = self.shared.msgs.lock().unwrap();
+                if msgs.is_empty() {
+                    drop(self.shared.wake.wait_timeout(msgs, Duration::from_secs_f64(due)).unwrap());
+                }
+            }
+        }
+    }
+
+    /// Tell the window the display state and the cursor to show.
+    fn publish_state(&mut self) {
+        let fullscreen = is_fullscreen(display::player().display_state);
+        let (drawn, image) = self.registered_cursor();
+        let ms = crate::flash::misc::mouse();
+        let pointer = if ms.hidden {
+            Pointer::Hidden
+        } else if drawn {
+            Pointer::Drawn
+        } else {
+            Pointer::Os(match ms.cursor.as_str() {
+                "button" | "hand" => CursorIcon::Pointer,
+                "ibeam" => CursorIcon::Text,
+                _ => CursorIcon::Default,
+            })
+        };
+        let resize = match display::player().window_size {
+            (Some(w), Some(h)) => {
+                display::player().window_size = (None, None);
+                Some((w, h))
+            }
+            _ => None,
+        };
+        let mut out = self.shared.out.lock().unwrap();
+        out.fullscreen = fullscreen;
+        if resize.is_some() {
+            out.resize = resize;
+        }
+        out.pointer = pointer;
+        if image.is_some() {
+            out.cursor_image = image;
+        }
+    }
+
+    /// Is a registered cursor (Mouse.registerCursor) shown, and its image
+    /// if it changed since it was last sent.
+    fn registered_cursor(&mut self) -> (bool, Option<CursorImage>) {
+        let ms = crate::flash::misc::mouse();
+        if ms.hidden {
+            return (false, None);
+        }
+        let Some(&data) = ms.registered.get(&ms.cursor) else { return (false, None) };
+        let Some(o) = data.as_obj() else { return (false, None) };
+        // MouseCursorData: data (Vector.<BitmapData>), hotSpot, frameRate
+        let frames = match o.slots.first().and_then(|v| v.as_obj()).map(|v| &v.kind) {
+            Some(crate::object::ObjKind::Vector(v)) => v.items.clone(),
+            _ => return (false, None),
+        };
+        let rate = o.slots.get(2).map(|v| v.numv()).unwrap_or(0.0);
+        let i = if frames.len() > 1 && rate > 0.0 { (now() * rate) as usize % frames.len() } else { 0 };
+        let Some(&bv) = frames.get(i) else { return (false, None) };
+        let Ok(b) = crate::flash::bitmapdata::bmp(bv) else { return (false, None) };
+        if b.disposed || b.w == 0 || b.h == 0 {
+            return (false, None);
+        }
+        let key = (data.obj_ptr() as usize, bv.obj_ptr() as usize, b.version);
+        if self.cursor_key == Some(key) {
+            return (true, None);
+        }
+        self.cursor_key = Some(key);
+        let (w, h) = (b.w, b.h);
+        let px = b.pixels().clone();
+        let hot = crate::flash::geom::point_of(o.slots.get(1).copied().unwrap_or(Val::NULL)).ok().flatten().unwrap_or((0.0, 0.0));
+        (true, Some(CursorImage { px, w, h, hot: (hot.0 as f32, hot.1 as f32) }))
+    }
+}
+
+fn is_fullscreen(state: Val) -> bool {
+    crate::conv::to_rust_string(state).is_ok_and(|s| s.starts_with("fullScreen"))
+}
+
+// ------------------------------------------------------------------ the window thread
+
 /// The game's cursor drawn over the frame (Mouse.registerCursor).
 struct Cursor {
     pipeline: Pipeline,
     bindings: Bindings,
-    /// (cursor data object, bitmap, bitmap version) of the texture
-    key: Option<(usize, usize, u64)>,
+    /// an image was uploaded
+    ready: bool,
     size: (u32, u32),
     hot: (f32, f32),
 }
 
 struct App {
+    shared: Arc<Shared>,
     cursor: Cursor,
     /// the window's size when not fullscreen, in screen points
     windowed: (i32, i32),
     /// the pointer, in window pixels
     pointer: Option<(f32, f32)>,
+    /// what the game wants shown as the cursor
+    want_pointer: Pointer,
     /// the system cursor shape shown (None: hidden)
     os_cursor: Option<CursorIcon>,
     ctx: Box<dyn RenderingBackend>,
@@ -85,27 +499,33 @@ struct App {
     tex_size: (u32, u32),
     /// window size in pixels
     size: (i32, i32),
-    mode: render::ScaleMode,
-    /// time not yet run as game frames, in seconds
-    behind: f64,
-    last: f64,
-    /// when the frame was last drawn
-    last_drawn: f64,
     /// the GPU in use was printed
     gpu_reported: bool,
-    /// a game frame ran since the last drawing
-    dirty: bool,
     fullscreen: bool,
     /// keyboard modifiers last sent to the game
     mods: (bool, bool, bool),
-    /// GCCS_WINDOW_STATS: (since, game frames, drawn frames, ms drawing)
-    stats: Option<(f64, u32, u32, f64)>,
     /// GCCS_QUIT_AFTER=seconds: quit after that long (for tests)
     quit_at: Option<f64>,
+    /// the GPU renderer, when the window draws with it
+    gpu: Option<render::gpu::gl::Gpu>,
+    /// when draw() last ran, and the time between refreshes
+    last_draw: f64,
+    period: f64,
+    /// holds drawings to the chosen frame rate, and when this one began
+    limiter: crate::pacing::Limiter,
+    began: f64,
+    refreshes: crate::pacing::Refreshes,
+    /// vsync as it was last set on the window
+    vsync: bool,
+    /// GCCS_GPU_SHOT=N:path: save the Nth GPU drawing (for tests)
+    shot: Option<(u32, String)>,
+    drawn: u32,
+    /// the game has stopped (it asked to quit, or the window closed)
+    finished: bool,
 }
 
 impl App {
-    fn new(o: &WindowOptions) -> App {
+    fn new(o: &WindowOptions, shared: Arc<Shared>) -> App {
         let mut ctx = window::new_rendering_backend();
         #[rustfmt::skip]
         let verts: [f32; 16] = [
@@ -156,41 +576,61 @@ impl App {
         let cursor = Cursor {
             pipeline: cpipeline,
             bindings: Bindings { vertex_buffers: vec![vb], index_buffer: ib, images: vec![ctex] },
-            key: None,
+            ready: false,
             size: (1, 1),
             hot: (0.0, 0.0),
         };
         let (w, h) = window::screen_size();
-        let mut app = App {
+        let gpu = if render::gpu::wanted() && o.scale_mode == render::ScaleMode::Native {
+            match render::gpu::gl::Gpu::new() {
+                Ok(g) => {
+                    render::gpu::set_active(true, g.max_texture());
+                    Some(g)
+                }
+                Err(e) => {
+                    eprintln!("[gpu] drawing on the CPU: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let app = App {
+            shared,
             windowed: (if o.fullscreen { 0 } else { o.width }, if o.fullscreen { 0 } else { o.height }),
             cursor,
             pointer: None,
+            want_pointer: Pointer::Os(CursorIcon::Default),
             os_cursor: Some(CursorIcon::Default),
             ctx,
             pipeline,
             bindings,
             tex_size: (1, 1),
             size: (w as i32, h as i32),
-            mode: o.scale_mode,
-            behind: 0.0,
-            last: date::now(),
-            last_drawn: 0.0,
             gpu_reported: false,
-            dirty: true,
             fullscreen: o.fullscreen,
             mods: (false, false, false),
-            stats: std::env::var_os("GCCS_WINDOW_STATS").map(|_| (date::now(), 0, 0, 0.0)),
-            quit_at: std::env::var("GCCS_QUIT_AFTER").ok().and_then(|v| v.parse::<f64>().ok()).map(|s| date::now() + s),
+            quit_at: std::env::var("GCCS_QUIT_AFTER").ok().and_then(|v| v.parse::<f64>().ok()).map(|s| now() + s),
+            finished: false,
+            gpu,
+            last_draw: now(),
+            period: 1.0 / 60.0,
+            limiter: crate::pacing::Limiter::new(),
+            began: now(),
+            refreshes: crate::pacing::Refreshes::new(),
+            vsync: settings::vsync(),
+            shot: std::env::var("GCCS_GPU_SHOT").ok().and_then(|v| {
+                let (n, p) = v.split_once(':')?;
+                Some((n.parse().ok()?, p.to_string()))
+            }),
+            drawn: 0,
         };
-        app.resized();
+        app.shared.send(Msg::Size(app.size.0, app.size.1));
         app
     }
 
-    fn resized(&mut self) {
-        let (w, h) = self.size;
-        let l = crate::swfdata::lib();
-        render::set_output(self.mode, (w as f64 / l.stage_w).min(h as f64 / l.stage_h));
-        self.dirty = true;
+    fn send(&self, m: Msg) {
+        self.shared.send(m);
     }
 
     /// Window pixel to stage coordinates, through the letterbox.
@@ -204,28 +644,62 @@ impl App {
         let mods = (m.ctrl, m.alt, m.shift);
         if mods != self.mods {
             self.mods = mods;
-            crate::flash::input::push(Input::Mods { ctrl: m.ctrl, alt: m.alt, shift: m.shift });
+            self.send(Msg::Input(Input::Mods { ctrl: m.ctrl, alt: m.alt, shift: m.shift }));
         }
     }
 
-    /// Follow the game's display state and cursor visibility.
-    fn sync_window(&mut self) {
-        let p = display::player();
-        let want = crate::conv::to_rust_string(p.display_state).map(|s| s.starts_with("fullScreen")).unwrap_or(false);
-        if want != self.fullscreen {
-            self.fullscreen = want;
-            window::set_fullscreen(want);
+    /// Take what the game has sent: a new frame, the display state and the
+    /// cursor. False once the game has stopped.
+    fn receive(&mut self) -> bool {
+        let (frame, scene, fullscreen, resize, pointer, image, done) = {
+            let mut out = self.shared.out.lock().unwrap();
+            (out.frame.take(), out.scene.take(), out.fullscreen, out.resize.take(), out.pointer, out.cursor_image.take(), out.done)
+        };
+        if let (Some(s), Some(g)) = (scene, self.gpu.as_mut()) {
+            let t0 = now();
+            g.receive(s, t0);
+            let (n, px, groups) = std::mem::take(&mut g.vec_stats);
+            let vt = std::mem::take(&mut g.vec_times);
+            let up = std::mem::take(&mut g.up_stats);
+            hitch(&format!("gpu receive ({n} vector pages, {:.1} Mpx, {groups} groups; textures {:.1} ms, vertices {:.1}, filling {:.1}; {} uploads {:.1} Mpx {:.1} ms)", px as f64 / 1e6, vt[0] * 1e3, vt[1] * 1e3, vt[2] * 1e3, up.0, up.1 as f64 / 1e6, vt[3] * 1e3), 0, (now() - t0) * 1000.0);
         }
-        let custom = self.update_cursor();
-        let ms = crate::flash::misc::mouse();
-        let want = if ms.hidden || custom {
-            None
-        } else {
-            Some(match ms.cursor.as_str() {
-                "button" | "hand" => CursorIcon::Pointer,
-                "ibeam" => CursorIcon::Text,
-                _ => CursorIcon::Default,
-            })
+        if let Some((px, w, h)) = frame {
+            let bytes = unsafe { std::slice::from_raw_parts(px.as_ptr() as *const u8, px.len() * 4) };
+            let tex = self.bindings.images[0];
+            if self.tex_size != (w as u32, h as u32) {
+                self.ctx.texture_resize(tex, w as u32, h as u32, Some(bytes));
+                self.tex_size = (w as u32, h as u32);
+            } else {
+                self.ctx.texture_update(tex, bytes);
+            }
+        }
+        if let (Some(img), Some(g)) = (&image, self.gpu.as_mut()) {
+            g.set_texture(CURSOR_TEX, img.w, img.h, &img.px);
+            self.cursor.size = (img.w, img.h);
+            self.cursor.hot = img.hot;
+            self.cursor.ready = true;
+        } else if let Some(img) = image {
+            let bytes = unsafe { std::slice::from_raw_parts(img.px.as_ptr() as *const u8, img.px.len() * 4) };
+            let tex = self.cursor.bindings.images[0];
+            self.ctx.texture_resize(tex, img.w, img.h, Some(bytes));
+            self.cursor.size = (img.w, img.h);
+            self.cursor.hot = img.hot;
+            self.cursor.ready = true;
+        }
+        if fullscreen != self.fullscreen {
+            self.fullscreen = fullscreen;
+            window::set_fullscreen(fullscreen);
+        }
+        if let Some((w, h)) = resize.filter(|_| !self.fullscreen) {
+            let px = |v: f64| (v.clamp(64.0, 16384.0) * window::dpi_scale() as f64).round() as u32;
+            window::set_window_size(px(w), px(h));
+        }
+        self.want_pointer = pointer;
+        let want = match pointer {
+            Pointer::Hidden => None,
+            Pointer::Drawn if self.cursor.ready => None,
+            Pointer::Drawn => Some(CursorIcon::Default),
+            Pointer::Os(c) => Some(c),
         };
         if want != self.os_cursor {
             if want.is_none() != self.os_cursor.is_none() {
@@ -236,47 +710,12 @@ impl App {
             }
             self.os_cursor = want;
         }
-    }
-
-    /// Bring the cursor texture up to date with the game's current
-    /// registered cursor. False when the game shows a system cursor.
-    fn update_cursor(&mut self) -> bool {
-        let ms = crate::flash::misc::mouse();
-        if ms.hidden {
-            return false;
-        }
-        let Some(&data) = ms.registered.get(&ms.cursor) else { return false };
-        let Some(o) = data.as_obj() else { return false };
-        // MouseCursorData: data (Vector.<BitmapData>), hotSpot, frameRate
-        let frames = match o.slots.first().and_then(|v| v.as_obj()).map(|v| &v.kind) {
-            Some(crate::object::ObjKind::Vector(v)) => v.items.clone(),
-            _ => return false,
-        };
-        let rate = o.slots.get(2).map(|v| v.numv()).unwrap_or(0.0);
-        let i = if frames.len() > 1 && rate > 0.0 { (date::now() * rate) as usize % frames.len() } else { 0 };
-        let Some(&bv) = frames.get(i) else { return false };
-        let Ok(b) = crate::flash::bitmapdata::bmp(bv) else { return false };
-        if b.disposed || b.w == 0 || b.h == 0 {
-            return false;
-        }
-        let key = (data.obj_ptr() as usize, bv.obj_ptr() as usize, b.version);
-        if self.cursor.key != Some(key) {
-            self.cursor.key = Some(key);
-            let (w, h) = (b.w, b.h);
-            let px = b.pixels();
-            let bytes = unsafe { std::slice::from_raw_parts(px.as_ptr() as *const u8, px.len() * 4) };
-            let tex = self.cursor.bindings.images[0];
-            self.ctx.texture_resize(tex, w, h, Some(bytes));
-            self.cursor.size = (w, h);
-            let hot = crate::flash::geom::point_of(o.slots.get(1).copied().unwrap_or(Val::NULL)).ok().flatten().unwrap_or((0.0, 0.0));
-            self.cursor.hot = (hot.0 as f32, hot.1 as f32);
-        }
-        true
+        done.is_none()
     }
 
     fn draw_cursor(&mut self) {
         let Some((x, y)) = self.pointer else { return };
-        if self.os_cursor.is_some() || self.cursor.key.is_none() || crate::flash::misc::mouse().hidden {
+        if self.want_pointer != Pointer::Drawn || !self.cursor.ready {
             return;
         }
         // system cursors are not scaled with the stage, only with the
@@ -285,6 +724,10 @@ impl App {
         let (w, h) = (self.cursor.size.0 as f32 * k, self.cursor.size.1 as f32 * k);
         let (x0, y0) = (x - self.cursor.hot.0 * k, y - self.cursor.hot.1 * k);
         let (sw, sh) = (self.size.0.max(1) as f32, self.size.1.max(1) as f32);
+        if let Some(g) = self.gpu.as_mut() {
+            g.draw_overlay(CURSOR_TEX, (sw as i32, sh as i32), (x0, y0, w, h));
+            return;
+        }
         let rect = CursorRect { rect: [x0 / sw * 2.0 - 1.0, 1.0 - y0 / sh * 2.0, w / sw * 2.0, -h / sh * 2.0] };
         self.ctx.apply_pipeline(&self.cursor.pipeline);
         self.ctx.apply_bindings(&self.cursor.bindings);
@@ -292,8 +735,72 @@ impl App {
         self.ctx.draw(0, 6, 1);
     }
 
+    /// Draw the newest scene with the GPU, as it will be when shown.
+    fn draw_gpu(&mut self) {
+        let t = self.began;
+        let dt = t - self.last_draw;
+        self.last_draw = t;
+        if dt > 0.0 && dt < 0.1 {
+            self.period += (dt - self.period) * 0.1;
+        }
+        let (w, h) = self.size;
+        let g = self.gpu.as_mut().unwrap();
+        // shown at the next refresh (which comes sooner than the next
+        // drawing when a frame rate limit spaces the drawings out)
+        let t0 = now();
+        let t = if self.vsync { self.refreshes.next(t) } else { t };
+        let drawn = g.render(w, h, t + self.period.min(1.0 / 60.0));
+        hitch("gpu render", 0, (now() - t0) * 1000.0);
+        if !drawn {
+            unsafe {
+                miniquad::gl::glBindFramebuffer(miniquad::gl::GL_FRAMEBUFFER, 0);
+                miniquad::gl::glDisable(miniquad::gl::GL_SCISSOR_TEST);
+                miniquad::gl::glClearColor(0.0, 0.0, 0.0, 1.0);
+                miniquad::gl::glClear(miniquad::gl::GL_COLOR_BUFFER_BIT);
+            }
+        } else {
+            self.drawn += 1;
+            let want = SHOT.lock().unwrap().clone();
+            if let Some((path, serial)) = want {
+                // GCCS_SHOT_GPU_ONLY also takes frames between game frames
+                let any = std::env::var_os("GCCS_SHOT_GPU_ONLY").is_some();
+                if g.scene_serial() >= serial && (any || g.settled()) {
+                    *SHOT.lock().unwrap() = None;
+                    if let Some((px, w, h)) = g.read_screen() {
+                        // a .raw path: the pixels as they are (fast enough
+                        // to save every frame), after an 8-byte size
+                        let data = if path.ends_with(".raw") {
+                            let mut d = Vec::with_capacity(px.len() * 4 + 8);
+                            d.extend_from_slice(&(w as u32).to_le_bytes());
+                            d.extend_from_slice(&(h as u32).to_le_bytes());
+                            d.extend(px.iter().flat_map(|p| p.to_le_bytes()));
+                            d
+                        } else {
+                            render::png::encode(&px, w as u32, h as u32)
+                        };
+                        let _ = std::fs::write(&path, data);
+                        eprintln!("[gpu] saved {path}");
+                    }
+                }
+            }
+            if let Some((n, path)) = &self.shot {
+                if self.drawn == *n {
+                    if let Some((px, w, h)) = g.read_screen() {
+                        let _ = std::fs::write(path, render::png::encode(&px, w as u32, h as u32));
+                        eprintln!("[gpu] saved {path}");
+                    }
+                }
+            }
+        }
+        self.draw_cursor();
+        if !self.gpu_reported {
+            self.gpu_reported = true;
+            crate::gpu::report();
+        }
+    }
+
     /// Remember the window's size for next time.
-    fn quit(&mut self) {
+    fn save_size(&mut self) {
         let (w, h) = self.windowed;
         if w >= 64 && h >= 64 {
             let p = size_file();
@@ -304,72 +811,49 @@ impl App {
         }
     }
 
-    fn toggle_fullscreen(&mut self) {
-        let p = display::player();
-        p.display_state = crate::vm::vm().str_val(if self.fullscreen { "normal" } else { "fullScreenInteractive" });
-        self.sync_window();
+    /// Stop the game (if it still runs) and remember the window's size.
+    fn finish(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.shared.stop_game();
+            self.save_size();
+        }
     }
 }
 
 impl EventHandler for App {
     fn update(&mut self) {
-        let now = date::now();
-        let rate = display::player().frame_rate.max(1.0);
-        let step = 1.0 / rate;
-        // after a stall, run at most a few frames to catch up
-        self.behind = (self.behind + now - self.last).min(step * 4.0);
-        self.last = now;
-        while self.behind >= step {
-            self.behind -= step;
-            if crate::frame() {
-                self.quit();
-                window::order_quit();
-                return;
-            }
-            self.dirty = true;
-            if let Some(s) = &mut self.stats {
-                s.1 += 1;
-            }
-            // while frames are slow (loading), show one at least every
-            // tenth of a second instead of running slow frames unseen
-            let t = date::now();
-            if t - now > step && t - self.last_drawn >= 0.1 {
-                self.behind = 0.0;
-                break;
+        // called once per drawing, after the last one was handed over (with
+        // vsync: shown)
+        let vsync = settings::vsync();
+        if vsync != self.vsync {
+            self.vsync = vsync;
+            if !crate::pacing::set_vsync(vsync) {
+                eprintln!("[window] vsync cannot be changed here before a restart");
             }
         }
-        self.sync_window();
-        if self.quit_at.is_some_and(|t| now >= t) {
-            self.quit();
+        self.limiter.wait(settings::max_fps(), vsync);
+        self.began = now();
+        // timing for the game's interpolated drawings
+        if render::interp::enabled() && self.gpu.is_none() {
+            self.shared.send(Msg::Shown(now()));
+        }
+        if !self.receive() {
+            // the game asked to quit
+            self.finish();
             window::order_quit();
+            return;
         }
-        if let Some((since, frames, drawn, ms)) = &mut self.stats {
-            if now - *since >= 1.0 {
-                eprintln!("[window] {}x{}: {} game frames/s, {} drawn, {:.1} ms per drawing", self.size.0, self.size.1, frames, drawn, *ms / (*drawn).max(1) as f64);
-                (*since, *frames, *drawn, *ms) = (now, 0, 0, 0.0);
-            }
+        if self.quit_at.is_some_and(|t| now() >= t) {
+            self.finish();
+            window::order_quit();
         }
     }
 
     fn draw(&mut self) {
-        let (w, h) = self.size;
-        if self.dirty && w > 0 && h > 0 {
-            self.dirty = false;
-            self.last_drawn = date::now();
-            let t0 = date::now();
-            let px = render::render_frame(w, h);
-            if let Some(s) = &mut self.stats {
-                s.2 += 1;
-                s.3 += (date::now() - t0) * 1000.0;
-            }
-            let bytes = unsafe { std::slice::from_raw_parts(px.as_ptr() as *const u8, px.len() * 4) };
-            let tex = self.bindings.images[0];
-            if self.tex_size != (w as u32, h as u32) {
-                self.ctx.texture_resize(tex, w as u32, h as u32, Some(bytes));
-                self.tex_size = (w as u32, h as u32);
-            } else {
-                self.ctx.texture_update(tex, bytes);
-            }
+        if self.gpu.is_some() {
+            self.draw_gpu();
+            return;
         }
         self.ctx.begin_default_pass(PassAction::Nothing);
         self.ctx.apply_pipeline(&self.pipeline);
@@ -390,70 +874,120 @@ impl EventHandler for App {
             let k = window::dpi_scale().max(0.1);
             self.windowed = ((w / k).round() as i32, (h / k).round() as i32);
         }
-        self.resized();
+        self.send(Msg::Size(self.size.0, self.size.1));
     }
 
     fn mouse_motion_event(&mut self, x: f32, y: f32) {
         self.pointer = Some((x, y));
         let (sx, sy) = self.to_stage(x, y);
-        crate::flash::input::push(Input::Move(sx, sy));
+        self.send(Msg::Input(Input::Move(sx, sy)));
     }
 
     fn mouse_wheel_event(&mut self, _x: f32, y: f32) {
-        let p = display::player();
-        let (sx, sy) = (p.mouse_x, p.mouse_y);
+        let Some((px, py)) = self.pointer else { return };
+        let (sx, sy) = self.to_stage(px, py);
         // Flash reports about 3 per notch
         let d = (y.signum() * 3.0) as i32;
         if d != 0 {
-            crate::flash::input::push(Input::Wheel(sx, sy, d));
+            self.send(Msg::Input(Input::Wheel(sx, sy, d)));
         }
     }
 
     fn mouse_button_down_event(&mut self, b: MouseButton, x: f32, y: f32) {
         let (sx, sy) = self.to_stage(x, y);
-        crate::flash::input::push(Input::Down(sx, sy, button(b)));
+        self.send(Msg::Input(Input::Down(sx, sy, button(b))));
     }
 
     fn mouse_button_up_event(&mut self, b: MouseButton, x: f32, y: f32) {
         let (sx, sy) = self.to_stage(x, y);
-        crate::flash::input::push(Input::Up(sx, sy, button(b)));
+        self.send(Msg::Input(Input::Up(sx, sy, button(b))));
     }
 
     fn mouse_leave_event(&mut self) {
         self.pointer = None;
-        crate::flash::input::push(Input::Leave);
+        self.send(Msg::Input(Input::Leave));
     }
 
     fn key_down_event(&mut self, k: KeyCode, m: KeyMods, _repeat: bool) {
         if (k == KeyCode::Enter && m.alt) || k == KeyCode::F11 {
-            self.toggle_fullscreen();
+            self.send(Msg::ToggleFullscreen);
             return;
         }
         self.send_mods(m);
         if let Some(code) = flash_key(k) {
-            crate::flash::input::push(Input::Key { down: true, code, char_code: char_code(k, m.shift) });
+            self.send(Msg::Input(Input::Key { down: true, code, char_code: char_code(k, m.shift) }));
         }
     }
 
     fn key_up_event(&mut self, k: KeyCode, m: KeyMods) {
         self.send_mods(m);
         if let Some(code) = flash_key(k) {
-            crate::flash::input::push(Input::Key { down: false, code, char_code: char_code(k, m.shift) });
+            self.send(Msg::Input(Input::Key { down: false, code, char_code: char_code(k, m.shift) }));
         }
     }
 
     fn quit_requested_event(&mut self) {
-        crate::flash::air::exiting();
-        self.quit();
+        self.finish();
     }
 
     fn window_minimized_event(&mut self) {
-        crate::flash::air::focus_changed(false);
+        self.send(Msg::Focus(false));
     }
 
     fn window_restored_event(&mut self) {
-        crate::flash::air::focus_changed(true);
+        self.send(Msg::Focus(true));
     }
+}
+
+/// Open the window and run the game in it until it quits. `boot` starts
+/// the game, on the game's own thread, while the window is already up.
+/// The result is the game's exit code.
+pub fn run(o: WindowOptions, boot: Box<dyn FnOnce() -> Result<(), String> + Send>) -> i32 {
+    #[cfg(windows)]
+    {
+        // waits for the next frame sleep to the millisecond, not 15.6 ms
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(ms: u32) -> u32;
+        }
+        unsafe { timeBeginPeriod(1) };
+    }
+    let shared = Arc::new(Shared {
+        msgs: Mutex::new(Vec::new()),
+        wake: Condvar::new(),
+        out: Mutex::new(Out { frame: None, scene: None, fullscreen: o.fullscreen, resize: None, pointer: Pointer::Os(CursorIcon::Default), cursor_image: None, done: None }),
+        stopped: Condvar::new(),
+    });
+    let game = Game {
+        shared: shared.clone(),
+        mode: o.scale_mode,
+        size: (0, 0),
+        cursor_key: None,
+        stats: std::env::var_os("GCCS_WINDOW_STATS").map(|_| (now(), 0, 0, 0.0)),
+        interp: render::interp::enabled(),
+        logic_ms: 0.0,
+        shown_at: now(),
+        refresh: 1.0 / 60.0,
+        builder: None,
+        game_frames: 0,
+    };
+    // the game's code may recurse deeply
+    std::thread::Builder::new().name("game".into()).stack_size(64 << 20).spawn(move || game.run(boot)).expect("could not start the game thread");
+    let conf = conf::Conf {
+        window_title: "GemCraft: Chasing Shadows".to_string(),
+        window_width: o.width,
+        window_height: o.height,
+        high_dpi: true,
+        fullscreen: o.fullscreen,
+        window_resizable: true,
+        platform: conf::Platform { swap_interval: Some(settings::vsync() as i32), ..Default::default() },
+        ..Default::default()
+    };
+    let app_shared = shared.clone();
+    start(conf, move || Box::new(App::new(&o, app_shared)));
+    // the window has closed (the game has been stopped already, unless the
+    // window closed some other way)
+    shared.stop_game()
 }
 
 fn button(b: MouseButton) -> u8 {
@@ -549,11 +1083,9 @@ fn char_code(k: KeyCode, shift: bool) -> u32 {
     }
 }
 
-/// Open the window and run the game until it quits.
 /// Where the window's size is kept between runs (beside the saves).
 fn size_file() -> std::path::PathBuf {
-    let store = crate::flash::air::storage_dir();
-    store.parent().map(|p| p.to_path_buf()).unwrap_or(store).join("window")
+    settings::file("window")
 }
 
 /// The window size of the last run, if it was saved.
@@ -565,16 +1097,3 @@ pub fn saved_size() -> Option<(i32, i32)> {
     (64..=16384).contains(&h).then_some((w, h))
 }
 
-pub fn run(o: WindowOptions) {
-    let conf = conf::Conf {
-        window_title: "GemCraft: Chasing Shadows".to_string(),
-        window_width: o.width,
-        window_height: o.height,
-        high_dpi: true,
-        fullscreen: o.fullscreen,
-        window_resizable: true,
-        platform: conf::Platform { swap_interval: Some(1), ..Default::default() },
-        ..Default::default()
-    };
-    start(conf, move || Box::new(App::new(&o)));
-}

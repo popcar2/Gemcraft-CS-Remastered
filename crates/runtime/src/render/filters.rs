@@ -159,33 +159,57 @@ impl Filter {
 // ------------------------------------------------------------------ blur
 
 /// One box pass along rows or columns of a single channel. Lines are
-/// independent, so they are shared out among the render threads.
+/// independent, so they are shared out among the render threads. Each
+/// output is (window sum + frac * the two pixels just outside) / size,
+/// pixels outside the plane counting as 0.
 fn box_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, size: f64, horizontal: bool) {
     let radius = (size - 1.0) / 2.0;
     let ri = radius.floor() as isize;
     let frac = (radius - ri as f64) as f32;
     let inv = 1.0 / size as f32;
-    let (n, lines) = if horizontal { (w, h) } else { (h, w) };
     let out = super::pool::SharedMut(dst.as_mut_ptr());
-    let piece = (65536 / n.max(1)).max(1);
-    super::pool::par_for(lines, piece, &|range| {
-        // each line is padded with zeros so the window needs no bounds checks
-        let pad = ri as usize + 1;
-        let mut buf = vec![0u8; n + 2 * pad];
-        for line in range {
-            for i in 0..n {
-                buf[pad + i] = src[if horizontal { line * w + i } else { i * w + line }];
-            }
-            let get = |i: isize| buf[(i + pad as isize) as usize] as u32;
-            // running sum over [i - ri, i + ri]
-            let mut sum: u32 = (-ri..=ri).map(|i| get(i.clamp(-(pad as isize), n as isize))).sum();
-            for i in 0..n as isize {
-                let outer = (get(i - ri - 1) + get(i + ri + 1)) as f32;
-                let v = (sum as f32 + frac * outer) * inv;
-                let at = if horizontal { line * w + i as usize } else { i as usize * w + line };
+    let value = |sum: u32, outer: u32| ((sum as f32 + frac * outer as f32) * inv).floor().clamp(0.0, 255.0) as u8;
+    if horizontal {
+        let piece = (65536 / w.max(1)).max(1);
+        super::pool::par_for(h, piece, &|range| {
+            // each line is padded with zeros so the window needs no bounds checks
+            let pad = ri as usize + 1;
+            let mut buf = vec![0u8; w + 2 * pad];
+            for line in range {
+                buf[pad..pad + w].copy_from_slice(&src[line * w..][..w]);
                 // lines write only their own pixels
-                unsafe { *out.ptr().add(at) = (v.floor() as i32).clamp(0, 255) as u8 };
-                sum = sum + get(i + ri + 1) - get(i - ri);
+                let o = unsafe { out.slice(line * w, w) };
+                let get = |i: isize| buf[(i + pad as isize) as usize] as u32;
+                let mut sum: u32 = (-ri..=ri).map(get).sum();
+                for (i, d) in o.iter_mut().enumerate() {
+                    let i = i as isize;
+                    *d = value(sum, get(i - ri - 1) + get(i + ri + 1));
+                    sum = sum + get(i + ri + 1) - get(i - ri);
+                }
+            }
+        });
+        return;
+    }
+    // down the columns: walk the rows in order with a running sum per
+    // column (reads and writes whole rows, which caches well)
+    let zeros = vec![0u8; w];
+    let row = |i: isize| if i < 0 || i >= h as isize { &zeros[..] } else { &src[i as usize * w..][..w] };
+    let piece = (65536 / h.max(1)).clamp(64, w.max(64));
+    super::pool::par_for(w, piece, &|cols| {
+        let (c0, n) = (cols.start, cols.len());
+        let mut sums = vec![0u32; n];
+        for i in -ri..=ri {
+            for (s, &v) in sums.iter_mut().zip(&row(i)[c0..c0 + n]) {
+                *s += v as u32;
+            }
+        }
+        for i in 0..h as isize {
+            let (up, down, old) = (&row(i - ri - 1)[c0..c0 + n], &row(i + ri + 1)[c0..c0 + n], &row(i - ri)[c0..c0 + n]);
+            // columns write only their own pixels
+            let o = unsafe { out.slice(i as usize * w + c0, n) };
+            for k in 0..n {
+                o[k] = value(sums[k], up[k] as u32 + down[k] as u32);
+                sums[k] = sums[k] + down[k] as u32 - old[k] as u32;
             }
         }
     });
@@ -288,8 +312,13 @@ pub fn apply(f: &Filter, px: &mut [u32], w: usize, h: usize) {
             for y in rows.clone() {
                 for x in 0..w {
                     let i = (y - rows.start) * w + x;
-                    let dest = unpack(px[i]);
                     let blur = at(&a, w, h, x as isize - ox, y as isize - oy);
+                    // an outer shadow drawn under the pixel: none here, or
+                    // an opaque pixel hides it (pack(unpack(p)) == p)
+                    if !inner && composite && !knockout && (blur == 0.0 || px[i] >> 24 == 255) {
+                        continue;
+                    }
+                    let dest = unpack(px[i]);
                     let mut out = [0f32; 4];
                     if inner {
                         let al = ca * ((1.0 - blur) * st).clamp(0.0, 1.0);
@@ -333,12 +362,20 @@ pub fn apply(f: &Filter, px: &mut [u32], w: usize, h: usize) {
             for y in rows.clone() {
                 for x in 0..w {
                     let i = (y - rows.start) * w + x;
-                    let dest = unpack(px[i]);
+                    // an inner bevel only shows over the pixel itself
+                    if innr && !outer && !knockout && px[i] == 0 {
+                        continue;
+                    }
                     let (xi, yi) = (x as isize, y as isize);
                     let left = at(&a, w, h, xi - ox, yi - oy);
                     let right = at(&a, w, h, xi + ox, yi + oy);
                     let hl = ((left - right) * st).clamp(0.0, 1.0);
                     let sd = ((right - left) * st).clamp(0.0, 1.0);
+                    // no light and no shade: the pixel stays as it is
+                    if hl == 0.0 && sd == 0.0 && !knockout {
+                        continue;
+                    }
+                    let dest = unpack(px[i]);
                     let mut glow = [0f32; 4];
                     for k in 0..3 {
                         glow[k] = hc[k] * ha * hl + sc[k] * sa * sd;
@@ -442,6 +479,64 @@ mod tests {
             m[4] = 1e-9;
             apply(&Filter::Matrix(m), &mut slow, px.len(), 1);
             assert_eq!(fast, slow, "alpha {k}");
+        }
+    }
+
+    /// The original line-by-line box pass, kept as the reference.
+    fn box_pass_ref(src: &[u8], dst: &mut [u8], w: usize, h: usize, size: f64, horizontal: bool) {
+        let radius = (size - 1.0) / 2.0;
+        let ri = radius.floor() as isize;
+        let frac = (radius - ri as f64) as f32;
+        let inv = 1.0 / size as f32;
+        let (n, lines) = if horizontal { (w, h) } else { (h, w) };
+        let pad = ri as usize + 1;
+        let mut buf = vec![0u8; n + 2 * pad];
+        for line in 0..lines {
+            for i in 0..n {
+                buf[pad + i] = src[if horizontal { line * w + i } else { i * w + line }];
+            }
+            let get = |i: isize| buf[(i + pad as isize) as usize] as u32;
+            let mut sum: u32 = (-ri..=ri).map(|i| get(i.clamp(-(pad as isize), n as isize))).sum();
+            for i in 0..n as isize {
+                let outer = (get(i - ri - 1) + get(i + ri + 1)) as f32;
+                let v = (sum as f32 + frac * outer) * inv;
+                let at = if horizontal { line * w + i as usize } else { i as usize * w + line };
+                dst[at] = (v.floor() as i32).clamp(0, 255) as u8;
+                sum = sum + get(i + ri + 1) - get(i - ri);
+            }
+        }
+    }
+
+    #[test]
+    fn box_pass_matches_reference() {
+        let mut seed = 12345u32;
+        for &(w, h) in &[(1usize, 1usize), (7, 3), (96, 96), (130, 70), (300, 5), (5, 300)] {
+            let src: Vec<u8> = (0..w * h)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    if seed >> 30 == 0 { 0 } else { (seed >> 16) as u8 }
+                })
+                .collect();
+            for size in [1.5, 2.0, 3.0, 4.7, 9.0, 20.3, 255.0] {
+                for horizontal in [true, false] {
+                    let (mut a, mut b) = (vec![0u8; w * h], vec![0u8; w * h]);
+                    box_pass(&src, &mut a, w, h, size, horizontal);
+                    box_pass_ref(&src, &mut b, w, h, size, horizontal);
+                    assert_eq!(a, b, "{w}x{h} size {size} horizontal {horizontal}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pack_unpack_round_trips_premultiplied_pixels() {
+        // the shadow and bevel skips leave pixels untouched where the full
+        // computation would give pack(unpack(p))
+        for a in 0..=255u32 {
+            for c in 0..=a {
+                let p = (a << 24) | (c << 16) | ((a - c) << 8) | (c / 2);
+                assert_eq!(pack(unpack(p)), p);
+            }
         }
     }
 

@@ -5,6 +5,8 @@
 //! thread scheduling, timestamps or hash-map iteration order.
 
 pub mod analyze;
+pub mod classes;
+pub mod types;
 pub mod translate;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -74,13 +76,12 @@ impl Default for Progress {
 
 struct Compiled {
     code: Vec<u8>,
-    relocs: Vec<(u32, u32)>, // (offset in function, import index)
+    relocs: Vec<(u32, u8, u32)>, // (offset in function, abi::RELOC_*, index)
 }
 
 /// Compile every method body in `abc_bytes` into a module.
 pub fn compile(abc_bytes: &[u8], target: Target, threads: usize, progress: &Progress) -> Result<abi::Module, String> {
     let abc: AbcFile = swf::avm2::read::Reader::new(abc_bytes).read().map_err(|e| format!("ABC parse error: {}", e))?;
-    let info = ModuleInfo::new(&abc);
     let isa = make_isa(target)?;
     let cc = isa.default_call_conv();
     let n = abc.methods.len();
@@ -107,10 +108,15 @@ pub fn compile(abc_bytes: &[u8], target: Target, threads: usize, progress: &Prog
         }
     }
     progress.total.store(n, Ordering::Relaxed);
+    let info = ModuleInfo::new(&abc, analyses);
+    let analyses = &info.analyses;
 
     // pass 2: translate + compile in parallel
     let results: Vec<Mutex<Option<Result<Compiled, String>>>> = (0..n).map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
+    // the biggest first, so that none is left running alone at the end
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&mi| std::cmp::Reverse(analyses[mi].as_ref().map_or(0, |a| a.insns.len())));
     let threads = threads.max(1);
     let isa = Arc::new(isa);
     std::thread::scope(|s| {
@@ -119,10 +125,7 @@ pub fn compile(abc_bytes: &[u8], target: Target, threads: usize, progress: &Prog
                 let mut fctx = FunctionBuilderContext::new();
                 let mut ctx = Context::new();
                 loop {
-                    let mi = next.fetch_add(1, Ordering::Relaxed);
-                    if mi >= n {
-                        break;
-                    }
+                    let Some(&mi) = order.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
                     let r = match &analyses[mi] {
                         None => Ok(Compiled { code: vec![], relocs: vec![] }),
                         Some(an) => {
@@ -141,12 +144,19 @@ pub fn compile(abc_bytes: &[u8], target: Target, threads: usize, progress: &Prog
                                         RelocTarget::ExternalName(ExternalName::User(u)) => {
                                             let UserExternalName { namespace, index } =
                                                 ctx.func.params.user_named_funcs()[*u].clone();
-                                            (namespace == translate::NS_IMPORT).then_some(index)
+                                            match namespace {
+                                                translate::NS_METHOD => Some((abi::RELOC_METHOD, index)),
+                                                translate::NS_CLASS => Some((abi::RELOC_CLASS, index)),
+                                                translate::NS_IMPORT => Some((abi::RELOC_IMPORT, index)),
+                                                translate::NS_PROP_CACHE => Some((abi::RELOC_PROP_CACHE, index)),
+                                                translate::NS_FIND_CACHE => Some((abi::RELOC_FIND_CACHE, index)),
+                                                _ => None,
+                                            }
                                         }
                                         _ => None,
                                     };
                                     match (matches!(r.kind, Reloc::Abs8), target, r.addend) {
-                                        (true, Some(t), 0) => relocs.push((r.offset, t)),
+                                        (true, Some((kind, t)), 0) => relocs.push((r.offset, kind, t)),
                                         _ => {
                                             return Err(format!(
                                                 "method {}: unsupported relocation {:?} -> {:?}",
@@ -172,6 +182,7 @@ pub fn compile(abc_bytes: &[u8], target: Target, threads: usize, progress: &Prog
         method_offsets: Vec::with_capacity(n),
         prop_caches: pc,
         find_caches: fc,
+        slot_sums: info.classes.slot_sums(),
         code: Vec::new(),
         relocs: Vec::new(),
     };
@@ -187,8 +198,8 @@ pub fn compile(abc_bytes: &[u8], target: Target, threads: usize, progress: &Prog
         let base = module.code.len() as u32;
         module.method_offsets.push(base);
         module.code.extend_from_slice(&c.code);
-        for (off, imp) in c.relocs {
-            module.relocs.push((base + off, abi::RELOC_IMPORT, imp));
+        for (off, kind, target) in c.relocs {
+            module.relocs.push((base + off, kind, target));
         }
     }
     Ok(module)

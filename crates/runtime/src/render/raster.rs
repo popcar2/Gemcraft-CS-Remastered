@@ -297,11 +297,11 @@ pub fn rasterize(
         }
         // resolve the running sums into final coverage for the row
         let mut run = 0.0f32;
-        for x in minx..=maxx {
-            run += s.diff[x];
-            s.diff[x] = 0.0;
-            let c = s.cov[x] + run;
-            s.cov[x] = if c > 1.0 { 1.0 } else if c < 0.0 { 0.0 } else { c };
+        for (c, d) in s.cov[minx..=maxx].iter_mut().zip(&mut s.diff[minx..=maxx]) {
+            run += *d;
+            *d = 0.0;
+            // min and max, not branches: sums land just over 1 at random
+            *c = (*c + run).max(0.0).min(1.0);
         }
         s.diff[maxx + 1] = 0.0;
         span(y, cx0 + minx as i32, &s.cov[minx..=maxx]);

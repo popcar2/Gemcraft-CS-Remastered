@@ -90,6 +90,11 @@ pub fn parse_args() -> Result<Options, String> {
                     _ => return Err("--scale-mode needs native or exact".into()),
                 }
             }
+            "--fps-mode" => match it.next().as_deref() {
+                Some("smooth") => crate::render::interp::set_smooth(true),
+                Some("30") => crate::render::interp::set_smooth(false),
+                _ => return Err("--fps-mode needs smooth or 30".into()),
+            },
             "--fullscreen" => o.fullscreen = true,
             "--window" => {
                 let v = it.next().ok_or("--window needs WIDTHxHEIGHT")?;
@@ -115,6 +120,8 @@ pub fn parse_args() -> Result<Options, String> {
                      --window WxH      window size (default: as last time); Alt+Enter or F11\n                    \
                      toggles fullscreen\n  \
                      --fullscreen      start in fullscreen\n  \
+                     --fps-mode M      smooth: draw movement at the screen's rate (default);\n                    \
+                     30: show only the game's own 30 frames a second\n  \
                      --headless        run without a window, on a fixed 30 fps clock\n  \
                      --frames N        frames to run headless (default 300)\n  \
                      --dump-tree       print the display list at the end of the run\n  \

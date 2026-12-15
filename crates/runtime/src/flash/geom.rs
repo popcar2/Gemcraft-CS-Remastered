@@ -241,6 +241,10 @@ fn typed(v: Val, c: *mut ClassRt, what: &str) -> RF<Option<&'static mut Obj>> {
     if v.is_nullish() {
         return Ok(None);
     }
+    // (mostly the class itself)
+    if let Some(o) = v.as_obj().filter(|o| o.class == c) {
+        return Ok(Some(o));
+    }
     if !crate::props::is_type(v, c) {
         return Err(throw_error(ErrKind::Type, &format!("Error #1034: Type Coercion failed: cannot convert value to {what}.")));
     }
@@ -290,10 +294,10 @@ fn this_matrix(this: Val) -> RF<(&'static mut Obj, Mat)> {
     Ok((o, m))
 }
 
-fn nums(a: &[Val], defaults: &[f64]) -> RF<Vec<f64>> {
-    let mut out = Vec::with_capacity(defaults.len());
+fn nums<const N: usize>(a: &[Val], defaults: &[f64; N]) -> RF<[f64; N]> {
+    let mut out = *defaults;
     for (i, d) in defaults.iter().enumerate() {
-        out.push(arg_num(a, i, *d)?);
+        out[i] = arg_num(a, i, *d)?;
     }
     Ok(out)
 }

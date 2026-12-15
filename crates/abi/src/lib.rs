@@ -87,6 +87,87 @@ pub const K_OBJECT: u8 = 6;
 //     extern "C" fn(env: *mut Scope, this: u64, argc: u64, argv: *const u64) -> u64
 // and returns EXC if it threw.
 
+// ------------------------------------------------------------------ memory layout
+//
+// What translated code reads directly: objects, and the inline caches the
+// runtime fills. The runtime checks these against its own types when it
+// starts (loader::check_layout).
+
+pub mod layout {
+    /// Obj: class pointer, then the slots (pointer, length), then the kind
+    pub const OBJ_CLASS: i32 = 0;
+    pub const OBJ_SLOTS: i32 = 8;
+    pub const OBJ_KIND: i32 = 24;
+    /// elements of an Array or a Vector.<T> (a Vec<Val> at the start of
+    /// the kind's payload)
+    pub const OBJ_ELEMS: i32 = 32 + 8;
+    pub const OBJ_COUNT: i32 = 32 + 16;
+    /// ObjKind tags (u32): Array, and Vector right after it
+    pub const KIND_ARRAY: i64 = 1;
+
+    /// PropFast (one per property site). `get`, `set`, `call`: what the
+    /// receiver must be for the fast path: its class pointer, or (static
+    /// members) the class object itself as a value; CACHE_EMPTY: none.
+    pub const PC_GET: i32 = 0;
+    pub const PC_SET: i32 = 8;
+    pub const PC_CALL: i32 = 16;
+    /// the slot's byte offset
+    pub const PC_SLOT: i32 = 24;
+    /// values stored as they are: `v - lo < span` (unsigned); others need
+    /// converting first
+    pub const PC_LO: i32 = 32;
+    pub const PC_SPAN: i32 = 40;
+    /// the method's code and scope
+    pub const PC_CODE: i32 = 48;
+    pub const PC_ENV: i32 = 56;
+    pub const PC_SIZE: i32 = 64;
+    /// neither an address nor an object value
+    pub const CACHE_EMPTY: u64 = 1;
+
+    /// FindCache (one per scope lookup): the answer when it can no longer
+    /// change, else EXC.
+    pub const FC_VAL: i32 = 0;
+    pub const FC_SIZE: i32 = 32;
+
+    /// ClassInfo, one per class of the game, then the BUILTIN_* ones.
+    /// CI_CLASS: the class pointer its objects start with (CACHE_EMPTY
+    /// until the class is made); CI_OBJ: the class object as a value (EXC
+    /// until then); CI_LEX: the same, once its name can only mean it;
+    /// CI_SCOPE: the scope of its methods.
+    pub const CI_CLASS: i32 = 0;
+    pub const CI_OBJ: i32 = 8;
+    pub const CI_LEX: i32 = 16;
+    pub const CI_SCOPE: i32 = 24;
+    pub const CI_SIZE: i32 = 32;
+    /// entries after the game's classes: Math, Number, the global object
+    pub const BUILTIN_MATH: u32 = 0;
+    pub const BUILTIN_NUMBER: u32 = 1;
+    pub const BUILTIN_GLOBAL: u32 = 2;
+    pub const BUILTINS: u32 = 3;
+}
+
+// The translator works out each class's slots ahead of the runtime; both
+// sum up what they get, independently of any order, and the runtime
+// compares (abcrt::new_class).
+
+/// One named slot's part of a class's sum.
+pub fn slot_sum(name: &str, slot: u32, kind: u8, cnst: bool) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in name.bytes().chain(slot.to_le_bytes()).chain([kind, cnst as u8]) {
+        h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+/// The part of the kinds of all slots, in order. Never 0.
+pub fn kinds_sum(kinds: &[u8]) -> u64 {
+    let mut h = 0x9E37_79B9_7F4A_7C15u64;
+    for &k in kinds {
+        h = (h ^ k as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    h | 1 << 63
+}
+
 // ------------------------------------------------------------------ imports
 //
 // `$name: ($($param),*)` — every parameter and the return value is a 64-bit
@@ -165,6 +246,17 @@ macro_rules! for_each_import {
             make_arguments(argc, argv_ptr, from);
             unsupported(method, pos);
             string_const(index);
+            math_sin(x_bits);
+            math_cos(x_bits);
+            math_tan(x_bits);
+            math_asin(x_bits);
+            math_acos(x_bits);
+            math_atan(x_bits);
+            math_atan2(y_bits, x_bits);
+            math_pow(x_bits, y_bits);
+            math_exp(x_bits);
+            math_log(x_bits);
+            math_random();
         }
     };
 }
@@ -175,7 +267,7 @@ pub mod imp {
         ($($name:ident ( $($p:ident),* );)*) => {
             #[allow(non_camel_case_types, dead_code)]
             #[repr(u32)]
-            #[derive(Clone, Copy, Debug)]
+            #[derive(Clone, Copy, PartialEq, Eq, Debug)]
             pub enum Import { $($name),* }
             pub const NAMES: &[&str] = &[$(stringify!($name)),*];
             pub const ARITY: &[usize] = &[$( 0 $(+ { let _ = stringify!($p); 1 })* ),*];
@@ -197,18 +289,24 @@ pub use imp::Import;
 // module = MODULE_MAGIC, version u32, abc_hash u64,
 //          method_count u32, [code offset u32 or NO_BODY] * method_count,
 //          prop_caches u32, find_caches u32,
+//          class_count u32, [sum u64, sum u64] * class_count,
 //          code_len u32, code bytes,
 //          reloc_count u32, [offset u32, target_kind u8, target u32] * n
 // All relocations are absolute 64-bit addresses.
 
 pub const PACK_MAGIC: &[u8; 8] = b"GCCSPAK1";
 pub const MODULE_MAGIC: &[u8; 8] = b"GCCSMOD1";
-pub const MODULE_VERSION: u32 = 1;
+pub const MODULE_VERSION: u32 = 3;
 pub const NO_BODY: u32 = u32::MAX;
 pub const TRAILER_LEN: usize = 8 * 4 + 8;
 
 pub const RELOC_IMPORT: u8 = 0;
 pub const RELOC_METHOD: u8 = 1;
+/// the address of property cache / find cache number `target`
+pub const RELOC_PROP_CACHE: u8 = 2;
+pub const RELOC_FIND_CACHE: u8 = 3;
+/// the address of class `target`'s ClassInfo
+pub const RELOC_CLASS: u8 = 4;
 
 #[derive(Clone, Debug, Default)]
 pub struct Module {
@@ -216,6 +314,9 @@ pub struct Module {
     pub method_offsets: Vec<u32>,
     pub prop_caches: u32,
     pub find_caches: u32,
+    /// sums of each class's slots: of instances and of the class object
+    /// (0: the translator does not rely on them)
+    pub slot_sums: Vec<(u64, u64)>,
     pub code: Vec<u8>,
     pub relocs: Vec<(u32, u8, u32)>,
 }
@@ -232,6 +333,11 @@ impl Module {
         }
         o.extend_from_slice(&self.prop_caches.to_le_bytes());
         o.extend_from_slice(&self.find_caches.to_le_bytes());
+        o.extend_from_slice(&(self.slot_sums.len() as u32).to_le_bytes());
+        for (a, b) in &self.slot_sums {
+            o.extend_from_slice(&a.to_le_bytes());
+            o.extend_from_slice(&b.to_le_bytes());
+        }
         o.extend_from_slice(&(self.code.len() as u32).to_le_bytes());
         o.extend_from_slice(&self.code);
         o.extend_from_slice(&(self.relocs.len() as u32).to_le_bytes());
@@ -269,6 +375,13 @@ impl Module {
         }
         let prop_caches = u32_(take(4)?);
         let find_caches = u32_(take(4)?);
+        let classes = u32_(take(4)?) as usize;
+        let mut slot_sums = Vec::with_capacity(classes.min(1 << 16));
+        for _ in 0..classes {
+            let b = take(16)?;
+            let w = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+            slot_sums.push((w(0), w(8)));
+        }
         let code_len = u32_(take(4)?) as usize;
         let code = take(code_len)?.to_vec();
         let rn = u32_(take(4)?) as usize;
@@ -279,7 +392,7 @@ impl Module {
             let target = u32_(take(4)?);
             relocs.push((off, kind, target));
         }
-        Ok(Module { abc_hash, method_offsets, prop_caches, find_caches, code, relocs })
+        Ok(Module { abc_hash, method_offsets, prop_caches, find_caches, slot_sums, code, relocs })
     }
 }
 
@@ -329,6 +442,7 @@ mod tests {
             method_offsets: vec![0, NO_BODY, 16],
             prop_caches: 3,
             find_caches: 2,
+            slot_sums: vec![(5, 6), (0, 8)],
             code: vec![1, 2, 3],
             relocs: vec![(1, RELOC_IMPORT, 4)],
         };
@@ -336,5 +450,6 @@ mod tests {
         let m2 = Module::deserialize(&d).unwrap();
         assert_eq!(m2.method_offsets, m.method_offsets);
         assert_eq!(m2.relocs, m.relocs);
+        assert_eq!(m2.slot_sums, m.slot_sums);
     }
 }

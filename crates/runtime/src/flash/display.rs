@@ -82,6 +82,13 @@ pub struct Disp {
     pub script_transform: bool,
     /// set as another object's mask: not drawn on its own
     pub is_mask: bool,
+    /// transform before the last game frame (frame interpolation, see
+    /// render::interp), remembered on game frame `prev_tick`
+    pub prev_matrix: Mat,
+    pub prev_cxform: CxForm,
+    pub prev_scroll: Option<(f64, f64, f64, f64)>,
+    pub prev_parent: *mut Obj,
+    pub prev_tick: u32,
 }
 
 impl Disp {
@@ -126,6 +133,11 @@ impl Disp {
             focus_rect: Val::NULL,
             script_transform: false,
             is_mask: false,
+            prev_matrix: Mat::IDENTITY,
+            prev_cxform: CxForm::IDENTITY,
+            prev_scroll: None,
+            prev_parent: std::ptr::null_mut(),
+            prev_tick: 0,
         }
     }
 
@@ -248,6 +260,8 @@ pub struct Player {
     pub align: Val,
     pub quality: Val,
     pub display_state: Val,
+    /// a window size the game asked for, until the window takes it
+    pub window_size: (Option<f64>, Option<f64>),
     pub focus: *mut Obj,
     pub instance_count: u32,
     pub broadcast_types: [*mut Str; 6],
@@ -315,6 +329,7 @@ fn init_player() {
         align: vm_.str_val(""),
         quality: vm_.str_val("HIGH"),
         display_state: vm_.str_val("normal"),
+        window_size: (None, None),
         focus: std::ptr::null_mut(),
         instance_count: 0,
         broadcast_types: [
@@ -396,6 +411,24 @@ pub fn is_on_stage(o: *mut Obj) -> bool {
         p = disp(unsafe { &*p }).parent;
     }
     false
+}
+
+/// The timelines that are not on the stage.
+fn clips_off_stage() -> Vec<*mut Obj> {
+    // clips made together mostly share their parent: one walk for all
+    let mut last = (std::ptr::null_mut(), false);
+    let p = player();
+    let off = |&o: &*mut Obj| {
+        let parent = disp(unsafe { &*o }).parent;
+        if parent.is_null() {
+            return o != p.stage;
+        }
+        if last.0 != parent {
+            last = (parent, is_on_stage(parent));
+        }
+        !last.1
+    };
+    p.clips.iter().copied().filter(off).collect()
 }
 
 fn is_ancestor(a: *mut Obj, of: *mut Obj) -> bool {
@@ -529,7 +562,7 @@ fn twips(v: f64) -> f64 {
 }
 
 /// Content bounds of the object itself (no children), local space.
-fn self_bounds(o: &Obj) -> Rect {
+pub fn self_bounds(o: &Obj) -> Rect {
     let d = disp(o);
     let mut r = match &d.kind {
         DKind::Shape | DKind::Morph | DKind::StaticText => {
@@ -929,7 +962,7 @@ pub fn run_frame() {
     let p = player();
     // enter: advance timelines on stage, then orphans
     advance_tree(p.stage);
-    let orphans: Vec<*mut Obj> = p.clips.iter().copied().filter(|&o| !is_on_stage(o)).collect();
+    let orphans = clips_off_stage();
     for o in orphans {
         if disp(unsafe { &*o }).parent.is_null() {
             advance_tree(o);
@@ -939,7 +972,7 @@ pub fn run_frame() {
     broadcast("frameConstructed");
     // frame scripts
     run_scripts_tree(player().stage);
-    let orphans: Vec<*mut Obj> = player().clips.iter().copied().filter(|&o| !is_on_stage(o)).collect();
+    let orphans = clips_off_stage();
     for o in orphans {
         report(run_own_script(o), "a frame script");
     }
@@ -1787,8 +1820,16 @@ fn install_stage(c: &mut Classes) {
     let s = define_class("flash.display", "Stage", c.container);
     c.stage = s;
     unsafe { (*s).alloc = Some(|_| alloc_with(DKind::Stage, false)) };
-    getter(s, "stageWidth", |_, _| Ok(Val::int(player().stage_w as i32)));
-    getter(s, "stageHeight", |_, _| Ok(Val::int(player().stage_h as i32)));
+    // the stage keeps its size (the window scales it); setting a size, as
+    // AIR allows, resizes the window
+    accessor(s, "stageWidth", |_, _| Ok(Val::int(player().stage_w as i32)), |_, a| {
+        player().window_size.0 = Some(conv::to_number(arg(a, 0))?);
+        Ok(Val::UNDEF)
+    });
+    accessor(s, "stageHeight", |_, _| Ok(Val::int(player().stage_h as i32)), |_, a| {
+        player().window_size.1 = Some(conv::to_number(arg(a, 0))?);
+        Ok(Val::UNDEF)
+    });
     getter(s, "fullScreenWidth", |_, _| Ok(Val::int(player().stage_w as i32)));
     getter(s, "fullScreenHeight", |_, _| Ok(Val::int(player().stage_h as i32)));
     accessor(s, "scaleMode", |_, _| Ok(player().scale_mode), |_, a| {

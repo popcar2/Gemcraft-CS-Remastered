@@ -91,7 +91,7 @@ impl GraphicsData {
             _ => {}
         }
         self.cmds.push(c);
-        self.version = self.version.wrapping_add(1);
+        self.version = crate::render::next_version();
     }
 
     fn grow(&mut self, x: f64, y: f64) {
@@ -110,7 +110,7 @@ fn gd(t: Val) -> RF<&'static mut GraphicsData> {
 }
 
 pub fn new_graphics(owner: Val) -> Val {
-    let g = GraphicsData { owner, cmds: Vec::new(), bounds: Rect::EMPTY, pen: (0.0, 0.0), stroke_half: 0.0, version: 0, geom: None };
+    let g = GraphicsData { owner, cmds: Vec::new(), bounds: Rect::EMPTY, pen: (0.0, 0.0), stroke_half: 0.0, version: crate::render::next_version(), geom: None };
     Val::obj(vm().alloc(cls().graphics, ObjKind::Native(Box::new(g))))
 }
 
@@ -205,7 +205,7 @@ pub fn install(c: &mut Classes) {
         g.bounds = Rect::EMPTY;
         g.pen = (0.0, 0.0);
         g.stroke_half = 0.0;
-        g.version = g.version.wrapping_add(1);
+        g.version = crate::render::next_version();
         Ok(Val::UNDEF)
     });
     method(g, "beginFill", |t, a| {
@@ -345,7 +345,7 @@ pub fn install(c: &mut Classes) {
         g.bounds = b;
         g.pen = pen;
         g.stroke_half = sh;
-        g.version = g.version.wrapping_add(1);
+        g.version = crate::render::next_version();
         Ok(Val::UNDEF)
     });
 }

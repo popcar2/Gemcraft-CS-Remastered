@@ -10,7 +10,7 @@ use std::cell::Cell;
 
 use abi::{FIRST_TAGGED, PAYLOAD_MASK, TAG_BOOL, TAG_INT, TAG_NULL, TAG_OBJ, TAG_SHIFT, TAG_STR, TAG_UNDEF};
 
-use crate::object::Obj;
+use crate::object::{Obj, ObjKind};
 
 // ------------------------------------------------------------------ Val
 
@@ -306,28 +306,110 @@ impl Marker {
     }
 }
 
+/// Dead objects and strings on their way to the thread that frees them.
+/// Nothing can reach them any more, so whoever has the list owns them.
+struct Garbage {
+    objects: Vec<Vec<*mut Obj>>,
+    strings: Vec<Vec<*mut Str>>,
+}
+unsafe impl Send for Garbage {}
+
+impl Garbage {
+    fn free(self) {
+        for o in self.objects.into_iter().flatten() {
+            drop(unsafe { Box::from_raw(o) });
+        }
+        for s in self.strings.into_iter().flatten() {
+            drop(unsafe { Box::from_raw(s) });
+        }
+    }
+
+    /// Free it on a thread of its own: giving back hundreds of thousands
+    /// of blocks takes tens of milliseconds, which is a game frame lost.
+    fn free_later(self) {
+        use std::sync::mpsc::{channel, Sender};
+        thread_local! {
+            static TO: Option<Sender<Garbage>> = {
+                let (tx, rx) = channel::<Garbage>();
+                let t = std::thread::Builder::new().name("gc-free".into()).spawn(move || rx.into_iter().for_each(Garbage::free));
+                t.ok().map(|_| tx)
+            };
+        }
+        let left = TO.with(|t| match t {
+            Some(t) => t.send(self).err().map(|e| e.0),
+            None => Some(self),
+        });
+        if let Some(g) = left {
+            g.free();
+        }
+    }
+}
+
+/// What a piece of a heap list splits into.
+struct Split<T> {
+    live: Vec<*mut T>,
+    dead: Vec<*mut T>,
+    /// dead ones to drop on the game thread
+    here: Vec<*mut T>,
+}
+
+/// Split a heap list on the render pool, in pieces. `sort` says where an
+/// entry goes (0 live, 1 dead, 2 dead and dropped here); it is called once
+/// for each, from any thread.
+fn split<T>(list: &[*mut T], sort: impl Fn(&T) -> u8 + Sync) -> Vec<Split<T>> {
+    use crate::render::pool::{par_for, SharedMut};
+    const PIECE: usize = 8192;
+    let mut out: Vec<Split<T>> = list.chunks(PIECE).map(|_| Split { live: vec![], dead: vec![], here: vec![] }).collect();
+    let (to, from) = (SharedMut(out.as_mut_ptr()), SharedMut(list.as_ptr() as *mut *mut T));
+    let n = list.len();
+    par_for(out.len(), 1, &|range| {
+        for i in range {
+            // each piece is read and written by one thread
+            let (o, items) = unsafe { (&mut to.slice(i, 1)[0], from.slice(i * PIECE, PIECE.min(n - i * PIECE))) };
+            o.live.reserve(items.len());
+            for &p in items.iter() {
+                match sort(unsafe { &*p }) {
+                    0 => o.live.push(p),
+                    1 => o.dead.push(p),
+                    _ => o.here.push(p),
+                }
+            }
+        }
+    });
+    out
+}
+
 impl Heap {
     /// Free everything not marked, and clear marks on survivors.
     pub fn sweep(&mut self) -> (usize, usize) {
         let before = (self.objects.len(), self.strings.len());
-        self.objects.retain(|&o| unsafe {
-            if (*o).mark.get() {
-                (*o).mark.set(false);
-                true
-            } else {
-                drop(Box::from_raw(o));
-                false
+        let objects = split(&self.objects, |o| {
+            if o.mark.replace(false) {
+                return 0;
+            }
+            // these may be listed elsewhere until they are dropped, or have
+            // a file to close
+            match o.kind {
+                ObjKind::Native(_) | ObjKind::ByteArray(_) => 2,
+                _ => 1,
             }
         });
-        self.strings.retain(|&s| unsafe {
-            if (*s).mark.get() || (*s).interned {
-                (*s).mark.set(false);
-                true
-            } else {
-                drop(Box::from_raw(s));
-                false
+        let strings = split(&self.strings, |s| if s.mark.replace(false) || s.interned { 0 } else { 1 });
+        self.objects.clear();
+        self.strings.clear();
+        let mut g = Garbage { objects: vec![], strings: vec![] };
+        for mut s in objects {
+            self.objects.append(&mut s.live);
+            for o in s.here {
+                drop(unsafe { Box::from_raw(o) });
             }
-        });
+            g.objects.push(s.dead);
+        }
+        for mut s in strings {
+            self.strings.append(&mut s.live);
+            g.strings.push(s.dead);
+        }
+        g.free_later();
         self.bytes_since_gc = 0;
         (before.0 - self.objects.len(), before.1 - self.strings.len())
     }
