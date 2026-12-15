@@ -23,6 +23,47 @@ const GL_MAX_SAMPLES_: u32 = 0x8D57;
 /// Vector drawings are filled in tiles of this many pixels square.
 const VEC_TILE: i32 = 1024;
 
+/// GLSL: the Lanczos filter (as render::lanczos) over `at(ivec2)`, at
+/// texel position `q` (texel centers at .5); premultiplied, clamped.
+macro_rules! lanczos_glsl {
+    () => {
+        r#"
+float lz(float x) {
+    x = abs(x);
+    if (x < 1e-4) return 1.0;
+    if (x >= 3.0) return 0.0;
+    float p = 3.14159265 * x;
+    return 3.0 * sin(p) * sin(p / 3.0) / (p * p);
+}
+vec4 lanczos(vec2 q) {
+    vec2 c = q - 0.5;
+    vec2 fl = floor(c);
+    vec2 f = c - fl;
+    ivec2 b = ivec2(fl) - 2;
+    float wx[6];
+    float wy[6];
+    float sx = 0.0;
+    float sy = 0.0;
+    for (int t = 0; t < 6; t++) {
+        wx[t] = lz(f.x + 2.0 - float(t));
+        wy[t] = lz(f.y + 2.0 - float(t));
+        sx += wx[t];
+        sy += wy[t];
+    }
+    vec4 s = vec4(0.0);
+    for (int y = 0; y < 6; y++) {
+        vec4 r = vec4(0.0);
+        for (int x = 0; x < 6; x++) r += wx[x] * at(b + ivec2(x, y));
+        s += wy[y] * r;
+    }
+    s /= sx * sy;
+    float a = clamp(s.a, 0.0, 1.0);
+    return vec4(clamp(s.rgb, 0.0, a), a);
+}
+"#
+    };
+}
+
 // vector paths: positions in device pixels only
 const VS_VEC: &str = r#"#version 330
 layout(location = 0) in vec2 pos;
@@ -39,7 +80,7 @@ void main() { o = vec4(0.0); }
 "#;
 
 // the cover pass: a path's paint at each pixel center (as render::paint)
-const FS_VEC: &str = r#"#version 330
+const FS_VEC: &str = concat!(r#"#version 330
 uniform vec4 view;
 uniform int kind;
 uniform vec4 color;
@@ -60,6 +101,7 @@ ivec2 wrap(ivec2 p) {
     return clamp(p, ivec2(0), bsize - 1);
 }
 vec4 at(ivec2 p) { return texelFetch(bmp, wrap(p), 0); }
+"#, lanczos_glsl!(), r#"
 float grad_t(vec2 g) {
     if (radial == 0) return (g.x + 819.2) / 1638.4;
     vec2 q = g / 819.2;
@@ -86,12 +128,13 @@ void main() {
         return;
     }
     if (smooth_ == 0) { o = at(ivec2(floor(q))); return; }
+    if (smooth_ == 2) { o = lanczos(q); return; }
     vec2 b = q - 0.5;
     ivec2 i = ivec2(floor(b));
     vec2 f = b - floor(b);
     o = mix(mix(at(i), at(i + ivec2(1, 0)), f.x), mix(at(i + ivec2(0, 1)), at(i + ivec2(1, 1)), f.x), f.y);
 }
-"#;
+"#);
 const GL_CLAMP_TO_BORDER_: u32 = 0x812D;
 
 const VS: &str = r#"#version 330
@@ -109,8 +152,9 @@ void main() {
 }
 "#;
 
-// mode 0: texture, 1: solid color; `masked`: times atex's alpha at uv2
-const FS_DRAW: &str = r#"#version 330
+// mode 0: texture, 1: solid color, 2: texture through the Lanczos filter;
+// `masked`: times atex's alpha at uv2
+const FS_DRAW: &str = concat!(r#"#version 330
 uniform sampler2D tex;
 uniform sampler2D atex;
 uniform int mode;
@@ -122,8 +166,10 @@ uniform vec4 cadd;
 in vec2 v_uv;
 in vec2 v_uv2;
 out vec4 o;
+vec4 at(ivec2 p) { return texelFetch(tex, clamp(p, ivec2(0), textureSize(tex, 0) - 1), 0); }
+"#, lanczos_glsl!(), r#"
 void main() {
-    vec4 c = mode == 1 ? color : texture(tex, v_uv);
+    vec4 c = mode == 1 ? color : mode == 2 ? lanczos(v_uv * vec2(textureSize(tex, 0))) : texture(tex, v_uv);
     if (masked == 1) {
         c *= texture(atex, v_uv2).a;
     }
@@ -134,7 +180,7 @@ void main() {
     }
     o = c;
 }
-"#;
+"#);
 
 // sprites of a sprite log: each vertex names its texture (ts) and its
 // alpha source (ta, -1: none) among the textures bound for the batch, so
@@ -1013,6 +1059,12 @@ impl Gpu {
     /// optionally times a mask texture's alpha, through a color transform.
     #[allow(clippy::too_many_arguments)]
     fn quad(&mut self, t: &Tgt, q: &Quad, tex: Option<(GLuint, bool)>, color: u32, mask: Option<GLuint>, cx: &CxForm, b: Blend) {
+        self.quad_filtered(t, q, tex, false, color, mask, cx, b);
+    }
+
+    /// `quad`; `lanczos`: the texture sampled through the Lanczos filter.
+    #[allow(clippy::too_many_arguments)]
+    fn quad_filtered(&mut self, t: &Tgt, q: &Quad, tex: Option<(GLuint, bool)>, lanczos: bool, color: u32, mask: Option<GLuint>, cx: &CxForm, b: Blend) {
         let view = self.draw.loc("view");
         let id = self.draw.id;
         self.bind_target(t, id, view);
@@ -1020,8 +1072,8 @@ impl Gpu {
             let p = &mut self.draw;
             match tex {
                 Some((tid, linear)) => {
-                    Self::bind_tex(0, tid, linear);
-                    glUniform1i(p.loc("mode"), 0);
+                    Self::bind_tex(0, tid, linear && !lanczos);
+                    glUniform1i(p.loc("mode"), if lanczos { 2 } else { 0 });
                 }
                 None => {
                     let c = rgba(color);
@@ -1249,9 +1301,9 @@ impl Gpu {
                     let cxu = if mask { CxForm::IDENTITY } else { *cx };
                     self.quad(tgt, &q, Some((tid, linear)), 0, None, &cxu, Blend::Over);
                 }
-                Item::Bitmap { tex, tw, th, k, smooth } => {
+                Item::Bitmap { tex, tw, th, k, smooth, lanczos } => {
                     let Some(tid) = self.textures.get(tex).map(|x| x.id) else { continue };
-                    self.draw_bitmap(tgt, tid, *tw, *th, *k, *smooth, inner, cx);
+                    self.draw_bitmap(tgt, tid, *tw, *th, *k, *smooth, *lanczos, inner, cx);
                 }
                 Item::Sprites(s) => {
                     let still = !s.ops.iter().any(|o| o.moving());
@@ -1270,7 +1322,7 @@ impl Gpu {
                             rt
                         }
                     };
-                    self.draw_bitmap_uv(tgt, rt.tex, rt.w as u32, rt.h as u32, rt.uv(), s.k, s.smooth, inner, cx);
+                    self.draw_bitmap_uv(tgt, rt.tex, rt.w as u32, rt.h as u32, rt.uv(), s.k, s.smooth, false, inner, cx);
                     if !still {
                         self.release(rt);
                     }
@@ -1287,20 +1339,25 @@ impl Gpu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_bitmap(&mut self, tgt: &Tgt, tid: GLuint, tw: u32, th: u32, k: (f64, f64), smooth: bool, inner: &Mat, cx: &CxForm) {
-        self.draw_bitmap_uv(tgt, tid, tw, th, UV, k, smooth, inner, cx);
+    fn draw_bitmap(&mut self, tgt: &Tgt, tid: GLuint, tw: u32, th: u32, k: (f64, f64), smooth: bool, lanczos: bool, inner: &Mat, cx: &CxForm) {
+        self.draw_bitmap_uv(tgt, tid, tw, th, UV, k, smooth, lanczos, inner, cx);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_bitmap_uv(&mut self, tgt: &Tgt, tid: GLuint, tw: u32, th: u32, uv: [(f32, f32); 4], k: (f64, f64), smooth: bool, inner: &Mat, cx: &CxForm) {
+    /// `lanczos`: an unsmoothed bitmap shown enlarged goes through the
+    /// Lanczos filter (only with `uv` the whole texture).
+    fn draw_bitmap_uv(&mut self, tgt: &Tgt, tid: GLuint, tw: u32, th: u32, uv: [(f32, f32); 4], k: (f64, f64), smooth: bool, lanczos: bool, inner: &Mat, cx: &CxForm) {
         let m = inner.mul(&Mat { a: 1.0 / k.0, d: 1.0 / k.1, ..Mat::IDENTITY });
         let (w, h) = (tw as f64, th as f64);
-        let (pos, linear) = match snapped(&m, w, h) {
-            Some(s) => (corners(&s, 0.0, 0.0, w, h), false),
-            None => (corners(&m, 0.0, 0.0, w, h), smooth),
+        let (pos, linear, lanczos) = match snapped(&m, w, h) {
+            Some(s) => (corners(&s, 0.0, 0.0, w, h), false, false),
+            None => {
+                let s = crate::render::lanczos::MIN_SCALE;
+                (corners(&m, 0.0, 0.0, w, h), smooth, lanczos && !smooth && (m.a * m.d - m.b * m.c).abs() >= s * s)
+            }
         };
         let q = Quad { pos, uv, uv2: UV };
-        self.quad(tgt, &q, Some((tid, linear)), 0, None, cx, Blend::Over);
+        self.quad_filtered(tgt, &q, Some((tid, linear)), lanczos, 0, None, cx, Blend::Over);
     }
 
     /// Draw a bitmap's sprites (blended to `t`) into a surface of its own.
@@ -2158,7 +2215,7 @@ impl Gpu {
                     glUniform1i(cp.loc("lut"), 2);
                     glUniform1i(cp.loc("lut_row"), g.lut_row);
                 }
-                GPaint::Bitmap { tw, th, inv: m, repeat, smooth, .. } => {
+                GPaint::Bitmap { tw, th, inv: m, repeat, smooth, lanczos, .. } => {
                     glUniform1i(cp.loc("kind"), 2);
                     inv(cp, m);
                     glActiveTexture(GL_TEXTURE0 + 3);
@@ -2166,7 +2223,7 @@ impl Gpu {
                     glUniform1i(cp.loc("bmp"), 3);
                     glUniform2i(cp.loc("bsize"), *tw as i32, *th as i32);
                     glUniform1i(cp.loc("repeat"), *repeat as i32);
-                    glUniform1i(cp.loc("smooth_"), *smooth as i32);
+                    glUniform1i(cp.loc("smooth_"), if *lanczos { 2 } else { *smooth as i32 });
                     glActiveTexture(GL_TEXTURE0);
                 }
             }

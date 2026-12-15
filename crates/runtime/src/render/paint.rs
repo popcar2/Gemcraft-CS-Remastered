@@ -542,9 +542,14 @@ pub fn mip_owned(bits: &Bits, inv: &Mat, smooth: bool) -> Option<(Vec<u32>, u32,
 
 /// `mip` for a library bitmap: its smaller copies are kept for the whole
 /// run, as the bitmap itself is (a third of its size, all of them).
+pub fn mip_kept_bytes() -> usize {
+    KEPT.read().unwrap().values().map(|v| v.0.len() * 4).sum()
+}
+
+type Copies = rustc_hash::FxHashMap<(u16, u32), &'static (Vec<u32>, u32, u32)>;
+static KEPT: std::sync::LazyLock<std::sync::RwLock<Copies>> = std::sync::LazyLock::new(Default::default);
+
 pub fn mip_symbol(id: u16, bits: Bits<'static>, inv: Mat, smooth: bool) -> (Bits<'static>, Mat) {
-    type Copies = rustc_hash::FxHashMap<(u16, u32), &'static (Vec<u32>, u32, u32)>;
-    static KEPT: std::sync::LazyLock<std::sync::RwLock<Copies>> = std::sync::LazyLock::new(Default::default);
     let n = mip_steps(bits.w, bits.h, &inv, smooth);
     if n == 0 {
         return (bits, inv);
@@ -604,7 +609,9 @@ crate::simd::wide! {
 pub enum Paint<'a> {
     Solid(u32),
     Gradient { lut: Box<[u32; 256]>, inv: Mat, radial: bool, focal: f64, spread: u8 },
-    Bitmap { bits: Bits<'a>, inv: Mat, repeat: bool, smooth: bool, cx: Cx },
+    /// `lanczos`: sampled with the Lanczos filter (render::lanczos), for an
+    /// unsmoothed bitmap drawn enlarged
+    Bitmap { bits: Bits<'a>, inv: Mat, repeat: bool, smooth: bool, lanczos: bool, cx: Cx },
 }
 
 impl Paint<'_> {
@@ -638,7 +645,7 @@ impl Paint<'_> {
                     *d = blend(blend_mode, *d, s);
                 }
             }
-            Paint::Bitmap { bits, inv, repeat, smooth, cx } => {
+            Paint::Bitmap { bits, inv, repeat, smooth, lanczos, cx } => {
                 if bits.w == 0 || bits.h == 0 {
                     return;
                 }
@@ -659,6 +666,20 @@ impl Paint<'_> {
                     }
                 };
                 let (u0, v0) = inv.apply(x0 as f64 + 0.5, y as f64 + 0.5);
+                if *lanczos {
+                    ROW.with(|row| {
+                        let mut row = row.borrow_mut();
+                        row.resize(cov.len(), 0);
+                        for (i, (o, &k)) in row.iter_mut().zip(cov).enumerate() {
+                            if k > 0.0 {
+                                let (u, v) = (u0 + inv.a * i as f64, v0 + inv.b * i as f64);
+                                *o = super::lanczos::sample(bits.px, bits.w, bits.h, u, v, *repeat);
+                            }
+                        }
+                        paint_row(dst, cov, &row, ident, blend_mode, &xf);
+                    });
+                    return;
+                }
                 // whole-pixel translation: copy rows directly
                 if inv.a == 1.0 && inv.b == 0.0 && inv.c == 0.0 && inv.d == 1.0 {
                     let aligned = !*smooth || ((u0 - 0.5).fract() == 0.0 && (v0 - 0.5).fract() == 0.0);
@@ -1214,7 +1235,7 @@ mod bench {
         let inv = Mat { a: k * r.cos(), b: k * r.sin(), c: -k * r.sin(), d: k * r.cos(), tx: 300.0, ty: 0.0 };
         let smooth = std::env::var_os("NOSMOOTH").is_none();
         let cx = if std::env::var_os("GCCS_BENCH_CX").is_some() { Cx { mul: [200, 180, 150, 256], add: [10, 0, -5, 0] } } else { Cx::IDENTITY };
-        let p = Paint::Bitmap { bits, inv, repeat: false, smooth, cx };
+        let p = Paint::Bitmap { bits, inv, repeat: false, smooth, lanczos: false, cx };
         let mut dst = vec![0xFF00_0000u32; 1088];
         let cov = vec![1.0f32; 1088];
         let t = std::time::Instant::now();

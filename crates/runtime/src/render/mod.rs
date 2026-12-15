@@ -11,6 +11,7 @@ pub mod fcache;
 pub mod filters;
 pub mod gpu;
 pub mod interp;
+pub mod lanczos;
 pub mod paint;
 pub mod png;
 pub mod pool;
@@ -313,12 +314,12 @@ impl Renderer {
                 let inv = m.mul(matrix).mul(&Mat { a: 1.0 / k.0, d: 1.0 / k.1, ..Mat::IDENTITY }).invert();
                 if let (BmpRef::Symbol(id), false) = (src, *repeat) {
                     let (bits, inv) = paint::mip_symbol(*id, Bits { px, w, h }, inv, *smooth);
-                    return Some(Paint::Bitmap { bits, inv, repeat: false, smooth: *smooth, cx: *cx });
+                    return Some(Paint::Bitmap { bits, inv, repeat: false, smooth: *smooth, lanczos: self.lanczos(*smooth, &inv), cx: *cx });
                 }
                 // a tiled fill keeps its full-size source (the tile period)
                 if let Some((mp, mw, mh, minv)) = if *repeat { None } else { paint::mip_owned(&Bits { px, w, h }, &inv, *smooth) } {
                     *keep = mp;
-                    return Some(Paint::Bitmap { bits: Bits { px: &keep[..], w: mw, h: mh }, inv: minv, repeat: false, smooth: *smooth, cx: *cx });
+                    return Some(Paint::Bitmap { bits: Bits { px: &keep[..], w: mw, h: mh }, inv: minv, repeat: false, smooth: *smooth, lanczos: false, cx: *cx });
                 }
                 let px = if px.as_ptr() == target {
                     *keep = px.to_vec();
@@ -326,7 +327,7 @@ impl Renderer {
                 } else {
                     px
                 };
-                Paint::Bitmap { bits: Bits { px, w, h }, inv, repeat: *repeat, smooth: *smooth, cx: *cx }
+                Paint::Bitmap { bits: Bits { px, w, h }, inv, repeat: *repeat, smooth: *smooth, lanczos: self.lanczos(*smooth, &inv), cx: *cx }
             }
         })
     }
@@ -659,7 +660,7 @@ impl Renderer {
         let t0 = stats::start();
         let mut mipped = Vec::new();
         let (bits, inv) = paint::mip(bits, m.invert(), smoothing, &mut mipped);
-        let paint = Paint::Bitmap { bits, inv, repeat: false, smooth: smoothing, cx: *cx };
+        let paint = Paint::Bitmap { bits, inv, repeat: false, smooth: smoothing, lanczos: self.lanczos(smoothing, &inv), cx: *cx };
         self.path.clear();
         let (x0, y0, x1, y1) = (part.x0 as f64, part.y0 as f64, part.x1 as f64, part.y1 as f64);
         let a = tp(m, x0, y0);
@@ -1055,6 +1056,12 @@ pub fn reach_bounds(o: *mut Obj, m: &Mat, scale: f64, interp: bool, depth: u32) 
     r
 }
 
+/// `Renderer::lanczos` without the resolution check.
+fn use_lanczos(smooth: bool, inv: &Mat) -> bool {
+    let k = lanczos::MIN_SCALE;
+    !smooth && lanczos::enabled() && (inv.a * inv.d - inv.b * inv.c).abs() * k * k < 1.0
+}
+
 /// Pixels of a fill's bitmap, and how many of them span one logical pixel
 /// (more than one for a high-resolution copy, used when `hires`).
 type Pixels = (&'static [u32], u32, u32, (f64, f64));
@@ -1429,7 +1436,7 @@ fn render_stage_inner(k: (f64, f64), w: i32, h: i32, threads: usize, use_still: 
     let scale = k.0.min(k.1);
     let n = (w * h) as usize;
     let mut plan = use_still.then(|| {
-        let seed = still::H::of(&[w as u64, h as u64, k.0.to_bits(), k.1.to_bits(), hires as u64, interp as u64, bg as u64]);
+        let seed = still::H::of(&[w as u64, h as u64, k.0.to_bits(), k.1.to_bits(), hires as u64, interp as u64, bg as u64, crate::settings::looks() as u64]);
         still::plan(p.stage, &m, interp, seed, n)
     });
     // a frame started from a snapshot gets its rows copied in by each band
@@ -1669,7 +1676,7 @@ pub fn draw_into(dst: &mut [u32], w: i32, h: i32, source: Val, matrix: &Mat, cx:
         }
         let mut mipped = Vec::new();
         let (bits, inv) = paint::mip(bits, m.invert(), smoothing, &mut mipped);
-        let paint = Paint::Bitmap { bits, inv, repeat: false, smooth: smoothing, cx: c };
+        let paint = Paint::Bitmap { bits, inv, repeat: false, smooth: smoothing, lanczos: hires && use_lanczos(smoothing, &inv), cx: c };
         let (fw, fh) = (bw as f64, bh as f64);
         let b = m.transform_rect(&Rect { x0: 0.0, y0: 0.0, x1: fw, y1: fh });
         let area = IRect::cover(b.x0, b.y0, b.x1, b.y1).intersect(&clip);
@@ -1798,6 +1805,13 @@ impl Drawing {
 }
 
 impl Renderer {
+    /// Whether an unsmoothed bitmap sampled through `inv` (device to source)
+    /// is drawn with the Lanczos filter: only enlarged, at a high
+    /// resolution (at 1:1 Flash's own pixels are kept).
+    fn lanczos(&self, smooth: bool, inv: &Mat) -> bool {
+        self.hires && use_lanczos(smooth, inv)
+    }
+
     /// Draw a bitmap's pixels placed by `m`, as draw_into and draw_bitmap do.
     fn draw_bits(&mut self, bits: &Bits, m: &Mat, smooth: bool, cx: &Cx, mode: u8, t: &mut Target) {
         let int = |v: f64| (v - v.round()).abs() < 1e-6;
@@ -1808,7 +1822,7 @@ impl Renderer {
         let (fw, fh) = (bits.w as f64, bits.h as f64);
         let mut mipped = Vec::new();
         let (bits, inv) = paint::mip(Bits { px: bits.px, w: bits.w, h: bits.h }, m.invert(), smooth, &mut mipped);
-        let paint = Paint::Bitmap { bits, inv, repeat: false, smooth, cx: *cx };
+        let paint = Paint::Bitmap { bits, inv, repeat: false, smooth, lanczos: self.lanczos(smooth, &inv), cx: *cx };
         self.path.clear();
         let a = tp(m, 0.0, 0.0);
         self.path.move_to(a.0, a.1);

@@ -483,6 +483,13 @@ static SPARE: Mutex<Vec<Vec<u32>>> = Mutex::new(Vec::new());
 const SPARES: usize = 48;
 const SPARE_MAX: usize = 1 << 21;
 
+/// Bytes kept in SPARE and SCRATCH (GCCS_MEM_STATS).
+pub fn spare_bytes() -> (usize, usize) {
+    let a = SPARE.lock().unwrap().iter().map(|v| v.capacity() * 4).sum();
+    let b = SCRATCH.lock().unwrap().iter().map(|v| v.capacity() * 4).sum();
+    (a, b)
+}
+
 fn take_buffer(n: usize) -> Vec<u32> {
     let mut s = SPARE.lock().unwrap();
     match s.iter().rposition(|v| v.len() == n) {
@@ -528,7 +535,7 @@ pub fn next_frame() {
 }
 
 /// Return freed memory to the system (glibc keeps it for later).
-fn give_back() {
+pub fn give_back() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         extern "C" {
@@ -541,7 +548,11 @@ fn give_back() {
 
 /// Called first in main: have threads share two heaps. glibc would give
 /// each pixel thread its own, and each would keep the buffers freed there:
-/// 0.2 GB more after loading.
+/// 0.2 GB more after loading. Blocks of 4 MiB and more (pixel planes) are
+/// mapped on their own, so that freeing one gives it back at once: glibc
+/// otherwise raises that limit as large blocks are freed and puts them in
+/// the heap, where freed ones in between stay (about 0.1 GB at the start
+/// of a battle). GCCS_MMAP_KB=n sets the limit (0: glibc's own).
 pub fn share_heaps() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
@@ -549,8 +560,14 @@ pub fn share_heaps() {
             fn mallopt(param: i32, value: i32) -> i32;
         }
         const M_ARENA_MAX: i32 = -8;
+        const M_MMAP_THRESHOLD: i32 = -3;
         // SAFETY: no other thread runs yet
         unsafe { mallopt(M_ARENA_MAX, 2) };
+        let kb: i32 = std::env::var("GCCS_MMAP_KB").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
+        if kb > 0 {
+            // SAFETY: as above
+            unsafe { mallopt(M_MMAP_THRESHOLD, kb * 1024) };
+        }
     }
 }
 

@@ -73,7 +73,8 @@ pub enum GPaint {
     /// `inv`: device to gradient space; `lut`: premultiplied colors
     Gradient { lut: Box<[u32; 256]>, inv: Mat, radial: bool, focal: f64, spread: u8 },
     /// `inv`: device to texels of texture `tex` (`tw` x `th`)
-    Bitmap { tex: TexId, tw: u32, th: u32, inv: Mat, repeat: bool, smooth: bool },
+    /// `lanczos`: sampled with the Lanczos filter (render::lanczos)
+    Bitmap { tex: TexId, tw: u32, th: u32, inv: Mat, repeat: bool, smooth: bool, lanczos: bool },
 }
 
 /// One game frame, ready to draw at any moment between it and the one before.
@@ -164,7 +165,8 @@ pub enum Item {
     /// (x, y, w, h) with device matrix inverse `inv`
     Leaf { tex: TexId, rect: (i32, i32, i32, i32), inv: Mat },
     /// a bitmap: texture `tw` x `th` texels, `k` texels per logical pixel
-    Bitmap { tex: TexId, tw: u32, th: u32, k: (f64, f64), smooth: bool },
+    /// `lanczos`: sampled with the Lanczos filter where shown enlarged
+    Bitmap { tex: TexId, tw: u32, th: u32, k: (f64, f64), smooth: bool, lanczos: bool },
     /// a bitmap made of sprites (BitmapData sprite log)
     Sprites(Box<Sprites>),
     /// a solid premultiplied color over a local rectangle

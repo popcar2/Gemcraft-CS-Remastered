@@ -856,7 +856,7 @@ impl BmpData {
     /// Decode a library bitmap not decoded yet.
     pub fn decode(&mut self) {
         if let Some(id) = self.pending.take() {
-            self.px = decode_symbol(id, self.w, self.h).into();
+            self.px = symbol_pixels(id, self.w, self.h).into();
         }
     }
 
@@ -1017,6 +1017,39 @@ impl BmpData {
         let (i0, j0, i1, j1) = hi.rect(x0.max(0), y0.max(0), x1.min(self.w as i32), y1.min(self.h as i32));
         hi.dirty(i0, j0, i1, j1);
         if i0 >= i1 || j0 >= j1 {
+            return;
+        }
+        if crate::render::lanczos::enabled() && (hi.sx >= crate::render::lanczos::MIN_SCALE || hi.sy >= crate::render::lanczos::MIN_SCALE) {
+            use crate::render::lanczos::Plan;
+            let plan = Plan::new((self.w, self.h), (hi.sx, hi.sy), (i0, i1), (j0, j1));
+            let (l0, l1) = plan.rows();
+            let (l0, l1) = (l0 as i32, l1 as i32 + 1);
+            if work::enabled() && (hi.px.busy() || self.px.busy()) {
+                if (i0, j0, i1, j1) == (0, 0, hi.w as i32, hi.h as i32) {
+                    hi.px.renew();
+                }
+                // as below: a few rows nobody writes are copied now
+                let copy = !self.px.busy_writing() && (l1 - l0) as usize * lw <= 1 << 16;
+                let kept: Vec<u32> = if copy { self.px[l0 as usize * lw..l1 as usize * lw].to_vec() } else { Vec::new() };
+                let op = move |to: &mut Band, from: &[Source]| {
+                    let mut tmp = Vec::new();
+                    for j in j0.max(to.y0)..j1.min(to.y1) {
+                        let src = |y: u32| if copy { &kept[(y as i32 - l0) as usize * lw..][..lw] } else { from[0].row(y as i32) };
+                        plan.out_row(j, src, &mut tmp, to.row(j, i0, i1));
+                    }
+                };
+                // the filter costs about as much as a few copies
+                let cost = ((i1 - i0) * (j1 - j0)) as usize * 8;
+                let reads: &mut [Input] = if copy { &mut [] } else { &mut [(&mut self.px, (self.w, self.h))] };
+                work::rows(&mut hi.px, (hi.w, hi.h), reads, cost, false, Box::new(op));
+                return;
+            }
+            let mut tmp = Vec::new();
+            let (px, hw) = (&self.px[..], hi.w as usize);
+            for j in j0..j1 {
+                let dst = &mut hi.px[j as usize * hw..][..hw];
+                plan.out_row(j, |y| &px[y as usize * lw..][..lw], &mut tmp, &mut dst[i0 as usize..i1 as usize]);
+            }
             return;
         }
         if work::enabled() && (hi.px.busy() || self.px.busy()) {
@@ -1374,6 +1407,13 @@ pub fn bmp_ptr_lazy(v: Val) -> Option<*mut BmpData> {
 type SymMap = rustc_hash::FxHashMap<u16, &'static (u32, u32, Vec<u32>)>;
 static SYM_CACHE: std::sync::LazyLock<std::sync::Mutex<SymMap>> = std::sync::LazyLock::new(Default::default);
 
+/// Bytes held by SYM_CACHE (GCCS_MEM_STATS).
+pub fn sym_cache_bytes() -> (usize, usize) {
+    let c = SYM_CACHE.lock().unwrap();
+    let a = AHEAD.lock().unwrap();
+    (c.len() + a.ready.len(), c.values().map(|v| v.2.len() * 4).sum::<usize>() + a.ready.values().map(|v| v.len() * 4).sum::<usize>())
+}
+
 /// Decode the library's large bitmaps on a thread of their own, largest
 /// first, so that the first screen showing one does not wait for it (a
 /// 2176x1224 JPEG takes over 20 ms). GCCS_NO_PREDECODE turns it off.
@@ -1396,7 +1436,16 @@ pub fn predecode_symbols() {
     ids.sort_by(|a, b| b.cmp(a));
     let _ = std::thread::Builder::new().name("predecode".into()).spawn(move || {
         for (_, id) in ids {
-            symbol_bits(id);
+            if AHEAD.lock().unwrap().claimed.contains(&id) {
+                continue;
+            }
+            let Some(Char::Bitmap(b)) = lib().get(id) else { continue };
+            let (w, h) = b.size();
+            let px = decode_symbol(id, w, h);
+            let mut a = AHEAD.lock().unwrap();
+            if !a.claimed.contains(&id) {
+                a.ready.insert(id, px);
+            }
         }
     });
 }
@@ -1407,8 +1456,38 @@ pub fn symbol_bits(id: u16) -> Option<&'static (u32, u32, Vec<u32>)> {
     }
     let Some(Char::Bitmap(b)) = lib().get(id) else { return None };
     let (w, h) = b.size();
-    let v: &'static (u32, u32, Vec<u32>) = Box::leak(Box::new((w, h, decode_symbol(id, w, h))));
+    let px = take_ahead(id, w, h).unwrap_or_else(|| decode_symbol(id, w, h));
+    let v: &'static (u32, u32, Vec<u32>) = Box::leak(Box::new((w, h, px)));
     Some(*SYM_CACHE.lock().unwrap().entry(id).or_insert(v))
+}
+
+/// Library bitmaps decoded ahead of use (predecode_symbols), held until
+/// their first user takes them; `claimed`: ids someone has asked for, not
+/// worth decoding ahead any more.
+#[derive(Default)]
+struct Ahead {
+    ready: rustc_hash::FxHashMap<u16, Vec<u32>>,
+    claimed: rustc_hash::FxHashSet<u16>,
+}
+
+static AHEAD: std::sync::LazyLock<std::sync::Mutex<Ahead>> = std::sync::LazyLock::new(Default::default);
+
+/// The pixels decoded ahead for `id`, handed over (each is kept once).
+fn take_ahead(id: u16, w: u32, h: u32) -> Option<Vec<u32>> {
+    let mut a = AHEAD.lock().unwrap();
+    a.claimed.insert(id);
+    a.ready.remove(&id).filter(|px| px.len() == w as usize * h as usize)
+}
+
+/// A library bitmap's pixels for a BitmapData of its own: copied from the
+/// renderer's decoded copy if there is one, else taken from what was
+/// decoded ahead, else decoded now.
+fn symbol_pixels(id: u16, w: u32, h: u32) -> Vec<u32> {
+    let kept = SYM_CACHE.lock().unwrap().get(&id).copied();
+    if let Some(k) = kept.filter(|k| (k.0, k.1) == (w, h) && k.2.len() == w as usize * h as usize) {
+        return k.2.clone();
+    }
+    take_ahead(id, w, h).unwrap_or_else(|| decode_symbol(id, w, h))
 }
 
 pub fn size_of(v: Val) -> Option<(u32, u32)> {

@@ -42,9 +42,12 @@ fn report_uncaught(context: &str) {
 
 /// Set up the VM, map the native code and run the game's entry script.
 fn boot(game: &launch::Game, screen: Option<(u32, u32)>) -> Result<Val, String> {
+    memstats::mark("boot");
     vm::install(Vm::new());
     builtins::install();
+    memstats::mark("builtins");
     swfdata::load(game.swf);
+    memstats::mark("swf loaded");
     flash::bitmapdata::predecode_symbols();
     // in the window, copies are made for the largest screen: the window
     // may be enlarged or made fullscreen after they are made
@@ -58,11 +61,13 @@ fn boot(game: &launch::Game, screen: Option<(u32, u32)>) -> Result<Val, String> 
     vm_.find_caches = vec![Default::default(); game.module.find_caches as usize];
     vm::ClassInfo::table(vm_, &game.module.slot_sums);
     let entries = loader::map(&game.module)?;
+    memstats::mark("code mapped");
     let abc = swf::avm2::read::Reader::new(&game.abc).read().map_err(|e| format!("ABC parse error: {e}"))?;
     let rt = abcrt::load(abc, entries);
     abcrt::perf_map(&rt, u64::MAX >> 16);
     vm_.abc = Some(rt);
     abcrt::init_scripts();
+    memstats::mark("abc loaded");
 
     let last = abcrt::abc().scripts.len().checked_sub(1).ok_or("the game has no scripts")?;
     if abcrt::run_script(last).is_err() {
@@ -86,8 +91,12 @@ fn boot(game: &launch::Game, screen: Option<(u32, u32)>) -> Result<Val, String> 
     if c.is_null() {
         return Err(format!("{} is not a class", game.doc_class));
     }
+    memstats::mark("entry script run");
     match flash::display::start(c) {
-        Ok(v) => Ok(v),
+        Ok(v) => {
+            memstats::mark("document constructed");
+            Ok(v)
+        }
         Err(_) => {
             report_uncaught("constructing the document class");
             Err("the document class constructor failed".into())
@@ -106,6 +115,11 @@ enum Step {
 /// Run a `call` step: look the class up by its full name, follow the
 /// properties and call the last one with no arguments.
 fn call_path(path: &str, args: &[f64]) {
+    // "?PATH" prints the value at PATH instead of calling it
+    let (show, path) = match path.strip_prefix('?') {
+        Some(p) => (true, p),
+        None => (false, path),
+    };
     let run = || -> Result<(), String> {
         // the class name ends at the first dot after the package
         let start = path.find("::").map(|i| i + 2).unwrap_or(0);
@@ -126,6 +140,10 @@ fn call_path(path: &str, args: &[f64]) {
             .map_err(err)?;
         }
         let f = props::get_public(this, v.intern(parts[parts.len() - 1])).map_err(err)?;
+        if show {
+            eprintln!("[value] {path} = {}", conv::to_number(f).map_err(err)?);
+            return Ok(());
+        }
         let args: Vec<Val> = args.iter().map(|&a| Val::num(a)).collect();
         props::call_value(f, this, &args).map_err(err)?;
         Ok(())
@@ -569,6 +587,7 @@ fn main() {
             std::process::exit(2);
         }
     };
+    memstats::mark("main");
     let game = match launch::prepare(&opts) {
         Ok(g) => g,
         Err(e) => {
@@ -576,6 +595,7 @@ fn main() {
             std::process::exit(1);
         }
     };
+    memstats::mark("prepared");
     if opts.compile_only {
         return;
     }
@@ -596,6 +616,7 @@ fn main() {
     // the output scale decides the resolution of high-resolution bitmap
     // copies, so it is set before the game runs
     render::set_output(opts.scale_mode, opts.scale.clamp(0.25, 8.0));
+    memstats::mark("set_output");
     // headless runs are tests: they never touch the player's saves unless
     // asked to (GCCS_SAVE_DIR)
     let temp_saves = (opts.headless && std::env::var_os("GCCS_SAVE_DIR").is_none()).then(|| {
@@ -613,7 +634,9 @@ fn main() {
     flash::steam::configure(game_dir.clone(), opts.headless);
     flash::air::configure(game_dir);
     flash::air::import_proton_saves();
+    memstats::mark("proton import");
     settings::load();
+    memstats::mark("settings");
     let start = move |screen: Option<(u32, u32)>| -> Result<(), String> {
         boot(&game, screen)?;
         audio::predecode();

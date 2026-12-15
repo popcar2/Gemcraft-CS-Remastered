@@ -25,14 +25,9 @@ The game is not included
 -------------------------------------------------------------------------------
 
 This repository contains no part of GemCraft: Chasing Shadows: no code,
-sounds, music or text, and no graphics except the program icon. GemCraft is
+sounds, music or text, and no graphics. GemCraft is
 (c) Game in a Bottle. The recompiler reads the player's own copy of the game
 and produces the native build on the player's machine.
-
-The one exception is crates/runtime/assets/icon.ico: the game's application
-icon with a "+" badge added, built into the executable as its icon. That
-image is derived from Game in a Bottle's artwork, is not covered by the MIT
-license above, and remains (c) Game in a Bottle.
 
 -------------------------------------------------------------------------------
 Third-party software: Ruffle

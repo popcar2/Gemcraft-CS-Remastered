@@ -35,6 +35,10 @@ struct Memo {
 
 static MEMO: Mutex<Memo> = Mutex::new(Memo { frame: 0, bytes: 0, entries: Vec::new() });
 
+pub fn bytes() -> usize {
+    MEMO.lock().unwrap().bytes
+}
+
 /// 128-bit hash of the layer, its width and the filters.
 fn key(px: &[u32], w: usize, filters: &[Filter]) -> (u64, u64) {
     const K1: u64 = 0x9E37_79B9_7F4A_7C15;

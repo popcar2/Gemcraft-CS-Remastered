@@ -197,6 +197,8 @@ pub struct Builder {
     view: IRect,
     max_tex: i32,
     interp: bool,
+    /// "Apply Lanczos filter", as it stood when this build started
+    lanczos: bool,
     /// seconds in bitmap_tex this build (GCCS_HITCHES)
     bt: f64,
     /// GCCS_PATCH_VERIFY: what the GPU's copy of each bitmap holds
@@ -238,6 +240,7 @@ impl Builder {
             view: IRect::EMPTY,
             max_tex: 8192,
             interp: interp::enabled(),
+            lanczos: false,
             bt: 0.0,
             shadow: FxHashMap::default(),
             checked: (0, 0),
@@ -261,6 +264,7 @@ impl Builder {
         let k = (fw as f64 / l.stage_w, fh as f64 / l.stage_h);
         self.stage_m = Mat { a: k.0, b: 0.0, c: 0.0, d: k.1, tx: ox as f64, ty: oy as f64 };
         self.scale = k.0.min(k.1);
+        self.lanczos = crate::render::lanczos::enabled();
         // drawings are kept a whole screen past its edges: the window
         // shows things between their places in two game frames, and a
         // sliding screen moves far in one (the skills screen's bottom was
@@ -491,7 +495,7 @@ impl Builder {
         let clipped = r != whole;
         let mut kh = H::new(0x1EAF);
         still::own(o, &mut kh);
-        kh.u(mask as u64);
+        kh.u(mask as u64 | (self.lanczos as u64) << 1);
         let (fx, fy) = (m.tx.floor(), m.ty.floor());
         // an object only moving (not turning or scaling) between the game
         // frames keeps one drawing, placed between pixels by the GPU; once
@@ -566,8 +570,9 @@ impl Builder {
         let t = self.bitmap_tex(b)?;
         h.u(t.tex);
         h.u(b.version);
-        h.u(smooth as u64);
-        Some(Item::Bitmap { tex: t.tex, tw: t.tw, th: t.th, k: t.k, smooth })
+        let lanczos = !smooth && self.lanczos;
+        h.u(smooth as u64 | (lanczos as u64) << 1);
+        Some(Item::Bitmap { tex: t.tex, tw: t.tw, th: t.th, k: t.k, smooth, lanczos })
     }
 
     /// The bitmap's texture, sent again when it changed.
@@ -831,7 +836,9 @@ impl Builder {
                     shape::BmpRef::Symbol(id) => self.symbol_tex(id)?,
                 };
                 let inv = m.mul(&Mat { a: 1.0 / t.k.0, d: 1.0 / t.k.1, ..Mat::IDENTITY }).invert();
-                GPaint::Bitmap { tex: t.tex, tw: t.tw, th: t.th, inv, repeat, smooth }
+                let k = crate::render::lanczos::MIN_SCALE;
+                let lanczos = !smooth && self.lanczos && (inv.a * inv.d - inv.b * inv.c).abs() * k * k < 1.0;
+                GPaint::Bitmap { tex: t.tex, tw: t.tw, th: t.th, inv, repeat, smooth, lanczos }
             }
         };
         Some(super::GPath { lines: p.lines, rule: p.rule, paint, clip: p.clip })

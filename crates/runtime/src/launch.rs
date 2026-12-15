@@ -305,11 +305,14 @@ pub fn prepare(o: &Options) -> Result<Game, String> {
     });
     let swf = swf?;
     drop(swf_bytes);
+    crate::memstats::mark("swf parsed");
     let (abc, doc_class) = extract_abc(swf)?;
     let abc_hash = codegen::swf_hash(&abc);
     let name = cache_name(&swf_sha);
 
+    crate::memstats::mark("abc extracted");
     let cached = if o.recompile || o.compile_only { None } else { load_cached(&name, abc_hash) };
+    crate::memstats::mark("module read");
     let module = match cached {
         Some(m) => m,
         None => {
@@ -323,8 +326,13 @@ pub fn prepare(o: &Options) -> Result<Game, String> {
                 std::fs::write(out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
             }
             store_cached(&name, &bytes);
+            drop(bytes);
+            // the translation's working memory (a few hundred MB) is free
+            // now: give it back rather than keep it for the whole run
+            crate::render::work::give_back();
             m
         }
     };
+    crate::memstats::mark("module ready");
     Ok(Game { swf_path, swf, abc, doc_class, module })
 }
