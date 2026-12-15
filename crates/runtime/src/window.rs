@@ -1004,45 +1004,22 @@ pub fn run(o: WindowOptions, boot: Box<dyn FnOnce() -> Result<(), String> + Send
     shared.stop_game()
 }
 
-/// The game's own icon (the one the original exe shows) for the taskbar and
-/// title bar, read from the game folder; miniquad's logo if it is missing.
+/// The window and taskbar icon: the game's gem with a "+" badge
+/// (assets/icon.ico, made by assets/make_icon.py; build.rs also puts it in
+/// the Windows exe). Its 16, 32 and 64 px images, each stored as a PNG.
 fn game_icon() -> Option<conf::Icon> {
-    let (w, h, px) = render::png::decode(&std::fs::read(crate::flash::air::icon_file()?).ok()?)?;
-    let mut icon = conf::Icon { small: [0; 16 * 16 * 4], medium: [0; 32 * 32 * 4], big: [0; 64 * 64 * 4] };
-    shrink(&px, w as usize, h as usize, &mut icon.small, 16);
-    shrink(&px, w as usize, h as usize, &mut icon.medium, 32);
-    shrink(&px, w as usize, h as usize, &mut icon.big, 64);
-    Some(icon)
-}
-
-/// Box-filter straight RGBA `src` to an n x n square (averaged with alpha
-/// weighting, so transparent pixels do not darken the edges).
-fn shrink(src: &[u8], w: usize, h: usize, out: &mut [u8], n: usize) {
-    for ty in 0..n {
-        let (y0, y1) = (ty * h / n, ((ty + 1) * h / n).max(ty * h / n + 1).min(h));
-        for tx in 0..n {
-            let (x0, x1) = (tx * w / n, ((tx + 1) * w / n).max(tx * w / n + 1).min(w));
-            let mut acc = [0u64; 4];
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let p = &src[(y * w + x) * 4..][..4];
-                    let a = p[3] as u64;
-                    acc[0] += p[0] as u64 * a;
-                    acc[1] += p[1] as u64 * a;
-                    acc[2] += p[2] as u64 * a;
-                    acc[3] += a;
-                }
-            }
-            let count = ((y1 - y0) * (x1 - x0)) as u64;
-            let o = &mut out[(ty * n + tx) * 4..][..4];
-            if acc[3] > 0 {
-                for k in 0..3 {
-                    o[k] = ((acc[k] + acc[3] / 2) / acc[3]) as u8;
-                }
-            }
-            o[3] = ((acc[3] + count / 2) / count) as u8;
-        }
-    }
+    let ico: &[u8] = include_bytes!("../assets/icon.ico");
+    let count = u16::from_le_bytes([*ico.get(4)?, *ico.get(5)?]) as usize;
+    let image = |n: u32| -> Option<Vec<u8>> {
+        (0..count).find_map(|i| {
+            let e = ico.get(6 + 16 * i..22 + 16 * i)?;
+            let len = u32::from_le_bytes(e[8..12].try_into().ok()?) as usize;
+            let at = u32::from_le_bytes(e[12..16].try_into().ok()?) as usize;
+            let (w, h, px) = render::png::decode(ico.get(at..at + len)?)?;
+            (w == n && h == n).then_some(px)
+        })
+    };
+    Some(conf::Icon { small: image(16)?.try_into().ok()?, medium: image(32)?.try_into().ok()?, big: image(64)?.try_into().ok()? })
 }
 
 fn button(b: MouseButton) -> u8 {
