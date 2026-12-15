@@ -17,6 +17,7 @@ pub mod pool;
 pub mod raster;
 pub mod shape;
 pub mod still;
+pub mod work;
 
 use crate::flash::bitmapdata::{bmp_ptr, bmp_ptr_lazy, premul, symbol_bits};
 use crate::flash::display::{concat_matrix, disp, local_bounds, player, self_bounds, try_disp, DKind};
@@ -143,6 +144,54 @@ pub struct Renderer {
     band: Band,
     /// record the drawing as paths for the GPU instead of rasterizing it
     record: Option<Vec<VPath>>,
+    /// gather the drawing as steps for later instead of drawing it
+    collect: Option<Collect>,
+}
+
+/// A drawing gathered to be drawn later, on another thread: nothing in it
+/// refers to display objects, which may change meanwhile.
+#[derive(Default)]
+struct Collect {
+    steps: Vec<Step>,
+    /// bitmaps the steps read, each once
+    reads: Vec<*mut crate::flash::bitmapdata::BmpData>,
+    /// something in it can only be drawn at once (layers, masks)
+    failed: bool,
+}
+
+impl Collect {
+    /// Which of `reads` the bitmap is.
+    fn source(&mut self, b: *mut crate::flash::bitmapdata::BmpData) -> usize {
+        self.reads.iter().position(|r| *r == b).unwrap_or_else(|| {
+            self.reads.push(b);
+            self.reads.len() - 1
+        })
+    }
+}
+
+/// Geometry that stays as it is: the library's, or an object's own.
+#[derive(Clone)]
+pub enum GeomRef {
+    Lib(&'static Geom),
+    Own(std::sync::Arc<Geom>),
+}
+
+impl std::ops::Deref for GeomRef {
+    type Target = Geom;
+    #[inline]
+    fn deref(&self) -> &Geom {
+        match self {
+            GeomRef::Lib(g) => g,
+            GeomRef::Own(g) => g,
+        }
+    }
+}
+
+enum Step {
+    Geom { g: GeomRef, m: Mat, cx: Cx, color: Option<u32>, clip: IRect },
+    Rect { r: (f64, f64, f64, f64), hole: Option<(f64, f64, f64, f64)>, color: u32, m: Mat, cx: Cx, clip: IRect },
+    /// `src`: which of the bitmaps read; `m`: its pixels to the target
+    Bits { src: usize, m: Mat, smooth: bool, cx: Cx, mode: u8, clip: IRect },
 }
 
 /// How a recorded path is painted (in device space, before any color
@@ -207,6 +256,7 @@ impl Renderer {
             interp: false,
             band: Band::default(),
             record: None,
+            collect: None,
         }
     }
 
@@ -261,6 +311,10 @@ impl Renderer {
             FillSpec::Bitmap { src, matrix, repeat, smooth } => {
                 let (px, w, h, k) = bitmap_pixels(src, self.hires)?;
                 let inv = m.mul(matrix).mul(&Mat { a: 1.0 / k.0, d: 1.0 / k.1, ..Mat::IDENTITY }).invert();
+                if let (BmpRef::Symbol(id), false) = (src, *repeat) {
+                    let (bits, inv) = paint::mip_symbol(*id, Bits { px, w, h }, inv, *smooth);
+                    return Some(Paint::Bitmap { bits, inv, repeat: false, smooth: *smooth, cx: *cx });
+                }
                 // a tiled fill keeps its full-size source (the tile period)
                 if let Some((mp, mw, mh, minv)) = if *repeat { None } else { paint::mip_owned(&Bits { px, w, h }, &inv, *smooth) } {
                     *keep = mp;
@@ -343,7 +397,17 @@ impl Renderer {
     }
 
     /// Draw vector geometry. `color` replaces every fill (text glyphs).
-    pub fn draw_geom(&mut self, g: &Geom, m: &Mat, cx: &Cx, color: Option<u32>, t: &mut Target, mode: u8) {
+    pub fn draw_geom(&mut self, g: &GeomRef, m: &Mat, cx: &Cx, color: Option<u32>, t: &mut Target, mode: u8) {
+        if let Some(c) = &mut self.collect {
+            // fills with the game's own bitmaps read them as they draw
+            let data = |f: &FillSpec| matches!(f, FillSpec::Bitmap { src: BmpRef::Data(_), .. });
+            c.failed |= mode != B_NORMAL || g.items.iter().any(|i| match i {
+                Item::Fill { spec, .. } => data(spec),
+                Item::Stroke { spec, .. } => data(&spec.fill),
+            });
+            c.steps.push(Step::Geom { g: g.clone(), m: *m, cx: *cx, color, clip: t.clip });
+            return;
+        }
         // skip geometry outside the clip (bands of a frame see little of it)
         let b = m.transform_rect(&g.bounds);
         let pad = g.fixed_pad * self.scale + 2.0;
@@ -500,6 +564,10 @@ impl Renderer {
 
     /// Fill a local rectangle (minus an inner one, for borders).
     fn fill_rect(&mut self, r: (f64, f64, f64, f64), hole: Option<(f64, f64, f64, f64)>, color: u32, m: &Mat, cx: &Cx, t: &mut Target) {
+        if let Some(c) = &mut self.collect {
+            c.steps.push(Step::Rect { r, hole, color, m: *m, cx: *cx, clip: t.clip });
+            return;
+        }
         let p = if self.mask_mode { 0xFFFF_FFFF } else { premul(cx.apply_straight(color)) };
         if p == 0 {
             return;
@@ -524,6 +592,19 @@ impl Renderer {
     // -------------------------------------------------------------- leaves
 
     fn draw_bitmap(&mut self, data: Val, smoothing: bool, m: &Mat, cx: &Cx, t: &mut Target) {
+        if let Some(c) = &mut self.collect {
+            let Some(b) = bmp_ptr(data) else { return };
+            let b_ = unsafe { &mut *b };
+            if b_.w > 0 && b_.h > 0 {
+                let m = match (&b_.hi, self.hires) {
+                    (Some(hi), true) => snap(m.mul(&Mat { a: 1.0 / hi.sx, d: 1.0 / hi.sy, ..Mat::IDENTITY }), hi.w, hi.h),
+                    _ => *m,
+                };
+                let src = c.source(b);
+                c.steps.push(Step::Bits { src, m, smooth: smoothing, cx: *cx, mode: B_NORMAL, clip: t.clip });
+            }
+            return;
+        }
         let Some(b) = bmp_ptr(data) else { return };
         let b = unsafe { &*b };
         let (w, h) = (b.w, b.h);
@@ -618,7 +699,7 @@ impl Renderer {
             for ge in &rec.glyphs {
                 if let Some(g) = shape::glyph_of(font, ge.index) {
                     let gm = tm.mul(&Mat { a: k, b: 0.0, c: 0.0, d: k, tx: x, ty: y });
-                    self.draw_geom(g, &gm, cx, Some(color), t, B_NORMAL);
+                    self.draw_geom(&GeomRef::Lib(g), &gm, cx, Some(color), t, B_NORMAL);
                 }
                 x += ge.advance as f64 / 20.0;
             }
@@ -640,7 +721,7 @@ impl Renderer {
             for g in td.glyphs() {
                 if let Some(geom) = shape::glyph_of(g.font, g.index) {
                     let gm = m.mul(&Mat { a: g.scale, b: 0.0, c: 0.0, d: g.scale, tx: g.x, ty: g.y });
-                    self.draw_geom(geom, &gm, cx, Some(g.color), t, B_NORMAL);
+                    self.draw_geom(&GeomRef::Lib(geom), &gm, cx, Some(g.color), t, B_NORMAL);
                 }
             }
         }
@@ -779,12 +860,12 @@ impl Renderer {
         match &mut d.kind {
             DKind::Shape => {
                 if let Some(g) = d.symbol.and_then(shape::shape) {
-                    self.draw_geom(g, m, &c, None, t, B_NORMAL);
+                    self.draw_geom(&GeomRef::Lib(g), m, &c, None, t, B_NORMAL);
                 }
             }
             DKind::Morph => {
                 if let Some(g) = d.symbol.and_then(|id| shape::morph_at(id, d.ratio)) {
-                    self.draw_geom(g, m, &c, None, t, B_NORMAL);
+                    self.draw_geom(&GeomRef::Lib(g), m, &c, None, t, B_NORMAL);
                 }
             }
             DKind::StaticText => {
@@ -810,11 +891,11 @@ impl Renderer {
                     match &g.geom {
                         Some((v, geom)) if *v == g.version => {
                             let geom = geom.clone();
-                            self.draw_geom(&geom, m, &c, None, t, B_NORMAL);
+                            self.draw_geom(&GeomRef::Own(geom), m, &c, None, t, B_NORMAL);
                         }
                         _ => {
-                            let geom = shape::from_commands(&g.cmds);
-                            self.draw_geom(&geom, m, &c, None, t, B_NORMAL);
+                            let geom = std::sync::Arc::new(shape::from_commands(&g.cmds));
+                            self.draw_geom(&GeomRef::Own(geom), m, &c, None, t, B_NORMAL);
                         }
                     }
                 }
@@ -840,6 +921,10 @@ impl Renderer {
     /// Children `items` masked by the timeline mask layer `mask`.
     fn render_clipped(&mut self, mask: *mut Obj, items: &[*mut Obj], m: &Mat, cx: &CxForm, t: &mut Target) {
         if items.is_empty() {
+            return;
+        }
+        if let Some(c) = &mut self.collect {
+            c.failed = true;
             return;
         }
         let md = disp(unsafe { &*mask });
@@ -871,6 +956,10 @@ impl Renderer {
 
     #[allow(clippy::too_many_arguments)]
     fn render_layered(&mut self, o: *mut Obj, m: &Mat, cx: &CxForm, filters: &[Filter], mode: u8, has_mask: bool, t: &mut Target) {
+        if let Some(c) = &mut self.collect {
+            c.failed = true;
+            return;
+        }
         let ob = unsafe { &*o };
         let d = disp(ob);
         let (mut ml, mut mt, mut mr, mut mb) = (0.0, 0.0, 0.0, 0.0);
@@ -1041,7 +1130,7 @@ fn composite(buf: &[u32], r: IRect, cx: &Cx, mode: u8, t: &mut Target) {
 /// Run `row` over the rows of `c` (inside `t`), on the render pool when
 /// there are many pixels. Each row is handled once, by one thread.
 fn for_rows(c: IRect, t: &mut Target, row: &(dyn Fn(i32, &mut [u32]) + Sync)) {
-    if (c.w() as i64) * (c.h() as i64) >= BIG_DRAW {
+    if (c.w() as i64) * (c.h() as i64) >= BIG_DRAW && !work::in_task() {
         let (w, x0, y0) = (c.w() as usize, c.x0, c.y0);
         let out = pool::SharedMut(t.px.as_mut_ptr());
         let (tw, tox, toy) = (t.w, t.ox, t.oy);
@@ -1117,7 +1206,7 @@ fn prepare_(o: *mut Obj, content: bool) {
 
 fn prepare_bitmap(v: Val) {
     if let Some(b) = bmp_ptr_lazy(v) {
-        unsafe { (*b).data() };
+        unsafe { (*b).decode() };
     }
 }
 
@@ -1552,7 +1641,6 @@ pub fn draw_into(dst: &mut [u32], w: i32, h: i32, source: Val, matrix: &Mat, cx:
         r.hires = hires;
         r
     };
-    let mut r = make();
     if let Some(b) = bmp_ptr(source) {
         let b = unsafe { &mut *b };
         if b.w == 0 || b.h == 0 {
@@ -1643,4 +1731,151 @@ pub fn draw_into(dst: &mut [u32], w: i32, h: i32, source: Val, matrix: &Mat, cx:
         t.clip = clip;
         composite(&buf, area, &Cx::IDENTITY, mode, &mut t);
     }
+}
+
+/// A BitmapData.draw made ready to run as a row operation (see work).
+pub struct Drawing {
+    steps: Vec<Step>,
+    mode: u8,
+    /// pixels it may touch; for a blend mode, the layer's
+    area: IRect,
+    /// pixels it works on, about
+    pub cost: usize,
+    scale: f64,
+    hires: bool,
+}
+
+impl Drawing {
+    /// Nothing would be drawn.
+    pub fn is_empty(&self) -> bool {
+        self.area.is_empty() || self.steps.is_empty()
+    }
+
+    /// Draw the target's rows `to`. `from`: the planes of the bitmaps read,
+    /// as `gather` gave them.
+    pub fn run(&self, to: &mut work::Band, from: &[work::Source]) {
+        let (w, b0, b1) = (to.w, to.y0, to.y1);
+        let band = IRect { x0: self.area.x0, x1: self.area.x1, y0: self.area.y0.max(b0), y1: self.area.y1.min(b1) };
+        if band.is_empty() {
+            return;
+        }
+        thread_local!(static R: std::cell::RefCell<Option<Renderer>> = const { std::cell::RefCell::new(None) });
+        R.with_borrow_mut(|r| {
+            let r = r.get_or_insert_with(|| Renderer::new(Mat::IDENTITY, 1.0));
+            r.scale = self.scale;
+            r.hires = self.hires;
+            if self.mode <= B_LAYER {
+                let mut t = Target { px: &mut *to.px, w, ox: 0, oy: b0, clip: band };
+                self.draw(r, &mut t, from);
+                return;
+            }
+            let mut buf = work::scratch(band.w() as usize * band.h() as usize);
+            let mut t = Target { px: &mut buf, w: band.w(), ox: band.x0, oy: band.y0, clip: band };
+            self.draw(r, &mut t, from);
+            let mut t = Target { px: &mut *to.px, w, ox: 0, oy: b0, clip: band };
+            composite(&buf, band, &Cx::IDENTITY, self.mode, &mut t);
+        });
+    }
+
+    fn draw(&self, r: &mut Renderer, t: &mut Target, from: &[work::Source]) {
+        let all = t.clip;
+        for s in &self.steps {
+            let clip = match s {
+                Step::Geom { clip, .. } | Step::Rect { clip, .. } | Step::Bits { clip, .. } => clip,
+            };
+            t.clip = all.intersect(clip);
+            if t.clip.is_empty() {
+                continue;
+            }
+            match s {
+                Step::Geom { g, m, cx, color, .. } => r.draw_geom(g, m, cx, *color, t, B_NORMAL),
+                Step::Rect { r: q, hole, color, m, cx, .. } => r.fill_rect(*q, *hole, *color, m, cx, t),
+                Step::Bits { src, m, smooth, cx, mode, .. } => r.draw_bits(&Bits { px: from[*src].px, w: from[*src].w as u32, h: from[*src].h as u32 }, m, *smooth, cx, *mode, t),
+            }
+        }
+        t.clip = all;
+    }
+}
+
+impl Renderer {
+    /// Draw a bitmap's pixels placed by `m`, as draw_into and draw_bitmap do.
+    fn draw_bits(&mut self, bits: &Bits, m: &Mat, smooth: bool, cx: &Cx, mode: u8, t: &mut Target) {
+        let int = |v: f64| (v - v.round()).abs() < 1e-6;
+        if m.a == 1.0 && m.d == 1.0 && m.b == 0.0 && m.c == 0.0 && int(m.tx) && int(m.ty) {
+            blit(bits, m.tx.round() as i32, m.ty.round() as i32, cx, t, mode);
+            return;
+        }
+        let (fw, fh) = (bits.w as f64, bits.h as f64);
+        let mut mipped = Vec::new();
+        let (bits, inv) = paint::mip(Bits { px: bits.px, w: bits.w, h: bits.h }, m.invert(), smooth, &mut mipped);
+        let paint = Paint::Bitmap { bits, inv, repeat: false, smooth, cx: *cx };
+        self.path.clear();
+        let a = tp(m, 0.0, 0.0);
+        self.path.move_to(a.0, a.1);
+        for (x, y) in [(fw, 0.0), (fw, fh), (0.0, fh)] {
+            let q = tp(m, x, y);
+            self.path.line_to(q.0, q.1);
+        }
+        self.path.close();
+        self.fill_lines(false, Rule::NonZero, &paint, t, mode);
+    }
+}
+
+/// What `draw_into` would draw, gathered to be drawn later. None when it
+/// can only be drawn at once. `dst`: the bitmap drawn into. Also the bitmaps
+/// it reads, each once (their copies if `hires` and they have one).
+#[allow(clippy::too_many_arguments)]
+pub fn gather(dst: *mut crate::flash::bitmapdata::BmpData, (w, h): (i32, i32), source: Val, matrix: &Mat, cx: &CxForm, mode: u8, clip: IRect, smoothing: bool, scale: f64, hires: bool) -> Option<(Drawing, Vec<*mut crate::flash::bitmapdata::BmpData>)> {
+    let clip = clip.intersect(&IRect::wh(w, h));
+    let mut d = Drawing { steps: Vec::new(), mode, area: clip, cost: 0, scale, hires };
+    if clip.is_empty() {
+        return Some((d, Vec::new()));
+    }
+    if let Some(b) = bmp_ptr(source) {
+        if b == dst {
+            return None;
+        }
+        let b_ = unsafe { &mut *b };
+        if b_.w == 0 || b_.h == 0 {
+            return Some((d, Vec::new()));
+        }
+        b_.decode();
+        let ((pw, ph), m) = match (&b_.hi, hires) {
+            (Some(hi), true) => ((hi.w, hi.h), snap(matrix.mul(&Mat { a: 1.0 / hi.sx, d: 1.0 / hi.sy, ..Mat::IDENTITY }), hi.w, hi.h)),
+            _ => ((b_.w, b_.h), *matrix),
+        };
+        let r = m.transform_rect(&Rect { x0: 0.0, y0: 0.0, x1: pw as f64, y1: ph as f64 });
+        d.area = IRect::cover(r.x0 - 1.0, r.y0 - 1.0, r.x1 + 1.0, r.y1 + 1.0).intersect(&clip);
+        d.cost = d.area.w().max(0) as usize * d.area.h().max(0) as usize;
+        // the pixels are blended as they are drawn, without a layer
+        d.mode = B_NORMAL;
+        let mode = if mode == B_LAYER { B_NORMAL } else { mode };
+        d.steps.push(Step::Bits { src: 0, m, smooth: smoothing, cx: Cx::from(cx), mode, clip });
+        return Some((d, vec![b]));
+    }
+    let Some(o) = source.as_obj() else { return Some((d, Vec::new())) };
+    if try_disp(source).is_none() {
+        return Some((d, Vec::new()));
+    }
+    prepare_(o, false);
+    let b = reach_bounds(o, matrix, scale, false, 0);
+    if mode > B_LAYER {
+        d.area = IRect::cover(b.x0 - 1.0, b.y0 - 1.0, b.x1 + 1.0, b.y1 + 1.0).intersect(&clip);
+        if d.area.is_empty() {
+            return Some((d, Vec::new()));
+        }
+    }
+    let mut r = Renderer::new(matrix.mul(&concat_matrix(o).invert()), scale);
+    r.hires = hires;
+    r.collect = Some(Collect::default());
+    let mut t = Target { px: &mut [], w, ox: 0, oy: 0, clip: d.area };
+    r.render_object(o, matrix, cx, &mut t, Mode::Root);
+    let c = r.collect.take().unwrap();
+    if c.failed || c.reads.contains(&dst) {
+        return None;
+    }
+    let r = IRect::cover(b.x0, b.y0, b.x1, b.y1).intersect(&clip);
+    d.cost = r.w().max(0) as usize * r.h().max(0) as usize;
+    d.steps = c.steps;
+    Some((d, c.reads))
 }

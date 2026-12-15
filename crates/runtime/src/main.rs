@@ -25,6 +25,7 @@ mod remaster;
 mod render;
 mod screen;
 mod settings;
+mod simd;
 mod steamclient;
 mod swfdata;
 mod vm;
@@ -229,6 +230,7 @@ pub fn frame() -> bool {
     clock::anchor();
     render::fcache::next_frame();
     flash::bitmapdata::next_frame();
+    render::work::next_frame();
     flash::input::process();
     flash::display::run_frame();
     remaster::tick();
@@ -557,6 +559,7 @@ fn disasm(abc_bytes: &[u8], pattern: &str) -> Result<(), String> {
 }
 
 fn main() {
+    render::work::share_heaps();
     gpu::prefer_discrete();
     clock::anchor();
     let opts = match launch::parse_args() {

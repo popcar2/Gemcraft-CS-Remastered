@@ -71,10 +71,12 @@ impl Pool {
     /// of them have finished. `f` usually pulls work items from a shared
     /// counter until none are left.
     pub fn run(&self, f: &(dyn Fn() + Sync)) {
-        if self.workers == 0 {
+        if self.workers == 0 || super::work::in_task() {
             f();
             return;
         }
+        // (pool threads may look at pixels that tasks still write)
+        super::work::flush();
         let Ok(_one) = self.busy.try_lock() else {
             // a job started from inside a job: run it here
             f();
@@ -109,7 +111,7 @@ pub fn pool() -> &'static Pool {
 /// number of threads when `f` writes only to its own indices.
 pub fn par_for(n: usize, piece: usize, f: &(dyn Fn(std::ops::Range<usize>) + Sync)) {
     let piece = piece.max(1);
-    if n <= piece {
+    if n <= piece || super::work::in_task() {
         f(0..n);
         return;
     }
@@ -141,6 +143,30 @@ impl<T> SharedMut<T> {
     pub unsafe fn slice(&self, at: usize, len: usize) -> &mut [T] {
         std::slice::from_raw_parts_mut(self.0.add(at), len)
     }
+}
+
+/// Run `f` on pieces of `v`, `piece` items at a time (the last may be
+/// shorter), on the render pool: it gets where its piece starts and the
+/// piece.
+pub fn par_chunks<T: Send>(v: &mut [T], piece: usize, f: &(dyn Fn(usize, &mut [T]) + Sync)) {
+    let (n, piece) = (v.len(), piece.max(1));
+    let out = SharedMut(v.as_mut_ptr());
+    par_for(n.div_ceil(piece), 1, &|range| {
+        for i in range {
+            let a = i * piece;
+            // SAFETY: par_for gives each piece to one thread, and the pieces
+            // lie in `v`, borrowed until it returns, and do not overlap
+            f(a, unsafe { out.slice(a, piece.min(n - a)) });
+        }
+    });
+}
+
+/// Run `f` on each row of `px` (rows of `w` pixels), `piece` rows at a time.
+pub fn par_rows(px: &mut [u32], w: usize, piece: usize, f: &(dyn Fn(usize, &mut [u32]) + Sync)) {
+    let w = w.max(1);
+    par_chunks(px, w * piece.max(1), &|at, part| {
+        part.chunks_mut(w).enumerate().for_each(|(i, row)| f(at / w + i, row));
+    });
 }
 
 /// A pool of an exact size, for tests and the band-equality check.

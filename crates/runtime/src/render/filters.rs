@@ -158,75 +158,195 @@ impl Filter {
 
 // ------------------------------------------------------------------ blur
 
-/// One box pass along rows or columns of a single channel. Lines are
-/// independent, so they are shared out among the render threads. Each
-/// output is (window sum + frac * the two pixels just outside) / size,
-/// pixels outside the plane counting as 0.
-fn box_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, size: f64, horizontal: bool) {
+use crate::simd::wide;
+
+/// (window sum + frac * the two pixels just outside) / size, rounded down.
+/// Everything is positive, so dropping the fraction rounds down.
+#[inline(always)]
+fn box_value(sum: u32, outer: u32, frac: f32, inv: f32) -> u8 {
+    let v = ((sum as i32 as f32 + frac * outer as i32 as f32) * inv).min(255.0);
+    v as i32 as u8
+}
+
+wide! {
+    /// One row of a box pass down the columns: `sums` holds the window
+    /// sums, `up` and `down` the rows just outside it, `old` its first row.
+    fn box_row(out: &mut [u8], sums: &mut [u32], up: &[u8], down: &[u8], old: &[u8], frac: f32, inv: f32) {
+        let n = out.len();
+        let (sums, up, down, old) = (&mut sums[..n], &up[..n], &down[..n], &old[..n]);
+        for k in 0..n {
+            out[k] = box_value(sums[k], up[k] as u32 + down[k] as u32, frac, inv);
+            sums[k] = sums[k] + down[k] as u32 - old[k] as u32;
+        }
+    }
+
+    fn add_row(sums: &mut [u32], row: &[u8]) {
+        for (s, &v) in sums.iter_mut().zip(row) {
+            *s += v as u32;
+        }
+    }
+
+    /// Rows and columns swapped, in 16 x 16 blocks.
+    fn transpose(src: &[u8], dst: &mut [u8], w: usize, h: usize) {
+        assert!(src.len() >= w * h && dst.len() >= w * h);
+        const B: usize = 16;
+        for y0 in (0..h).step_by(B) {
+            for x0 in (0..w).step_by(B) {
+                if y0 + B <= h && x0 + B <= w {
+                    let mut t = [[0u8; B]; B];
+                    for (j, r) in t.iter_mut().enumerate() {
+                        r.copy_from_slice(&src[(y0 + j) * w + x0..][..B]);
+                    }
+                    // four rounds of interleaving the first half's rows
+                    // with the second's transpose the block
+                    for _ in 0..4 {
+                        let mut n = [[0u8; B]; B];
+                        for j in 0..B / 2 {
+                            let (a, b) = (t[j], t[j + B / 2]);
+                            for k in 0..B / 2 {
+                                n[2 * j][2 * k] = a[k];
+                                n[2 * j][2 * k + 1] = b[k];
+                                n[2 * j + 1][2 * k] = a[B / 2 + k];
+                                n[2 * j + 1][2 * k + 1] = b[B / 2 + k];
+                            }
+                        }
+                        t = n;
+                    }
+                    for (j, r) in t.iter().enumerate() {
+                        dst[(x0 + j) * h + y0..][..B].copy_from_slice(r);
+                    }
+                } else {
+                    for y in y0..(y0 + B).min(h) {
+                        for x in x0..(x0 + B).min(w) {
+                            dst[x * h + y] = src[y * w + x];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn alpha_row(px: &[u32], out: &mut [u8]) {
+        for (o, c) in out.iter_mut().zip(px) {
+            *o = (c >> 24) as u8;
+        }
+    }
+}
+
+/// Pixels one thread takes at a time: the loops above do this many in some
+/// tens of microseconds, about what waking another thread costs.
+const PIECE: usize = 1 << 17;
+
+/// One box pass down the columns of a single channel: walks the rows in
+/// order with a running sum per column. Each output is (window sum + frac *
+/// the two pixels just outside) / size, pixels outside the plane counting
+/// as 0.
+fn box_down(src: &[u8], dst: &mut [u8], w: usize, h: usize, size: f64) {
     let radius = (size - 1.0) / 2.0;
     let ri = radius.floor() as isize;
     let frac = (radius - ri as f64) as f32;
     let inv = 1.0 / size as f32;
     let out = super::pool::SharedMut(dst.as_mut_ptr());
-    let value = |sum: u32, outer: u32| ((sum as f32 + frac * outer as f32) * inv).floor().clamp(0.0, 255.0) as u8;
-    if horizontal {
-        let piece = (65536 / w.max(1)).max(1);
-        super::pool::par_for(h, piece, &|range| {
-            // each line is padded with zeros so the window needs no bounds checks
-            let pad = ri as usize + 1;
-            let mut buf = vec![0u8; w + 2 * pad];
-            for line in range {
-                buf[pad..pad + w].copy_from_slice(&src[line * w..][..w]);
-                // lines write only their own pixels
-                let o = unsafe { out.slice(line * w, w) };
-                let get = |i: isize| buf[(i + pad as isize) as usize] as u32;
-                let mut sum: u32 = (-ri..=ri).map(get).sum();
-                for (i, d) in o.iter_mut().enumerate() {
-                    let i = i as isize;
-                    *d = value(sum, get(i - ri - 1) + get(i + ri + 1));
-                    sum = sum + get(i + ri + 1) - get(i - ri);
-                }
-            }
-        });
-        return;
-    }
-    // down the columns: walk the rows in order with a running sum per
-    // column (reads and writes whole rows, which caches well)
     let zeros = vec![0u8; w];
     let row = |i: isize| if i < 0 || i >= h as isize { &zeros[..] } else { &src[i as usize * w..][..w] };
-    let piece = (65536 / h.max(1)).clamp(64, w.max(64));
+    let piece = (PIECE / h.max(1)).clamp(64, w.max(64));
     super::pool::par_for(w, piece, &|cols| {
         let (c0, n) = (cols.start, cols.len());
         let mut sums = vec![0u32; n];
-        for i in -ri..=ri {
-            for (s, &v) in sums.iter_mut().zip(&row(i)[c0..c0 + n]) {
-                *s += v as u32;
-            }
+        for i in 0..=ri.min(h as isize - 1) {
+            add_row(&mut sums, &row(i)[c0..c0 + n]);
         }
         for i in 0..h as isize {
             let (up, down, old) = (&row(i - ri - 1)[c0..c0 + n], &row(i + ri + 1)[c0..c0 + n], &row(i - ri)[c0..c0 + n]);
             // columns write only their own pixels
             let o = unsafe { out.slice(i as usize * w + c0, n) };
-            for k in 0..n {
-                o[k] = value(sums[k], up[k] as u32 + down[k] as u32);
-                sums[k] = sums[k] + down[k] as u32 - old[k] as u32;
-            }
+            box_row(o, &mut sums, up, down, old, frac, inv);
         }
     });
 }
 
-/// Blur one channel plane in place.
+/// Blur one channel plane in place. (Passes along the rows run down the
+/// columns of the plane turned over: the order of the passes matters, as
+/// each rounds.)
 pub fn blur_plane(p: &mut Vec<u8>, w: usize, h: usize, bx: f64, by: f64, q: u32) {
+    let (bx, by) = (bx.min(255.0), by.min(255.0));
+    if w == 0 || h == 0 || q == 0 || !(bx > 1.0 || by > 1.0) {
+        return;
+    }
     let mut tmp = vec![0u8; p.len()];
+    if bx > 1.0 && !(by > 1.0) {
+        transpose(p, &mut tmp, w, h);
+        for _ in 0..q {
+            box_down(&tmp, p, h, w, bx);
+            std::mem::swap(p, &mut tmp);
+        }
+        transpose(&tmp, p, h, w);
+        return;
+    }
     for _ in 0..q {
-        if bx.min(255.0) > 1.0 {
-            box_pass(p, &mut tmp, w, h, bx.min(255.0), true);
+        if bx > 1.0 {
+            transpose(p, &mut tmp, w, h);
+            box_down(&tmp, p, h, w, bx);
+            transpose(p, &mut tmp, h, w);
             std::mem::swap(p, &mut tmp);
         }
-        if by.min(255.0) > 1.0 {
-            box_pass(p, &mut tmp, w, h, by.min(255.0), false);
-            std::mem::swap(p, &mut tmp);
+        box_down(p, &mut tmp, w, h, by);
+        std::mem::swap(p, &mut tmp);
+    }
+}
+
+/// A blurred alpha plane, held only where it can be other than 0.
+struct Glow {
+    p: Vec<u8>,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+}
+
+impl Glow {
+    /// The alpha of `px` (w x h), blurred.
+    fn new(px: &[u32], w: usize, h: usize, bx: f64, by: f64, q: u32) -> Glow {
+        // rows and columns that hold alpha
+        let (mut x0, mut x1, mut y0, mut y1) = (w, 0, h, 0);
+        for (y, r) in px.chunks_exact(w.max(1)).enumerate().take(h) {
+            let Some(a) = r.iter().position(|c| c >> 24 != 0) else { continue };
+            let b = r.iter().rposition(|c| c >> 24 != 0).unwrap_or(a) + 1;
+            (x0, x1, y0, y1) = (x0.min(a), x1.max(b), y0.min(y), y + 1);
         }
+        if x0 >= x1 {
+            return Glow { p: Vec::new(), x0: 0, y0: 0, w: 0, h: 0 };
+        }
+        // each pass reaches this far
+        let reach = |b: f64| if b.min(255.0) > 1.0 { (((b.min(255.0) - 1.0) / 2.0).floor() as usize + 1) * q as usize } else { 0 };
+        let (rx, ry) = (reach(bx), reach(by));
+        let (x0, y0) = (x0.saturating_sub(rx), y0.saturating_sub(ry));
+        let (gw, gh) = ((x1 + rx).min(w) - x0, (y1 + ry).min(h) - y0);
+        let mut p = vec![0u8; gw * gh];
+        for (y, o) in p.chunks_exact_mut(gw).enumerate() {
+            alpha_row(&px[(y0 + y) * w + x0..][..gw], o);
+        }
+        blur_plane(&mut p, gw, gh, bx, by, q);
+        Glow { p, x0, y0, w: gw, h: gh }
+    }
+
+    /// Row y - oy moved right by ox, into `out` (outside is 0). False if it
+    /// holds nothing.
+    fn row(&self, y: isize, ox: isize, oy: isize, out: &mut [u8]) -> bool {
+        let gy = y - oy - self.y0 as isize;
+        if gy < 0 || gy >= self.h as isize {
+            out.fill(0);
+            return false;
+        }
+        let src = &self.p[gy as usize * self.w..][..self.w];
+        // out[x] = src[x - at]
+        let at = self.x0 as isize + ox;
+        let a = at.clamp(0, out.len() as isize);
+        let b = (at + self.w as isize).clamp(a, out.len() as isize);
+        out[..a as usize].fill(0);
+        out[b as usize..].fill(0);
+        out[a as usize..b as usize].copy_from_slice(&src[(a - at) as usize..(b - at) as usize]);
+        a < b
     }
 }
 
@@ -241,31 +361,18 @@ fn planes(px: &[u32]) -> [Vec<u8>; 4] {
     out
 }
 
-fn alpha_plane(px: &[u32]) -> Vec<u8> {
-    px.iter().map(|c| (c >> 24) as u8).collect()
-}
-
-/// Sample a plane at an integer offset (outside is 0).
-#[inline]
-fn at(p: &[u8], w: usize, h: usize, x: isize, y: isize) -> f32 {
-    if x < 0 || y < 0 || x >= w as isize || y >= h as isize {
-        0.0
-    } else {
-        p[y as usize * w + x as usize] as f32 / 255.0
-    }
-}
-
-#[inline]
+#[inline(always)]
 fn pack(c: [f32; 4]) -> u32 {
-    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let q = |v: f32| (v.max(0.0).min(1.0) * 255.0 + 0.5) as i32 as u32;
     let a = q(c[3]);
     let ch = |v: f32| q(v).min(a);
     (a << 24) | (ch(c[0]) << 16) | (ch(c[1]) << 8) | ch(c[2])
 }
 
-#[inline]
+#[inline(always)]
 fn unpack(c: u32) -> [f32; 4] {
-    [((c >> 16) & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, (c & 0xFF) as f32 / 255.0, (c >> 24) as f32 / 255.0]
+    let f = |v: u32| v as i32 as f32 / 255.0;
+    [f((c >> 16) & 0xFF), f((c >> 8) & 0xFF), f(c & 0xFF), f(c >> 24)]
 }
 
 /// Premultiplied normalized color of a straight ARGB value.
@@ -273,6 +380,155 @@ fn pcolor(c: u32) -> [f32; 4] {
     let a = (c >> 24) as f32 / 255.0;
     let s = |v: u32| ((c >> v) & 0xFF) as f32 / 255.0;
     [s(16), s(8), s(0), a]
+}
+
+thread_local! {
+    /// rows of blurred alpha
+    static BLUR: std::cell::RefCell<(Vec<u8>, Vec<u8>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+/// Run `f` on each row of a layer, large ones on the render pool.
+fn rows(px: &mut [u32], w: usize, h: usize, f: &(dyn Fn(usize, &mut [u32]) + Sync)) {
+    super::pool::par_rows(&mut px[..w * h], w, PIECE / 4 / w.max(1), f);
+}
+
+#[inline(always)]
+fn unit(v: f32) -> f32 {
+    v.max(0.0).min(1.0)
+}
+
+#[inline(always)]
+fn shadow_px(p: u32, blur: u8, col: [f32; 4], ca: f32, st: f32, inner: bool, knockout: bool, composite: bool) -> u32 {
+    let dest = unpack(p);
+    let b = blur as i32 as f32 / 255.0;
+    let mut out = [0f32; 4];
+    if inner {
+        let al = ca * unit((1.0 - b) * st);
+        for k in 0..4 {
+            out[k] = if knockout || !composite { col[k] * al * dest[3] } else { col[k] * al * dest[3] + dest[k] * (1.0 - al) };
+        }
+    } else {
+        let al = ca * unit(b * st);
+        for k in 0..4 {
+            out[k] = if knockout {
+                col[k] * al * (1.0 - dest[3])
+            } else if composite {
+                col[k] * al * (1.0 - dest[3]) + dest[k]
+            } else {
+                col[k] * al
+            };
+        }
+    }
+    pack(out)
+}
+
+/// The colors of a bevel: light and shade, their alphas and the strength.
+struct BevelColors {
+    hc: [f32; 4],
+    sc: [f32; 4],
+    ha: f32,
+    sa: f32,
+    st: f32,
+}
+
+#[inline(always)]
+fn bevel_px(p: u32, left: u8, right: u8, c: &BevelColors, innr: bool, outer: bool, knockout: bool) -> u32 {
+    let f = |v: u8| v as i32 as f32 / 255.0;
+    let (left, right) = (f(left), f(right));
+    let hl = unit((left - right) * c.st);
+    let sd = unit((right - left) * c.st);
+    let dest = unpack(p);
+    let mut glow = [0f32; 4];
+    for k in 0..3 {
+        glow[k] = c.hc[k] * c.ha * hl + c.sc[k] * c.sa * sd;
+    }
+    glow[3] = c.ha * hl + c.sa * sd;
+    let mut out = [0f32; 4];
+    for k in 0..4 {
+        out[k] = if innr && outer {
+            if knockout {
+                glow[k]
+            } else {
+                dest[k] - dest[k] * glow[3] + glow[k]
+            }
+        } else if innr {
+            if knockout {
+                glow[k] * dest[3]
+            } else {
+                glow[k] * dest[3] + dest[k] * (1.0 - glow[3])
+            }
+        } else if knockout {
+            glow[k] - glow[k] * dest[3]
+        } else {
+            dest[k] + glow[k] - glow[k] * dest[3]
+        };
+    }
+    // no light and no shade: the pixel stays as it is; an inner bevel only
+    // shows over the pixel itself
+    let keep = !knockout && ((hl == 0.0 && sd == 0.0) || (innr && !outer && p == 0));
+    let v = pack(out);
+    if keep { p } else { v }
+}
+
+wide! {
+    fn shadow_under(px: &mut [u32], blur: &[u8], col: [f32; 4], ca: f32, st: f32) {
+        for (p, &b) in px.iter_mut().zip(blur) {
+            let v = shadow_px(*p, b, col, ca, st, false, false, true);
+            // no shadow here, or an opaque pixel hides it
+            *p = if (b == 0) | (*p >> 24 == 255) { *p } else { v };
+        }
+    }
+
+    fn shadow_inner(px: &mut [u32], blur: &[u8], col: [f32; 4], ca: f32, st: f32) {
+        for (p, &b) in px.iter_mut().zip(blur) {
+            *p = shadow_px(*p, b, col, ca, st, true, false, true);
+        }
+    }
+
+    fn shadow_other(px: &mut [u32], blur: &[u8], col: [f32; 4], ca: f32, st: f32, inner: bool, knockout: bool, composite: bool) {
+        for (p, &b) in px.iter_mut().zip(blur) {
+            *p = shadow_px(*p, b, col, ca, st, inner, knockout, composite);
+        }
+    }
+
+    fn bevel_inner(px: &mut [u32], left: &[u8], right: &[u8], c: &BevelColors) {
+        for ((p, &l), &r) in px.iter_mut().zip(left).zip(right) {
+            *p = bevel_px(*p, l, r, c, true, false, false);
+        }
+    }
+
+    fn bevel_other(px: &mut [u32], left: &[u8], right: &[u8], c: &BevelColors, innr: bool, outer: bool, knockout: bool) {
+        for ((p, &l), &r) in px.iter_mut().zip(left).zip(right) {
+            *p = bevel_px(*p, l, r, c, innr, outer, knockout);
+        }
+    }
+
+    /// A color matrix on opaque pixels.
+    fn matrix_opaque(px: &mut [u32], m: &[f32; 20]) {
+        for p in px {
+            let f = |s: u32| ((*p >> s) & 0xFF) as i32 as f32;
+            let v = [f(16), f(8), f(0), 255.0f32];
+            let row = |r: usize| {
+                let o = m[r * 5] * v[0] + m[r * 5 + 1] * v[1] + m[r * 5 + 2] * v[2] + m[r * 5 + 3] * v[3] + m[r * 5 + 4];
+                (o.max(0.0).min(255.0) + 0.5) as i32 as u32
+            };
+            let (r, g, b, a) = (row(0), row(1), row(2), row(3));
+            // (v * 255 + 127) / 255 = v: opaque results need no exception
+            let k = |v: u32| {
+                let x = v * a + 127;
+                (x + 1 + (x >> 8)) >> 8
+            };
+            *p = (a << 24) | (k(r) << 16) | (k(g) << 8) | k(b);
+        }
+    }
+
+    fn all_clear(px: &[u32]) -> bool {
+        px.iter().fold(0, |a, &p| a | p) == 0
+    }
+
+    fn all_opaque(px: &[u32]) -> bool {
+        px.iter().fold(u32::MAX, |a, &p| a & p) >> 24 == 255
+    }
 }
 
 /// Apply a filter to a premultiplied layer, in place. The layer must already
@@ -287,11 +543,8 @@ pub fn apply(f: &Filter, px: &mut [u32], w: usize, h: usize) {
             for pl in p.iter_mut() {
                 blur_plane(pl, w, h, bx, by, q);
             }
-            let out = super::pool::SharedMut(px.as_mut_ptr());
-            super::pool::par_for(px.len(), 1 << 15, &|range| {
-                // chunks are disjoint
-                let px = unsafe { out.slice(range.start, range.len()) };
-                for (c, i) in px.iter_mut().zip(range) {
+            super::pool::par_chunks(px, 1 << 15, &|at, px| {
+                for (c, i) in px.iter_mut().zip(at..) {
                     let a = p[0][i] as u32;
                     let ch = |v: u8| (v as u32).min(a);
                     *c = (a << 24) | (ch(p[1][i]) << 16) | (ch(p[2][i]) << 8) | ch(p[3][i]);
@@ -299,137 +552,84 @@ pub fn apply(f: &Filter, px: &mut [u32], w: usize, h: usize) {
             });
         }
         Filter::Shadow { color, bx, by, strength, q, inner, knockout, composite, dx, dy } => {
-            let mut a = alpha_plane(px);
-            blur_plane(&mut a, w, h, bx, by, q);
+            let g = Glow::new(px, w, h, bx, by, q);
             let (ox, oy) = (dx.round() as isize, dy.round() as isize);
             let col = pcolor(color | 0xFF00_0000);
             let ca = (color >> 24) as f32 / 255.0;
             let st = strength as f32;
-            let out_px = super::pool::SharedMut(px.as_mut_ptr());
-            super::pool::par_for(h, (16384 / w.max(1)).max(1), &|rows| {
-            // rows are disjoint
-            let px = unsafe { out_px.slice(rows.start * w, rows.len() * w) };
-            for y in rows.clone() {
-                for x in 0..w {
-                    let i = (y - rows.start) * w + x;
-                    let blur = at(&a, w, h, x as isize - ox, y as isize - oy);
-                    // an outer shadow drawn under the pixel: none here, or
-                    // an opaque pixel hides it (pack(unpack(p)) == p)
-                    if !inner && composite && !knockout && (blur == 0.0 || px[i] >> 24 == 255) {
-                        continue;
-                    }
-                    let dest = unpack(px[i]);
-                    let mut out = [0f32; 4];
-                    if inner {
-                        let al = ca * ((1.0 - blur) * st).clamp(0.0, 1.0);
-                        for k in 0..4 {
-                            out[k] = if knockout || !composite {
-                                col[k] * al * dest[3]
-                            } else {
-                                col[k] * al * dest[3] + dest[k] * (1.0 - al)
-                            };
+            // an outer shadow drawn under the pixels: nothing where there
+            // is no shadow
+            let under = !inner && composite && !knockout;
+            rows(px, w, h, &|y, px| {
+                BLUR.with_borrow_mut(|(a, _)| {
+                    a.resize(w, 0);
+                    let any = g.row(y as isize, ox, oy, a);
+                    if under {
+                        if any {
+                            shadow_under(px, a, col, ca, st);
                         }
+                    } else if inner && composite && !knockout {
+                        shadow_inner(px, a, col, ca, st);
                     } else {
-                        let al = ca * (blur * st).clamp(0.0, 1.0);
-                        for k in 0..4 {
-                            out[k] = if knockout {
-                                col[k] * al * (1.0 - dest[3])
-                            } else if composite {
-                                col[k] * al * (1.0 - dest[3]) + dest[k]
-                            } else {
-                                col[k] * al
-                            };
-                        }
+                        shadow_other(px, a, col, ca, st, inner, knockout, composite);
                     }
-                    px[i] = pack(out);
-                }
-            }
+                });
             });
         }
         Filter::Bevel { hi, sh, bx, by, strength, q, kind, knockout, dx, dy } => {
-            let mut a = alpha_plane(px);
-            blur_plane(&mut a, w, h, bx, by, q);
+            let g = Glow::new(px, w, h, bx, by, q);
             let (ox, oy) = (dx.round() as isize, dy.round() as isize);
             let (hc, sc) = (pcolor(hi), pcolor(sh));
             let (ha, sa) = ((hi >> 24) as f32 / 255.0, (sh >> 24) as f32 / 255.0);
             let st = strength as f32;
+            let c = BevelColors { hc, sc, ha, sa, st };
             let outer = kind == 0 || kind == 2;
             let innr = kind == 1 || kind == 2;
-            let out_px = super::pool::SharedMut(px.as_mut_ptr());
-            super::pool::par_for(h, (16384 / w.max(1)).max(1), &|rows| {
-            // rows are disjoint
-            let px = unsafe { out_px.slice(rows.start * w, rows.len() * w) };
-            for y in rows.clone() {
-                for x in 0..w {
-                    let i = (y - rows.start) * w + x;
-                    // an inner bevel only shows over the pixel itself
-                    if innr && !outer && !knockout && px[i] == 0 {
-                        continue;
+            rows(px, w, h, &|y, px| {
+                BLUR.with_borrow_mut(|(l, r)| {
+                    l.resize(w, 0);
+                    r.resize(w, 0);
+                    let any = g.row(y as isize, ox, oy, l) | g.row(y as isize, -ox, -oy, r);
+                    if !any && !knockout {
+                        return;
                     }
-                    let (xi, yi) = (x as isize, y as isize);
-                    let left = at(&a, w, h, xi - ox, yi - oy);
-                    let right = at(&a, w, h, xi + ox, yi + oy);
-                    let hl = ((left - right) * st).clamp(0.0, 1.0);
-                    let sd = ((right - left) * st).clamp(0.0, 1.0);
-                    // no light and no shade: the pixel stays as it is
-                    if hl == 0.0 && sd == 0.0 && !knockout {
-                        continue;
+                    if innr && !outer && !knockout {
+                        bevel_inner(px, l, r, &c);
+                    } else {
+                        bevel_other(px, l, r, &c, innr, outer, knockout);
                     }
-                    let dest = unpack(px[i]);
-                    let mut glow = [0f32; 4];
-                    for k in 0..3 {
-                        glow[k] = hc[k] * ha * hl + sc[k] * sa * sd;
-                    }
-                    glow[3] = ha * hl + sa * sd;
-                    let mut out = [0f32; 4];
-                    for k in 0..4 {
-                        out[k] = if innr && outer {
-                            if knockout {
-                                glow[k]
-                            } else {
-                                dest[k] - dest[k] * glow[3] + glow[k]
-                            }
-                        } else if innr {
-                            if knockout {
-                                glow[k] * dest[3]
-                            } else {
-                                glow[k] * dest[3] + dest[k] * (1.0 - glow[3])
-                            }
-                        } else if knockout {
-                            glow[k] - glow[k] * dest[3]
-                        } else {
-                            dest[k] + glow[k] - glow[k] * dest[3]
-                        };
-                    }
-                    px[i] = pack(out);
-                }
-            }
+                });
             });
         }
         Filter::Matrix(m) => {
-            let n = px.len();
-            let out = super::pool::SharedMut(px.as_mut_ptr());
             // only alpha scaled (or nothing at all): color channels pass
             // through exactly, so a table gives the same result
             let ident_rgb = (0..3).all(|r| (0..5).all(|c| m[r * 5 + c] == if r == c { 1.0 } else { 0.0 }));
             if ident_rgb && m[15] == 0.0 && m[16] == 0.0 && m[17] == 0.0 {
                 let table: [u32; 256] = std::array::from_fn(|a| (((m[18] * a as f32 + m[19]).clamp(0.0, 255.0) + 0.5) as u32).min(255));
-                super::pool::par_for(n, 1 << 16, &|range| {
-                    // chunks are disjoint
-                    let px = unsafe { out.slice(range.start, range.len()) };
-                    for c in px.iter_mut() {
-                        let u = unmul(*c);
-                        *c = premul((table[(u >> 24) as usize] << 24) | (u & 0xFF_FFFF));
+                super::pool::par_chunks(px, 1 << 16, &|_, px| {
+                    for part in px.chunks_mut(256) {
+                        // what the table keeps stays as it is
+                        if table[255] == 255 && all_opaque(part) || table[0] == 0 && all_clear(part) {
+                            continue;
+                        }
+                        for c in part.iter_mut() {
+                            let u = unmul(*c);
+                            *c = premul((table[(u >> 24) as usize] << 24) | (u & 0xFF_FFFF));
+                        }
                     }
                 });
                 return;
             }
-            super::pool::par_for(n, 1 << 16, &|range| {
-                // chunks are disjoint
-                let px = unsafe { out.slice(range.start, range.len()) };
+            super::pool::par_chunks(px, 1 << 16, &|_, px| {
                 // neighbouring pixels are often equal
                 let (mut last_in, mut last_out) = (!px.first().copied().unwrap_or(0), 0);
-                for c in px.iter_mut() {
+                for part in px.chunks_mut(256) {
+                if all_opaque(part) {
+                    matrix_opaque(part, &m);
+                    continue;
+                }
+                for c in part.iter_mut() {
                     if *c == last_in {
                         *c = last_out;
                         continue;
@@ -444,6 +644,7 @@ pub fn apply(f: &Filter, px: &mut [u32], w: usize, h: usize) {
                     let (r, g, b, a) = (row(0).min(255), row(1).min(255), row(2).min(255), row(3).min(255));
                     *c = premul((a << 24) | (r << 16) | (g << 8) | b);
                     last_out = *c;
+                }
                 }
             });
         }
@@ -520,11 +721,96 @@ mod tests {
             for size in [1.5, 2.0, 3.0, 4.7, 9.0, 20.3, 255.0] {
                 for horizontal in [true, false] {
                     let (mut a, mut b) = (vec![0u8; w * h], vec![0u8; w * h]);
-                    box_pass(&src, &mut a, w, h, size, horizontal);
+                    if horizontal {
+                        let (mut t, mut u) = (vec![0u8; w * h], vec![0u8; w * h]);
+                        transpose(&src, &mut t, w, h);
+                        box_down(&t, &mut u, h, w, size);
+                        transpose(&u, &mut a, h, w);
+                    } else {
+                        box_down(&src, &mut a, w, h, size);
+                    }
                     box_pass_ref(&src, &mut b, w, h, size, horizontal);
                     assert_eq!(a, b, "{w}x{h} size {size} horizontal {horizontal}");
                 }
             }
+        }
+    }
+
+    /// Filters on whole layers against the plain per-pixel definition.
+    #[test]
+    fn shadows_and_bevels_match_reference() {
+        let mut seed = 99u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 8) ^ (seed << 16)
+        };
+        let blurred = |px: &[u32], w: usize, h: usize, b: f64, q: u32| {
+            let mut p: Vec<u8> = px.iter().map(|c| (c >> 24) as u8).collect();
+            let mut t = p.clone();
+            for _ in 0..q {
+                for horizontal in [true, false] {
+                    if b > 1.0 {
+                        box_pass_ref(&p, &mut t, w, h, b, horizontal);
+                        std::mem::swap(&mut p, &mut t);
+                    }
+                }
+            }
+            p
+        };
+        let at = |p: &[u8], w: usize, h: usize, x: isize, y: isize| if x < 0 || y < 0 || x >= w as isize || y >= h as isize { 0 } else { p[y as usize * w + x as usize] };
+        for &(w, h) in &[(40usize, 33usize), (97, 21), (64, 64)] {
+            let mut px = vec![0u32; w * h];
+            for y in h / 4..h / 2 {
+                for x in w / 3..w - 5 {
+                    px[y * w + x] = premul(if x % 3 == 0 { next() } else { next() | 0xFF00_0000 });
+                }
+            }
+            for (b, q) in [(1.0, 1), (3.5, 1), (6.0, 2), (19.0, 3)] {
+                let p = blurred(&px, w, h, b, q);
+                for flags in 0..8 {
+                    let (inner, knockout, composite) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+                    let f = Filter::Shadow { color: 0x9A20_4080, bx: b, by: b, strength: 1.7, q, inner, knockout, composite, dx: 3.2, dy: -4.0 };
+                    let mut a = px.clone();
+                    apply(&f, &mut a, w, h);
+                    for y in 0..h {
+                        for x in 0..w {
+                            let bl = at(&p, w, h, x as isize - 3, y as isize + 4);
+                            let c = px[y * w + x];
+                            let want = if !inner && composite && !knockout && (bl == 0 || c >> 24 == 255) { c } else { shadow_px(c, bl, pcolor(0xFF20_4080), 0x9A as f32 / 255.0, 1.7, inner, knockout, composite) };
+                            assert_eq!(a[y * w + x], want, "shadow {flags} {b} at {x},{y}");
+                        }
+                    }
+                }
+                for (kind, knockout) in [(0u8, false), (1, false), (2, false), (1, true)] {
+                    let (hi, sh) = (0xC0FF_EEDDu32, 0x8001_0203u32);
+                    let f = Filter::Bevel { hi, sh, bx: b, by: b, strength: 1.2, q, kind, knockout, dx: 2.0, dy: 1.0 };
+                    let mut a = px.clone();
+                    apply(&f, &mut a, w, h);
+                    let c = BevelColors { hc: pcolor(hi), sc: pcolor(sh), ha: 192.0 / 255.0, sa: 128.0 / 255.0, st: 1.2 };
+                    for y in 0..h {
+                        for x in 0..w {
+                            let (l, r) = (at(&p, w, h, x as isize - 2, y as isize - 1), at(&p, w, h, x as isize + 2, y as isize + 1));
+                            let want = bevel_px(px[y * w + x], l, r, &c, kind >= 1, kind != 1, knockout);
+                            assert_eq!(a[y * w + x], want, "bevel {kind} {b} at {x},{y}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_color_matrix_matches_general_path() {
+        let m: [f32; 20] = [0.8, 0.2, -0.1, 0.0, 30.0, 0.1, 0.9, 0.04, 0.01, -20.0, 0.3, 0.3, 0.7, 0.0, 5.0, 0.0, 0.1, 0.0, 0.9, 3.0];
+        let px: Vec<u32> = (0..70_000u32).map(|i| i.wrapping_mul(2_654_435_761) | 0xFF00_0000).collect();
+        let mut fast = px.clone();
+        apply(&Filter::Matrix(m), &mut fast, px.len(), 1);
+        for (i, part) in px.chunks(255).enumerate() {
+            // a pixel that is not opaque in each part forces the other path
+            let mut slow = part.to_vec();
+            slow.push(0x8010_2030);
+            apply(&Filter::Matrix(m), &mut slow, part.len() + 1, 1);
+            assert_eq!(slow[..part.len()], fast[i * 255..][..part.len()]);
         }
     }
 

@@ -19,13 +19,14 @@ use super::*;
 use crate::native_any;
 use crate::render::filters::Filter;
 use crate::render::raster::IRect;
+use crate::render::work::{self, Band, Input, Plane, Source};
 use crate::swfdata::{lib, BitmapSrc, Char};
 
 pub struct BmpData {
     pub w: u32,
     pub h: u32,
     pub transparent: bool,
-    px: Vec<u32>,
+    px: Plane,
     /// library bitmap not decoded yet
     pending: Option<u16>,
     pub disposed: bool,
@@ -61,6 +62,9 @@ pub struct BmpData {
     /// logical rectangles changed since (see `changed` and `take_changes`)
     sent_ver: u64,
     changes: Vec<[i32; 4]>,
+    /// the version it was made with: until it changes, every pixel is the
+    /// same
+    born: u64,
 }
 
 /// Most changed rectangles remembered between two sends to the GPU; more
@@ -136,7 +140,7 @@ fn overlaps(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
 impl BmpData {
     /// Pixels held: (logical, copy).
     pub fn memory(&self) -> (usize, usize) {
-        (self.px.len(), self.hi.as_ref().map_or(0, |h| h.px.len()))
+        (self.px.size(), self.hi.as_ref().map_or(0, |h| h.px.size()))
     }
 
     /// The part (x0, y0, x1, y1) was written over.
@@ -213,11 +217,22 @@ pub struct SpriteLog {
 thread_local! {
     /// counts game frames (next_frame)
     static FRAME: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// draw and applyFilter calls of this game frame
+    static MADE: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// A game frame begins.
 pub fn next_frame() {
     FRAME.with(|f| f.set(f.get() + 1));
+    MADE.with(|m| m.set((0, 0)));
+}
+
+/// Did the game spend this frame making pictures, as it does while it
+/// loads? (A step of its loading makes 32 drawings or more and filters
+/// some; a frame of play at most half as many, rarely with a filter.)
+pub fn made_pictures() -> bool {
+    let (draws, filters) = MADE.with(|m| m.get());
+    draws >= 32 && filters >= 1
 }
 
 /// Game frames a log may grow for. Logs are for bitmaps the game clears and
@@ -246,6 +261,9 @@ fn fill_px(b: &mut BmpData, x0: i32, y0: i32, x1: i32, y1: i32, c: u32) {
     if b.waits() || x0 >= x1 || y0 >= y1 {
         return;
     }
+    if fill_async(b, x0, y0, x1, y1, c) {
+        return;
+    }
     if b.hi.is_some() {
         hi_queue(b, false, None, HiOp::Fill { i0: x0, j0: y0, i1: x1, j1: y1, c });
     } else {
@@ -264,6 +282,84 @@ fn fill_px(b: &mut BmpData, x0: i32, y0: i32, x1: i32, y1: i32, c: u32) {
             hi_queue(b, true, None, HiOp::Fill { i0, j0, i1, j1, c });
         }
     }
+}
+
+/// What `sample_run` found for a copy: where the pixels go and the source
+/// columns and rows they come from.
+struct CopyRows {
+    ci: i32,
+    rj: i32,
+    cols: Vec<u32>,
+    rows: Vec<u32>,
+    /// the columns are side by side
+    run: bool,
+    blend: bool,
+    transparent: bool,
+}
+
+impl CopyRows {
+    /// HiOp::Copy's work as a row operation.
+    fn draw(&self, to: &mut Band, from: &Source) {
+        let w = self.cols.len() as i32;
+        for j in self.rj.max(to.y0)..(self.rj + self.rows.len() as i32).min(to.y1) {
+            let srow = from.row(self.rows[(j - self.rj) as usize] as i32);
+            let d = to.row(j, self.ci, self.ci + w);
+            if self.run {
+                put_row(d, srow[self.cols[0] as usize..][..w as usize].iter().copied(), self.blend, self.transparent);
+            } else {
+                put_row(d, self.cols.iter().map(|&c| srow[c as usize]), self.blend, self.transparent);
+            }
+        }
+    }
+}
+
+/// The same pixels again (made by a task if tasks are at work on them).
+fn copy_plane(src: &mut Plane, size: (u32, u32)) -> Plane {
+    if !src.busy() {
+        return src.to_vec().into();
+    }
+    let mut p = Plane::from(vec![0u32; src.size()]);
+    let op = |to: &mut Band, from: &[Source]| (to.y0..to.y1).for_each(|y| to.row(y, 0, to.w).copy_from_slice(from[0].row(y)));
+    work::rows(&mut p, size, &mut [(src, size)], (size.0 * size.1) as usize, false, Box::new(op));
+    p
+}
+
+/// fill_px for a bitmap with tasks at work on it: the fill joins them, or
+/// starts on new pixels when it covers everything.
+fn fill_async(b: &mut BmpData, x0: i32, y0: i32, x1: i32, y1: i32, c: u32) -> bool {
+    let busy_hi = b.hi.as_deref_mut().is_some_and(|h| h.px.busy());
+    if !busy_hi && !b.px.busy() {
+        return false;
+    }
+    flush_hi();
+    b.decode();
+    let (w, h) = (b.w, b.h);
+    let fill = |p: &mut Plane, (w, h): (u32, u32), (i0, j0, i1, j1): (i32, i32, i32, i32), urgent: bool| {
+        if i0 >= i1 || j0 >= j1 {
+            return;
+        }
+        if (i0, j0, i1, j1) == (0, 0, w as i32, h as i32) {
+            p.renew();
+        }
+        let op = move |to: &mut Band, _: &[Source]| (j0.max(to.y0)..j1.min(to.y1)).for_each(|j| to.row(j, i0, i1).fill(c));
+        work::rows(p, (w, h), &mut [], (i1 - i0) as usize * (j1 - j0) as usize, urgent, Box::new(op));
+    };
+    b.clear_lo = None;
+    if b.px.busy() {
+        fill(&mut b.px, (w, h), (x0, y0, x1, y1), true);
+    } else {
+        let px = &mut b.px[..];
+        for py in y0..y1 {
+            let row = (py as u32 * w) as usize;
+            px[row + x0 as usize..row + x1 as usize].fill(c);
+        }
+    }
+    if let Some(hi) = b.hi.as_deref_mut() {
+        hi.clear = None;
+        let r = hi.rect(x0, y0, x1, y1);
+        fill(&mut hi.px, (hi.w, hi.h), r, false);
+    }
+    true
 }
 
 /// GCCS_LAZY_VERIFY: bitmaps whose pixels could wait are kept up to date
@@ -289,7 +385,7 @@ pub struct Hi {
     /// copy pixels per logical pixel, across and down
     pub sx: f64,
     pub sy: f64,
-    pub px: Vec<u32>,
+    pub px: Plane,
     /// tiles (CLEAR_TILE pixels square) known to hold only 0, so clearing
     /// them again can be skipped; None: nothing known. Only fillRect and
     /// copyPixels keep it; every other change forgets it (touch*).
@@ -595,14 +691,14 @@ static HI_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 
 impl Drop for Hi {
     fn drop(&mut self) {
-        HI_BYTES.fetch_sub(self.px.len() * 4, std::sync::atomic::Ordering::Relaxed);
+        HI_BYTES.fetch_sub(self.px.size() * 4, std::sync::atomic::Ordering::Relaxed);
         HI_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 impl Hi {
     fn new(w: u32, h: u32, sx: f64, sy: f64, px: Vec<u32>) -> Hi {
-        Hi { w, h, sx, sy, px, clear: None }
+        Hi { w, h, sx, sy, px: px.into(), clear: None }
     }
 
     fn tiles_across(&self) -> usize {
@@ -695,7 +791,8 @@ impl NativeData for BmpData {
 impl BmpData {
     pub fn new(w: u32, h: u32, transparent: bool, fill: u32) -> BmpData {
         let c = premul(if transparent { fill } else { fill | 0xFF00_0000 });
-        BmpData { w, h, transparent, px: vec![c; (w * h) as usize], pending: None, disposed: false, locked: false, version: crate::render::next_version(), hi: None, content: None, content_ver: 0, clear_lo: None, log: None, lazy: false, in_lazy: false, feeds_gen: 0, turns: Turns::default(), sent_ver: 0, changes: Vec::new() }
+        let version = crate::render::next_version();
+        BmpData { w, h, transparent, px: vec![c; (w * h) as usize].into(), pending: None, disposed: false, locked: false, version, born: version, hi: None, content: None, content_ver: 0, clear_lo: None, log: None, lazy: false, in_lazy: false, feeds_gen: 0, turns: Turns::default(), sent_ver: 0, changes: Vec::new() }
     }
 
     /// Before an operation that would go in the log: when the log is at
@@ -752,10 +849,15 @@ impl BmpData {
 
     /// The pixels, decoding a library bitmap on first access.
     pub fn pixels(&mut self) -> &mut Vec<u32> {
-        if let Some(id) = self.pending.take() {
-            self.px = decode_symbol(id, self.w, self.h);
-        }
+        self.decode();
         &mut self.px
+    }
+
+    /// Decode a library bitmap not decoded yet.
+    pub fn decode(&mut self) {
+        if let Some(id) = self.pending.take() {
+            self.px = decode_symbol(id, self.w, self.h).into();
+        }
     }
 
     /// The pixels as a slice (decoded first if needed).
@@ -914,6 +1016,34 @@ impl BmpData {
         let Some(hi) = self.hi.as_deref_mut() else { return };
         let (i0, j0, i1, j1) = hi.rect(x0.max(0), y0.max(0), x1.min(self.w as i32), y1.min(self.h as i32));
         hi.dirty(i0, j0, i1, j1);
+        if i0 >= i1 || j0 >= j1 {
+            return;
+        }
+        if work::enabled() && (hi.px.busy() || self.px.busy()) {
+            if (i0, j0, i1, j1) == (0, 0, hi.w as i32, hi.h as i32) {
+                hi.px.renew();
+            }
+            let xs: Vec<u32> = (i0..i1).map(|i| Hi::logical(i, hi.sx).clamp(0, self.w as i32 - 1) as u32).collect();
+            let (sy, lh) = (hi.sy, self.h as i32);
+            // a few pixels nobody writes are copied now, so that the game
+            // need not wait for this before it changes them again
+            let (l0, l1) = (Hi::logical(j0, hi.sy).clamp(0, lh - 1), Hi::logical(j1 - 1, hi.sy).clamp(0, lh - 1) + 1);
+            let copy = !self.px.busy_writing() && (l1 - l0) as usize * lw <= 1 << 16;
+            let kept: Vec<u32> = if copy { self.px[l0 as usize * lw..l1 as usize * lw].to_vec() } else { Vec::new() };
+            let op = move |to: &mut Band, from: &[Source]| {
+                for j in j0.max(to.y0)..j1.min(to.y1) {
+                    let ly = Hi::logical(j, sy).clamp(0, lh - 1);
+                    let s = if copy { &kept[(ly - l0) as usize * lw..][..lw] } else { from[0].row(ly) };
+                    for (d, &x) in to.row(j, i0, i1).iter_mut().zip(&xs) {
+                        *d = s[x as usize];
+                    }
+                }
+            };
+            let cost = ((i1 - i0) * (j1 - j0)) as usize;
+            let reads: &mut [Input] = if copy { &mut [] } else { &mut [(&mut self.px, (self.w, self.h))] };
+            work::rows(&mut hi.px, (hi.w, hi.h), reads, cost, false, Box::new(op));
+            return;
+        }
         let xs: Vec<usize> = (i0..i1).map(|i| (Hi::logical(i, hi.sx).clamp(0, self.w as i32 - 1)) as usize).collect();
         for j in j0..j1 {
             let ly = Hi::logical(j, hi.sy).clamp(0, self.h as i32 - 1) as usize;
@@ -953,16 +1083,31 @@ impl BmpData {
         }
         HI_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         HI_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.pixels();
-        self.hi = Some(Box::new(Hi::new(w, h, w as f64 / self.w as f64, h as f64 / self.h as f64, vec![0; n as usize])));
+        self.decode();
+        // a bitmap as it was made, all one color, needs no reading
+        let blank = (self.version == self.born && !self.lazy && !self.px.busy_writing()).then(|| self.px[0]);
+        self.hi = Some(Box::new(Hi::new(w, h, w as f64 / self.w as f64, h as f64 / self.h as f64, vec![blank.unwrap_or(0); n as usize])));
+        if blank.is_some() {
+            return true;
+        }
         self.resync(0, 0, self.w as i32, self.h as i32);
         true
+    }
+
+    /// `sampler` for finding columns and rows only (it holds no pixels, so
+    /// nothing is waited for).
+    fn columns(&self) -> Sampler<'static> {
+        let (lw, lh) = (self.w as i32, self.h as i32);
+        match self.hi.as_deref() {
+            Some(hi) => Sampler { px: &[], w: hi.w, h: hi.h, sx: hi.sx, sy: hi.sy, lw, lh },
+            None => Sampler { px: &[], w: self.w, h: self.h, sx: 1.0, sy: 1.0, lw, lh },
+        }
     }
 
     /// Reads this bitmap at logical positions (from its copy if any).
     pub fn sampler(&mut self) -> Sampler<'_> {
         let (lw, lh) = (self.w as i32, self.h as i32);
-        self.pixels();
+        self.decode();
         match self.hi.as_deref() {
             Some(hi) => Sampler { px: &hi.px, w: hi.w, h: hi.h, sx: hi.sx, sy: hi.sy, lw, lh },
             None => Sampler { px: &self.px, w: self.w, h: self.h, sx: 1.0, sy: 1.0, lw, lh },
@@ -975,7 +1120,8 @@ impl BmpData {
             return None;
         }
         let w = self.w;
-        Some(self.pixels()[(y as u32 * w + x as u32) as usize])
+        self.decode();
+        Some(self.px[(y as u32 * w + x as u32) as usize])
     }
 
     #[inline]
@@ -1184,6 +1330,8 @@ pub fn bmp(v: Val) -> RF<&'static mut BmpData> {
 
 /// bmp() for reading only.
 fn bmp_r(v: Val) -> RF<&'static mut BmpData> {
+    // (a good moment: the game goes on with something else)
+    work::flush();
     flush_hi();
     let b = bmp_q(v)?;
     b.materialize();
@@ -1289,6 +1437,7 @@ fn symbol_data(id: u16, w: u32, h: u32) -> BmpData {
     b.w = w;
     b.h = h;
     b.pending = Some(id);
+    b.born = 0;
     b
 }
 
@@ -1392,13 +1541,31 @@ fn copy_px(dst: &'static mut BmpData, self_copy: bool, src_v: Val, (sx, sy, sw, 
     if !dst.waits() && dst.hi.is_none() && src.hi.is_some() && x0 < x1 && y0 < y1 {
         dst.want_hi();
     }
+    dst.born = 0;
     let alpha_is_dst = !alpha_v.is_nullish() && bmp_ptr_lazy(alpha_v) == Some(dst as *mut BmpData);
     if dst.waits() {
         // the pixels wait (the operation goes in the log)
+    } else if x0 < x1 && y0 < y1 && alpha_v.is_nullish() && !self_copy && (dst.px.busy() || src.px.busy()) {
+        flush_hi();
+        src.decode();
+        dst.decode();
+        dst.clear_lo = None;
+        let op = CopyRows {
+            ci: dx + x0,
+            rj: dy + y0,
+            cols: ((sx + x0) as u32..(sx + x1) as u32).collect(),
+            rows: ((sy + y0) as u32..(sy + y1) as u32).collect(),
+            run: true,
+            blend,
+            transparent: dst_transparent,
+        };
+        let cost = ((x1 - x0) * (y1 - y0)) as usize;
+        work::rows(&mut dst.px, (dst.w, dst.h), &mut [(&mut src.px, (src.w, src.h))], cost, true, Box::new(move |to, from| op.draw(to, &from[0])));
     } else if x0 < x1 && y0 < y1 && alpha_v.is_nullish() && !self_copy && dst.hi.is_some() {
         // queued with the copy's part
+        src.decode();
         let op = HiOp::Copy {
-            src: src.pixels().as_ptr(),
+            src: src.px_ref().as_ptr(),
             s_w: src.w as usize,
             ci: dx + x0,
             rj: dy + y0,
@@ -1415,7 +1582,8 @@ fn copy_px(dst: &'static mut BmpData, self_copy: bool, src_v: Val, (sx, sy, sw, 
         // two different bitmaps: copy straight across, by rows
         let n = (x1 - x0) as usize;
         let sw_ = src.w as usize;
-        let spx = &src.pixels()[..];
+        src.decode();
+        let spx = src.px_ref();
         let dw = dst.w as usize;
         let dpx = dst.pixels();
         let out = crate::render::pool::SharedMut(dpx.as_mut_ptr());
@@ -1445,7 +1613,8 @@ fn copy_px(dst: &'static mut BmpData, self_copy: bool, src_v: Val, (sx, sy, sw, 
         let mut buf = Vec::with_capacity(n * (y1 - y0) as usize);
         {
             let sw_ = src.w as usize;
-            let spx = src.pixels();
+            src.decode();
+            let spx = src.px_ref();
             for y in y0..y1 {
                 let at = (sy + y) as usize * sw_ + (sx + x0) as usize;
                 buf.extend_from_slice(&spx[at..at + n]);
@@ -1574,7 +1743,7 @@ fn copy_pixels_hi(dst: &'static mut BmpData, self_copy: bool, src_v: Val, alpha:
     }
     // destination pixels whose source pixel exists (others are left alone)
     let (ci, cols, rj, rows) = {
-        let src = bmp_q(src_v)?.sampler();
+        let src = bmp_q(src_v)?.columns();
         let (ci, cols) = sample_run(i0, i1, hsx, (sx - dx) as f64, |x| src.col(x));
         let (rj, rows) = sample_run(j0, j1, hsy, (sy - dy) as f64, |y| src.row(y));
         (ci, cols, rj, rows)
@@ -1587,6 +1756,21 @@ fn copy_pixels_hi(dst: &'static mut BmpData, self_copy: bool, src_v: Val, alpha:
     let run = cols.windows(2).all(|p| p[1] == p[0] + 1);
     if alpha.is_none() && !self_copy {
         let src = bmp_q(src_v)?;
+        let (dw, dh) = (hi.w, hi.h);
+        let dp = &mut dst.hi.as_deref_mut().unwrap().px;
+        src.decode();
+        let (sp, s_w, s_h) = match src.hi.as_deref_mut() {
+            Some(h) => (&mut h.px, h.w, h.h),
+            None => (&mut src.px, src.w, src.h),
+        };
+        if dp.busy() || sp.busy() {
+            flush_hi();
+            let cost = w * rows.len();
+            let op = CopyRows { ci, rj, cols, rows, run, blend, transparent };
+            work::rows(dp, (dw, dh), &mut [(sp, (s_w, s_h))], cost, false, Box::new(move |to, from| op.draw(to, &from[0])));
+            dst.hi.as_deref_mut().unwrap().clear = None;
+            return Ok(());
+        }
         let key = src as *const BmpData;
         let s = src.sampler();
         let op = HiOp::Copy { src: s.px.as_ptr(), s_w: s.w as usize, ci, rj, cols, rows, run, blend, transparent };
@@ -1634,25 +1818,50 @@ fn color_bounds(t: Val, a: &[Val]) -> R {
     let mask = color_arg(a, 0)?;
     let color = color_arg(a, 1)?;
     let find = arg_bool(a, 2, true);
-    let b = bmp(t)?;
-    let (w, h) = (b.w as i32, b.h as i32);
-    let (mut x0, mut y0, mut x1, mut y1) = (w, h, -1, -1);
-    for y in 0..h {
-        for x in 0..w {
-            let c = unmul(b.get(x, y).unwrap());
-            if ((c & mask) == color) == find {
-                x0 = x0.min(x);
-                y0 = y0.min(y);
-                x1 = x1.max(x);
-                y1 = y1.max(y);
+    let b = bmp_r(t)?;
+    let (w, h) = (b.w as usize, b.h as usize);
+    let [x0, y0, x1, y1] = if w == 0 || h == 0 { [0; 4] } else { find_bounds(b.data(), w, h, mask, color, find) };
+    Ok(geom::new_rect(x0 as f64, y0 as f64, (x1 - x0) as f64, (y1 - y0) as f64))
+}
+
+crate::simd::wide! {
+    /// Is there a pixel with (c & mask == color) == find? (premultiplied
+    /// pixels; `alpha`: mask and color are about alpha only)
+    fn any_match(px: &[u32], mask: u32, color: u32, find: bool, alpha: bool) -> bool {
+        if alpha {
+            // (in parts, so that a match ends the search)
+            return px.chunks(256).any(|p| p.iter().fold(false, |a, &c| a | (((c & mask) == color) == find)));
+        }
+        px.iter().any(|&c| ((unmul(c) & mask) == color) == find)
+    }
+}
+
+/// The smallest (x0, y0, x1, y1) holding every pixel that matches (empty at
+/// 0, 0 when none does): rows from both ends, then columns from both sides.
+fn find_bounds(px: &[u32], w: usize, h: usize, mask: u32, color: u32, find: bool) -> [usize; 4] {
+    // unmultiplying leaves alpha as it is
+    let alpha = mask & 0xFF_FFFF == 0;
+    let m = |c: u32| ((unmul(c) & mask) == color) == find;
+    let row = |y: usize| &px[y * w..][..w];
+    let any = |y: &usize| any_match(row(*y), mask, color, find, alpha);
+    let Some(y0) = (0..h).find(any) else { return [0; 4] };
+    let y1 = (y0..h).rev().find(any).unwrap_or(y0) + 1;
+    let (mut x0, mut x1) = (w, 0);
+    for y in y0..y1 {
+        let r = row(y);
+        if let Some(a) = r[..x0].iter().position(|&c| m(c)) {
+            x0 = a;
+        }
+        if any_match(&r[x1..], mask, color, find, alpha) {
+            if let Some(b) = r[x1..].iter().rposition(|&c| m(c)) {
+                x1 += b + 1;
             }
         }
+        if x0 == 0 && x1 == w {
+            break;
+        }
     }
-    Ok(if x1 < 0 {
-        geom::new_rect(0.0, 0.0, 0.0, 0.0)
-    } else {
-        geom::new_rect(x0 as f64, y0 as f64, (x1 - x0 + 1) as f64, (y1 - y0 + 1) as f64)
-    })
+    [x0, y0, x1, y1]
 }
 
 fn color_transform(t: Val, a: &[Val]) -> R {
@@ -1661,7 +1870,7 @@ fn color_transform(t: Val, a: &[Val]) -> R {
     let b = bmp(t)?;
     let (x0, y0, x1, y1) = b.clip(x, y, w, h);
     let transparent = b.transparent;
-    let xf = |p: u32| {
+    let xf = move |p: u32| {
         let c = unmul(p);
         let ch = |s: u32, i: usize| -> u32 {
             let v = ((c >> s) & 0xFF) as f64 * ct.mul[i] + ct.add[i];
@@ -1673,17 +1882,37 @@ fn color_transform(t: Val, a: &[Val]) -> R {
         }
         premul(n)
     };
-    for py in y0..y1 {
-        for px in x0..x1 {
-            let c = b.get(px, py).unwrap();
-            b.put(px, py, xf(c));
+    let on = move |(i0, j0, i1, j1): (i32, i32, i32, i32)| {
+        move |to: &mut Band, _: &[Source]| {
+            for j in j0.max(to.y0)..j1.min(to.y1) {
+                let row = to.row(j, i0, i1);
+                // neighbouring pixels are often equal
+                let (mut last, mut out) = (0, xf(0));
+                for p in row {
+                    if *p != last {
+                        last = *p;
+                        out = xf(last);
+                    }
+                    *p = out;
+                }
+            }
         }
-    }
-    if let Some(hi) = b.hi.as_deref_mut() {
-        let (i0, j0, i1, j1) = hi.rect(x0, y0, x1, y1);
-        for j in j0..j1 {
-            for p in &mut hi.px[(j as u32 * hi.w) as usize..][i0 as usize..i1 as usize] {
-                *p = xf(*p);
+    };
+    b.decode();
+    let (bw, bh) = (b.w, b.h);
+    let cost = ((x1 - x0) * (y1 - y0)) as usize;
+    if x0 < x1 && y0 < y1 {
+        if work::enabled() && (cost as i64 >= ASYNC_MIN || b.px.busy()) {
+            work::rows(&mut b.px, (bw, bh), &mut [], cost, true, Box::new(on((x0, y0, x1, y1))));
+        } else {
+            work::now(&mut b.px, (bw, bh), &[], on((x0, y0, x1, y1)));
+        }
+        if let Some(hi) = b.hi.as_deref_mut() {
+            let r = hi.rect(x0, y0, x1, y1);
+            if work::enabled() {
+                work::rows(&mut hi.px, (hi.w, hi.h), &mut [], cost * 4, false, Box::new(on(r)));
+            } else {
+                work::now(&mut hi.px, (hi.w, hi.h), &[], on(r));
             }
         }
     }
@@ -1712,31 +1941,74 @@ fn copy_channel(t: Val, a: &[Val]) -> R {
     else {
         return Ok(Val::UNDEF);
     };
-    let src = bmp(src_v)?;
-    let mut buf = Vec::new();
-    for y in 0..sh as i32 {
-        for x in 0..sw as i32 {
-            buf.push(src.get(sx as i32 + x, sy as i32 + y).map(|c| (unmul(c) >> ss) & 0xFF));
+    let (sx, sy, sw, sh) = (sx as i32, sy as i32, sw as i32, sh as i32);
+    let (dx, dy) = (dx as i32, dy as i32);
+    // the part of the rectangle inside both bitmaps, as offsets into it
+    let (x0, y0) = (0.max(-sx).max(-dx), 0.max(-sy).max(-dy));
+    if src_v != t && work::enabled() {
+        let src = bmp_r(src_v)?;
+        let dst = bmp(t)?;
+        if ds == 24 && !dst.transparent {
+            return Ok(Val::UNDEF);
+        }
+        if (dst.w as i64) * (dst.h as i64) >= ASYNC_MIN || dst.px.busy() || src.px.busy() {
+            let (x1, y1) = (sw.min(src.w as i32 - sx).min(dst.w as i32 - dx), sh.min(src.h as i32 - sy).min(dst.h as i32 - dy));
+            src.decode();
+            dst.decode();
+            if x0 < x1 && y0 < y1 {
+                let op = move |to: &mut Band, from: &[Source]| {
+                    for y in (dy + y0).max(to.y0)..(dy + y1).min(to.y1) {
+                        put_channel(to.row(y, dx + x0, dx + x1), &from[0].row(sy + y - dy)[(sx + x0) as usize..], ss, ds);
+                    }
+                };
+                work::rows(&mut dst.px, (dst.w, dst.h), &mut [(&mut src.px, (src.w, src.h))], ((x1 - x0) * (y1 - y0)) as usize, true, Box::new(op));
+            }
+            dst.touch_rect(dx, dy, dx + sw, dy + sh);
+            return Ok(Val::UNDEF);
         }
     }
+    let (x1, y1, vals) = {
+        let dst = bmp(t)?;
+        if ds == 24 && !dst.transparent {
+            return Ok(Val::UNDEF);
+        }
+        let (dw, dh) = (dst.w as i32, dst.h as i32);
+        let src = bmp(src_v)?;
+        let (x1, y1) = (sw.min(src.w as i32 - sx).min(dw - dx).max(x0), sh.min(src.h as i32 - sy).min(dh - dy).max(y0));
+        // the values first: the source may be this bitmap
+        let w = src.w as usize;
+        let px = src.pixels();
+        let n = (x1 - x0) as usize;
+        let mut vals = vec![0u8; n * (y1 - y0) as usize];
+        if n > 0 {
+            for (y, o) in (y0..y1).zip(vals.chunks_exact_mut(n)) {
+                for (o, &c) in o.iter_mut().zip(&px[(sy + y) as usize * w + (sx + x0) as usize..]) {
+                    *o = (unmul(c) >> ss) as u8;
+                }
+            }
+        }
+        (x1, y1, vals)
+    };
     let dst = bmp(t)?;
-    if ds == 24 && !dst.transparent {
-        return Ok(Val::UNDEF);
-    }
-    let sw = sw as i32;
-    for y in 0..sh as i32 {
-        for x in 0..sw {
-            let Some(v) = buf[(y * sw + x) as usize] else { continue };
-            let (px, py) = (dx as i32 + x, dy as i32 + y);
-            if let Some(c) = dst.get(px, py) {
-                let u = unmul(c);
-                let n = (u & !(0xFF << ds)) | (v << ds);
-                dst.put(px, py, premul(n));
+    if x0 < x1 {
+        let w = dst.w as usize;
+        let px = dst.pixels();
+        for (y, v) in (y0..y1).zip(vals.chunks_exact((x1 - x0) as usize)) {
+            for (c, &v) in px[(dy + y) as usize * w + (dx + x0) as usize..].iter_mut().zip(v) {
+                *c = premul((unmul(*c) & !(0xFF << ds)) | ((v as u32) << ds));
             }
         }
     }
-    dst.touch_rect(dx as i32, dy as i32, dx as i32 + sw, dy as i32 + sh as i32);
+    dst.touch_rect(dx, dy, dx + sw, dy + sh);
     Ok(Val::UNDEF)
+}
+
+/// Channel `ss` of `src` into channel `ds` of `dst` (shifts).
+fn put_channel(dst: &mut [u32], src: &[u32], ss: u32, ds: u32) {
+    for (c, &s) in dst.iter_mut().zip(src) {
+        let v = (unmul(s) >> ss) & 0xFF;
+        *c = premul((unmul(*c) & !(0xFF << ds)) | (v << ds));
+    }
 }
 
 fn blend_arg(v: Val) -> RF<u8> {
@@ -1746,7 +2018,38 @@ fn blend_arg(v: Val) -> RF<u8> {
     Ok(super::misc::blend_code(&conv::to_rust_string(v)?).unwrap_or(0))
 }
 
+/// Bitmaps with at least this many pixels are worked on behind the game's
+/// back; on smaller ones a thread change costs as much as the work.
+const ASYNC_MIN: i64 = 100_000;
+
+/// Queue a drawing on a plane of `size`, with the bitmaps it reads, as
+/// `gather` gave them for `hires`. `opaque`: the plane's alpha is 255 again
+/// afterwards.
+fn draw_async(dst: &mut Plane, size: (u32, u32), (d, reads): (crate::render::Drawing, Vec<*mut BmpData>), opaque: bool, hires: bool) {
+    if d.is_empty() && !opaque {
+        return;
+    }
+    let one = |b: &*mut BmpData| {
+        // SAFETY: bitmaps of live objects, as bmp_ptr found them just now,
+        // each in the list once and none of them the one `dst` is of
+        let b = unsafe { &mut **b };
+        match b.hi.as_deref_mut() {
+            Some(h) if hires => (&mut h.px, (h.w, h.h)),
+            _ => (&mut b.px, (b.w, b.h)),
+        }
+    };
+    let mut planes: Vec<Input> = reads.iter().map(one).collect();
+    let cost = d.cost;
+    work::rows(dst, size, &mut planes, cost, !hires, Box::new(move |to, from| {
+        d.run(to, from);
+        if opaque {
+            to.px.iter_mut().for_each(|p| *p |= 0xFF00_0000);
+        }
+    }));
+}
+
 fn draw(t: Val, a: &[Val]) -> R {
+    MADE.with(|m| m.set((m.get().0 + 1, m.get().1)));
     let source = arg(a, 0);
     if source.is_nullish() {
         return Err(null_arg("source"));
@@ -1756,7 +2059,11 @@ fn draw(t: Val, a: &[Val]) -> R {
     let mode = blend_arg(arg(a, 3))?;
     let clip = geom::rect_of(arg(a, 4))?;
     let smoothing = arg_bool(a, 5, false);
-    let dst = bmp(t)?;
+    // (bmp(), without starting the drawings gathered so far)
+    flush_hi();
+    let dst = bmp_q(t)?;
+    dst.materialize();
+    dst.will_change();
     let (w, h, transparent) = (dst.w as i32, dst.h as i32, dst.transparent);
     let clip = match clip {
         Some((x, y, cw, ch)) => IRect { x0: x.round() as i32, y0: y.round() as i32, x1: (x + cw).round() as i32, y1: (y + ch).round() as i32 },
@@ -1783,19 +2090,29 @@ fn draw(t: Val, a: &[Val]) -> R {
             }
         }
     }
-    let px = dst.data();
-    crate::render::draw_into(px, w, h, source, &matrix, &cx, mode, clip, smoothing, 1.0, false);
+    dst.decode();
+    dst.born = 0;
+    let me = dst as *mut BmpData;
+    // only erase and alpha can lower an opaque pixel's alpha: every other
+    // blend keeps it at 255 exactly
+    let opaque = !transparent && (mode == crate::render::paint::B_ERASE || mode == crate::render::paint::B_ALPHA);
+    // the logical pixels: large bitmaps are drawn into behind the game's
+    // back (small ones are often read right away)
+    let later = work::enabled() && ((w as i64) * (h as i64) >= ASYNC_MIN || dst.px.busy());
+    let d = if later { crate::render::gather(me, (w, h), source, &matrix, &cx, mode, clip, smoothing, 1.0, false) } else { None };
+    match d {
+        Some(d) => draw_async(&mut dst.px, (w as u32, h as u32), d, opaque, false),
+        None => {
+            let px = dst.data();
+            crate::render::draw_into(px, w, h, source, &matrix, &cx, mode, clip, smoothing, 1.0, false);
+            if opaque {
+                px.iter_mut().for_each(|p| *p |= 0xFF00_0000);
+            }
+        }
+    }
     if let Some(t0) = t0 {
         let what = source.as_obj().map(|o| o.class().full_name.to_string()).unwrap_or_default();
         eprintln!("[draw] {:.2} ms {what} into {w}x{h} clip {}x{} matrix {:?} mode {mode} clip {:?}", t0.elapsed().as_secs_f64() * 1000.0, clip.w().min(w), clip.h().min(h), (matrix.a, matrix.b, matrix.c, matrix.d, matrix.tx, matrix.ty), (clip.x0, clip.y0, clip.x1, clip.y1));
-    }
-    // only erase and alpha can lower an opaque pixel's alpha: every other
-    // blend keeps it at 255 exactly
-    let lowers_alpha = mode == crate::render::paint::B_ERASE || mode == crate::render::paint::B_ALPHA;
-    if !transparent && lowers_alpha {
-        for p in px.iter_mut() {
-            *p |= 0xFF00_0000;
-        }
     }
     // vectors and text, or a bitmap with a copy of its own, are drawn into
     // this bitmap's copy at full resolution
@@ -1810,10 +2127,15 @@ fn draw(t: Val, a: &[Val]) -> R {
         let (x0, y0, x1, y1) = hi.rect(clip.x0, clip.y0, clip.x1, clip.y1);
         let hclip = IRect { x0, y0, x1, y1 };
         let scale = hi.sx.min(hi.sy);
-        crate::render::draw_into(&mut hi.px, hi.w as i32, hi.h as i32, source, &hm, &cx, mode, hclip, smoothing, scale, true);
-        if !transparent && lowers_alpha {
-            for p in hi.px.iter_mut() {
-                *p |= 0xFF00_0000;
+        let size = (hi.w as i32, hi.h as i32);
+        let d = if work::enabled() { crate::render::gather(me, size, source, &hm, &cx, mode, hclip, smoothing, scale, true) } else { None };
+        match d {
+            Some(d) => draw_async(&mut hi.px, (hi.w, hi.h), d, opaque, true),
+            None => {
+                crate::render::draw_into(&mut hi.px, size.0, size.1, source, &hm, &cx, mode, hclip, smoothing, scale, true);
+                if opaque {
+                    hi.px.iter_mut().for_each(|p| *p |= 0xFF00_0000);
+                }
             }
         }
     }
@@ -1830,6 +2152,7 @@ fn filter_arg(v: Val) -> RF<Filter> {
 }
 
 fn apply_filter(t: Val, a: &[Val]) -> R {
+    MADE.with(|m| m.set((m.get().0, m.get().1 + 1)));
     if !crate::log::env_flag!("GCCS_TRACE_FILTERS") {
         return apply_filter_now(t, a);
     }
@@ -1870,130 +2193,164 @@ fn apply_filter_now(t: Val, a: &[Val]) -> R {
         let (bw, bh) = (dst.w as i32, dst.h as i32);
         if src_v == t && (dx as i32, dy as i32) == (sx, sy) && sx == 0 && sw == bw && sy >= 0 && sy + sh <= bh {
             let opaque = !dst.transparent;
-            let rows = &mut dst.pixels()[(sy * bw) as usize..((sy + sh) * bw) as usize];
-            crate::render::filters::apply(&f, rows, bw as usize, sh as usize);
-            if opaque {
-                rows.iter_mut().for_each(|p| *p |= 0xFF00_0000);
+            // rows j0..j1 of a plane
+            let on_rows = |j0: i32, j1: i32| {
+                let f = f.clone();
+                move |to: &mut Band, _: &[Source]| {
+                    let w = to.w as usize;
+                    let (rows, _) = to.rows(j0, j1);
+                    crate::render::filters::apply(&f, rows, w, rows.len() / w);
+                    if opaque {
+                        rows.iter_mut().for_each(|p| *p |= 0xFF00_0000);
+                    }
+                }
+            };
+            let lo = on_rows(sy, sy + sh);
+            if work::enabled() && ((bw as i64) * (bh as i64) >= ASYNC_MIN || dst.px.busy()) {
+                work::rows(&mut dst.px, (bw as u32, bh as u32), &mut [], (bw * sh) as usize, true, Box::new(lo));
+            } else {
+                dst.pixels();
+                work::now(&mut dst.px, (bw as u32, bh as u32), &[], lo);
             }
-            if dst.hi.is_some() {
-                apply_filter_hi(t, src_v, &f, (sx, sy, sw, sh), (sx, sy), (sx, sy, sw, sh))?;
+            if let Some(hi) = dst.hi.as_deref_mut() {
+                let (_, j0, _, j1) = hi.rect(sx, sy, sx + sw, sy + sh);
+                let cost = hi.w as usize * (j1 - j0).max(0) as usize;
+                let op = on_rows(j0, j1);
+                if work::enabled() {
+                    work::rows(&mut hi.px, (hi.w, hi.h), &mut [], cost, false, Box::new(op));
+                } else {
+                    work::now(&mut hi.px, (hi.w, hi.h), &[], op);
+                }
             }
             dst.touch_hi();
             return Ok(Val::UNDEF);
         }
     }
-    let src = bmp(src_v)?;
-    let mut layer = vec![0u32; (lw * lh) as usize];
-    {
-        // the source rectangle's part inside the source bitmap
-        let (x0, y0) = (0.max(-sx), 0.max(-sy));
-        let (x1, y1) = (sw.min(src.w as i32 - sx), sh.min(src.h as i32 - sy));
-        let sw_ = src.w as usize;
-        let spx = src.pixels();
-        for y in y0..y1.max(y0) {
-            if x0 >= x1 {
-                break;
-            }
-            let at = (sy + y) as usize * sw_ + (sx + x0) as usize;
-            let to = ((y + mt) * lw + x0 + ml) as usize;
-            layer[to..to + (x1 - x0) as usize].copy_from_slice(&spx[at..at + (x1 - x0) as usize]);
-        }
-    }
-    crate::render::filters::apply(&f, &mut layer, lw as usize, lh as usize);
-    let src_hi = src.hi.is_some();
+    flush_hi();
     let dst = bmp(t)?;
-    let opaque = !dst.transparent;
-    let (ox, oy) = (dx as i32 - ml, dy as i32 - mt);
-    {
-        // the layer's part inside the destination
-        let (x0, y0) = (0.max(-ox), 0.max(-oy));
-        let (x1, y1) = (lw.min(dst.w as i32 - ox), lh.min(dst.h as i32 - oy));
-        let dw = dst.w as usize;
-        let dpx = dst.pixels();
-        for y in y0..y1.max(y0) {
-            if x0 >= x1 {
-                break;
-            }
-            let at = (oy + y) as usize * dw + (ox + x0) as usize;
-            let from = &layer[(y * lw + x0) as usize..][..(x1 - x0) as usize];
-            let d = &mut dpx[at..at + (x1 - x0) as usize];
-            if opaque {
-                d.iter_mut().zip(from).for_each(|(d, &c)| *d = c | 0xFF00_0000);
-            } else {
-                d.copy_from_slice(from);
-            }
+    dst.decode();
+    dst.born = 0;
+    // (None: the bitmap itself)
+    let mut src = match src_v == t {
+        true => None,
+        false => {
+            let s = bmp_r(src_v)?;
+            s.decode();
+            Some(s)
         }
+    };
+    let opaque = !dst.transparent;
+    let logical = src.as_deref().map_or((dst.w, dst.h), |s| (s.w, s.h));
+    let job = |scale: (f64, f64), src_scale: (f64, f64)| FilterJob {
+        f: f.scaled(scale.0, scale.1),
+        scale,
+        src_scale,
+        logical,
+        opaque,
+        from: (sx, sy, sw, sh),
+        to: (dx as i32, dy as i32),
+        layer: (dx as i32 - ml, dy as i32 - mt, lw, lh),
+    };
+    {
+        let j = job((1.0, 1.0), (1.0, 1.0));
+        let large = (dst.w as i64) * (dst.h as i64) >= ASYNC_MIN && (lw as i64) * (lh as i64) >= ASYNC_MIN / 8;
+        let later = work::enabled() && (large || dst.px.busy() || src.as_deref_mut().is_some_and(|s| s.px.busy()));
+        j.start(&mut dst.px, (dst.w, dst.h), src.as_deref_mut().map(|s| (&mut s.px, (s.w, s.h))), later, true);
     }
-    if dst.hi.is_some() || (src_hi && dst.want_hi()) {
-        apply_filter_hi(t, src_v, &f, (sx, sy, sw, sh), (dx as i32, dy as i32), (ox, oy, lw, lh))?;
+    if dst.hi.is_some() || (src.as_deref().is_some_and(|s| s.hi.is_some()) && dst.want_hi()) {
+        let hi = dst.hi.as_deref_mut().unwrap();
+        let scale = (hi.sx, hi.sy);
+        let (from, src_scale) = match src {
+            None => (None, scale),
+            Some(s) => match s.hi.as_deref_mut() {
+                Some(h) => (Some((&mut h.px, (h.w, h.h))), (h.sx, h.sy)),
+                None => (Some((&mut s.px, (s.w, s.h))), (1.0, 1.0)),
+            },
+        };
+        job(scale, src_scale).start(&mut hi.px, (hi.w, hi.h), from, work::enabled(), false);
     }
     dst.touch_hi();
     Ok(Val::UNDEF)
 }
 
-/// applyFilter on the high-resolution copy of `t` (which has one): the
-/// layer (ox, oy, lw, lh) in logical pixels is built at the copy's
-/// resolution and filtered with the filter scaled to it.
-fn apply_filter_hi(t: Val, src_v: Val, f: &Filter, (sx, sy, sw, sh): (i32, i32, i32, i32), (dx, dy): (i32, i32), (ox, oy, lw, lh): (i32, i32, i32, i32)) -> RF<()> {
-    let dst = bmp(t)?;
-    let opaque = !dst.transparent;
-    let (hsx, hsy, hw, hh) = {
-        let hi = dst.hi.as_deref().unwrap();
-        (hi.sx, hi.sy, hi.w as i32, hi.h as i32)
-    };
-    // the layer, unclipped, so the filter sees the same surroundings
-    let c = |x: i32, s: f64| (x as f64 * s - 0.5).ceil() as i32;
-    let (i0, j0, i1, j1) = (c(ox, hsx), c(oy, hsy), c(ox + lw, hsx), c(oy + lh, hsy));
-    let (w, h) = (i1 - i0, j1 - j0);
-    if w <= 0 || h <= 0 || (w as i64) * (h as i64) > 64 * 1024 * 1024 {
-        return Ok(());
+/// applyFilter on one plane of the destination, of `scale` pixels per
+/// logical pixel: the layer (x, y, w, h) in logical pixels is built at the
+/// plane's resolution and filtered with the filter scaled to it.
+struct FilterJob {
+    f: Filter,
+    scale: (f64, f64),
+    /// the source's pixels per logical pixel, and its logical size
+    src_scale: (f64, f64),
+    logical: (u32, u32),
+    opaque: bool,
+    from: (i32, i32, i32, i32),
+    to: (i32, i32),
+    layer: (i32, i32, i32, i32),
+}
+
+impl FilterJob {
+    /// Run it on `dst`, `later` as a task. `src`: None for `dst` itself.
+    fn start(self, dst: &mut Plane, size: (u32, u32), src: Option<Input>, later: bool, urgent: bool) {
+        let mut reads: smallvec::SmallVec<[Input; 1]> = src.into_iter().collect();
+        if later {
+            work::whole(dst, size, &mut reads, urgent, move |to, from| self.run(to, from));
+        } else {
+            work::now(dst, size, &reads, |to, from| self.run(to, from));
+        }
     }
-    use crate::render::pool::{par_for, SharedMut};
-    let piece = (1 << 16) / w as usize + 1;
-    let mut layer = vec![0u32; (w * h) as usize];
-    {
-        let src = bmp(src_v)?.sampler();
-        // inside the source rectangle only
-        let inside = |v: f64, lo: i32, n: i32| v >= lo as f64 && v < (lo + n) as f64;
-        let cols = sample_cols(i0, i1, hsx, (sx - dx) as f64, |x| if inside(x, sx, sw) { src.col(x) } else { None });
-        let rows = sample_cols(j0, j1, hsy, (sy - dy) as f64, |y| if inside(y, sy, sh) { src.row(y) } else { None });
-        let to = SharedMut(layer.as_mut_ptr());
-        par_for(h as usize, piece, &|range| {
-            for j in range {
-                let Some(r) = rows[j] else { continue };
-                // each row is written by one thread
-                let row = unsafe { to.slice(j * w as usize, w as usize) };
-                for (c, p) in cols.iter().zip(row) {
-                    if let Some(c) = c {
-                        *p = src.get(*c, r);
+
+    fn run(self, dst: &mut Band, from: &[Source]) {
+        use crate::render::pool::par_rows;
+        let FilterJob { f, scale: (hsx, hsy), src_scale, logical, opaque, from: (sx, sy, sw, sh), to: (dx, dy), layer: (ox, oy, lw, lh) } = self;
+        // the layer, unclipped, so the filter sees the same surroundings
+        let c = |x: i32, s: f64| (x as f64 * s - 0.5).ceil() as i32;
+        let (i0, j0, i1, j1) = (c(ox, hsx), c(oy, hsy), c(ox + lw, hsx), c(oy + lh, hsy));
+        let (w, h) = (i1 - i0, j1 - j0);
+        if w <= 0 || h <= 0 || (w as i64) * (h as i64) > 64 * 1024 * 1024 {
+            return;
+        }
+        let piece = (1 << 18) / w as usize + 1;
+        let mut layer = work::scratch((w * h) as usize);
+        {
+            let src = from.first().copied().unwrap_or(Source { px: &*dst.px, w: dst.w, h: dst.h });
+            let at = Sampler { px: src.px, w: src.w as u32, h: src.h as u32, sx: src_scale.0, sy: src_scale.1, lw: logical.0 as i32, lh: logical.1 as i32 };
+            // inside the source rectangle only
+            let inside = |v: f64, lo: i32, n: i32| v >= lo as f64 && v < (lo + n) as f64;
+            let (c0, cols) = sample_run(i0, i1, hsx, (sx - dx) as f64, |x| if inside(x, sx, sw) { at.col(x) } else { None });
+            let (r0, rows) = sample_run(j0, j1, hsy, (sy - dy) as f64, |y| if inside(y, sy, sh) { at.row(y) } else { None });
+            let run = cols.windows(2).all(|p| p[1] == p[0] + 1);
+            if !cols.is_empty() && !rows.is_empty() {
+                let first = (r0 - j0) as usize * w as usize;
+                par_rows(&mut layer[first..first + rows.len() * w as usize], w as usize, piece, &|k, row| {
+                    let srow = src.row(rows[k] as i32);
+                    let row = &mut row[(c0 - i0) as usize..][..cols.len()];
+                    if run {
+                        row.copy_from_slice(&srow[cols[0] as usize..][..cols.len()]);
+                    } else {
+                        row.iter_mut().zip(&cols).for_each(|(p, &c)| *p = srow[c as usize]);
                     }
-                }
+                });
             }
-        });
-    }
-    crate::render::filters::apply(&f.scaled(hsx, hsy), &mut layer, w as usize, h as usize);
-    let hi = dst.hi.as_deref_mut().unwrap();
-    // the layer's part inside the copy
-    let (x0, y0, x1, y1) = (i0.max(0), j0.max(0), i1.min(hw), j1.min(hh));
-    if x0 >= x1 || y0 >= y1 {
-        return Ok(());
-    }
-    let n = (x1 - x0) as usize;
-    let to = SharedMut(hi.px.as_mut_ptr());
-    par_for((y1 - y0) as usize, piece, &|range| {
-        for j in range {
-            let j = y0 + j as i32;
+        }
+        crate::render::filters::apply(&f, &mut layer, w as usize, h as usize);
+        // the layer's part inside the plane
+        let (x0, x1) = (i0.max(0), i1.min(dst.w));
+        if x0 >= x1 {
+            return;
+        }
+        let (hw, n) = (dst.w as usize, (x1 - x0) as usize);
+        let (rows, y0) = dst.rows(j0.max(0), j1);
+        par_rows(rows, hw, piece, &|k, row| {
+            let j = y0 + k as i32;
             let from = &layer[((j - j0) * w + x0 - i0) as usize..][..n];
-            // each row is written by one thread
-            let row = unsafe { to.slice((j * hw + x0) as usize, n) };
+            let row = &mut row[x0 as usize..][..n];
             if opaque {
                 row.iter_mut().zip(from).for_each(|(d, &c)| *d = c | 0xFF00_0000);
             } else {
                 row.copy_from_slice(from);
             }
-        }
-    });
-    Ok(())
+        });
+    }
 }
 
 fn generate_filter_rect(_t: Val, a: &[Val]) -> R {
@@ -2174,20 +2531,23 @@ pub fn install(c: &mut Classes) {
     method(b, "clone", |t, _| {
         let src = bmp(t)?;
         let mut n = BmpData::new(0, 0, src.transparent, 0);
+        n.born = 0;
         n.w = src.w;
         n.h = src.h;
         n.turns = src.turns.clone();
         if let Some(id) = src.pending {
             n.pending = Some(id);
         } else {
-            n.px = src.px.clone();
+            n.px = copy_plane(&mut src.px, (src.w, src.h));
         }
-        if let Some(hi) = src.hi.as_deref() {
-            let bytes = hi.px.len() * 4;
+        if let Some(hi) = src.hi.as_deref_mut() {
+            let bytes = hi.px.size() * 4;
             if HI_BYTES.load(std::sync::atomic::Ordering::Relaxed) + bytes <= hi_budget() {
                 HI_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
                 HI_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                n.hi = Some(Box::new(Hi::new(hi.w, hi.h, hi.sx, hi.sy, hi.px.clone())));
+                let mut h = Hi::new(hi.w, hi.h, hi.sx, hi.sy, Vec::new());
+                h.px = copy_plane(&mut hi.px, (hi.w, hi.h));
+                n.hi = Some(Box::new(h));
             }
         }
         Ok(Val::obj(vm().alloc(cls().bitmap_data, ObjKind::Native(Box::new(n)))))
@@ -2197,7 +2557,7 @@ pub fn install(c: &mut Classes) {
         let o = this_obj(t)?;
         if let Some(b) = o.native_mut::<BmpData>() {
             b.will_change();
-            b.px = Vec::new();
+            b.px = Plane::default();
             b.hi = None;
             b.turns = Turns::default();
             b.lazy = false;

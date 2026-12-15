@@ -87,3 +87,27 @@ battle and random seed. Means over 550 frames, at 2560x1440.
 | Game frame, 2,000 monsters, in a window | ~9.8 ms | ~6.0 ms |
 
 "Before" reads lower here than the 6.7 ms above: the machine was quieter.
+
+## Recomp: loading times
+
+Measured 2026-12-15 in a window at 2560x1440 (hidden 60 Hz gamescope), old
+and new build in turn, twice each, with the same save and clicks. Times are
+read from a recording of the window.
+
+| | Before | After |
+|---|---|---|
+| Launch to title screen | 7.0 s | 2.3-2.9 s |
+| Field clicked to battle shown | 8.3-8.4 s | 3.9 s |
+| of which loading (the rest is the game's door animation) | 6.3 s | 0.9 s |
+| Slowest frame while the battle loads | 1,770 ms | 240 ms |
+| Memory after loading a battle | 1.66 GB | 1.69 GB |
+
+What changed: high-resolution copies and work on large bitmaps run as
+background tasks in order (`render/work.rs`), pixel loops have AVX2 versions
+with identical results, and while the game is loading (frames that draw and
+filter many bitmaps, twice in a row) its frames follow one another without
+waiting for the 30 fps clock. Battles still run at 30 game frames a second.
+Pictures are byte-identical to the old build (15 screenshots from boot to
+battle, also with GCCS_NO_ASYNC=1 and GCCS_NO_AVX2=1); 2400 scene builds of a
+2,000-monster battle are identical; ThreadSanitizer reports no data race in
+the tests or in a full load from boot to battle.

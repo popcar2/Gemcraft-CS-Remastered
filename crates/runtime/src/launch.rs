@@ -298,8 +298,12 @@ fn compile(abc: &[u8], threads: usize) -> Result<abi::Module, String> {
 pub fn prepare(o: &Options) -> Result<Game, String> {
     let swf_path = find_swf(o.swf.clone())?;
     let swf_bytes = std::fs::read(&swf_path).map_err(|e| format!("{}: {e}", swf_path.display()))?;
-    let swf_sha = Sha256::digest(&swf_bytes);
-    let swf = load_swf(&swf_bytes)?;
+    let (swf_sha, swf) = std::thread::scope(|t| {
+        let sha = t.spawn(|| Sha256::digest(&swf_bytes));
+        let swf = load_swf(&swf_bytes);
+        (sha.join().unwrap(), swf)
+    });
+    let swf = swf?;
     drop(swf_bytes);
     let (abc, doc_class) = extract_abc(swf)?;
     let abc_hash = codegen::swf_hash(&abc);

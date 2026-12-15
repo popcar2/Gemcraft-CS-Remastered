@@ -273,6 +273,11 @@ impl Game {
         let mut moving = false;
         // seconds a drawing takes (running average)
         let mut render_s = 0.004;
+        // game frames in a row that made pictures: the game is loading, one
+        // step per frame, and nothing is gained by waiting between them.
+        // (From the second on: play never does so twice in a row, and must
+        // not run faster than it should.)
+        let mut loading = 0;
         loop {
             if let Some(code) = self.messages(&mut dirty) {
                 return code;
@@ -282,6 +287,9 @@ impl Game {
             // after a stall, run at most a few frames to catch up
             behind = (behind + t - last).min(step * 4.0);
             last = t;
+            if loading >= 2 {
+                behind = step;
+            }
             while behind >= step {
                 behind -= step;
                 if self.interp {
@@ -306,6 +314,11 @@ impl Game {
                 dirty = true;
                 if let Some(s) = &mut self.stats {
                     s.1 += 1;
+                }
+                loading = if crate::flash::bitmapdata::made_pictures() { loading + 1 } else { 0 };
+                if loading >= 2 {
+                    behind = 0.0;
+                    break;
                 }
                 // slow frames (loading): show each one rather than run
                 // more of them unseen
@@ -389,7 +402,7 @@ impl Game {
             // sleep until the next frame is due or a message comes (the
             // window sends one each time it shows a frame)
             let due = step - behind - (now() - last);
-            if due > 0.0 {
+            if due > 0.0 && loading < 2 {
                 let msgs = self.shared.msgs.lock().unwrap();
                 if msgs.is_empty() {
                     drop(self.shared.wake.wait_timeout(msgs, Duration::from_secs_f64(due)).unwrap());

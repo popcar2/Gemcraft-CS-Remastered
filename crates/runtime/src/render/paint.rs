@@ -507,40 +507,98 @@ pub fn mip<'a>(bits: Bits<'a>, inv: Mat, smooth: bool, keep: &'a mut Vec<u32>) -
     }
 }
 
-/// `mip`, the smaller copy returned (None: sample `bits` as it is).
-pub fn mip_owned(bits: &Bits, inv: &Mat, smooth: bool) -> Option<(Vec<u32>, u32, u32, Mat)> {
-    let s = (inv.a * inv.d - inv.b * inv.c).abs().sqrt();
-    if !smooth || !(s >= 2.0) || bits.w < 2 || bits.h < 2 {
-        return None;
+/// How many times `mip` halves a bitmap drawn with `inv`.
+fn mip_steps(w: u32, h: u32, inv: &Mat, smooth: bool) -> u32 {
+    let mut s = (inv.a * inv.d - inv.b * inv.c).abs().sqrt();
+    if !smooth || !(s >= 2.0) {
+        return 0;
     }
-    let (mut w, mut h) = (bits.w as usize, bits.h as usize);
-    let mut cur: Vec<u32> = Vec::new();
-    let mut s = s;
+    let (mut w, mut h, mut n) = (w, h, 0);
     while s >= 2.0 && w >= 2 && h >= 2 {
-        let src: &[u32] = if cur.is_empty() { bits.px } else { &cur };
-        let (nw, nh) = (w.div_ceil(2), h.div_ceil(2));
-        let mut out = vec![0u32; nw * nh];
-        for y in 0..nh {
-            let (y0, y1) = (2 * y, (2 * y + 1).min(h - 1));
-            for x in 0..nw {
-                let (x0, x1) = (2 * x, (2 * x + 1).min(w - 1));
-                let q = [src[y0 * w + x0], src[y0 * w + x1], src[y1 * w + x0], src[y1 * w + x1]];
-                let mut c = 0u32;
-                for sh in [0, 8, 16, 24] {
-                    let v: u32 = q.iter().map(|p| (p >> sh) & 0xff).sum();
-                    c |= ((v + 2) / 4) << sh;
-                }
-                out[y * nw + x] = c;
-            }
-        }
-        cur = out;
-        w = nw;
-        h = nh;
+        (w, h, n) = (w.div_ceil(2), h.div_ceil(2), n + 1);
         s /= 2.0;
     }
-    let (fx, fy) = (w as f64 / bits.w as f64, h as f64 / bits.h as f64);
-    let inv = Mat { a: inv.a * fx, c: inv.c * fx, tx: inv.tx * fx, b: inv.b * fy, d: inv.d * fy, ty: inv.ty * fy };
-    Some((cur, w as u32, h as u32, inv))
+    n
+}
+
+/// `inv` for a smaller copy (nw x nh) of a w x h bitmap.
+fn mip_inv((w, h): (u32, u32), (nw, nh): (u32, u32), inv: &Mat) -> Mat {
+    let (fx, fy) = (nw as f64 / w as f64, nh as f64 / h as f64);
+    Mat { a: inv.a * fx, c: inv.c * fx, tx: inv.tx * fx, b: inv.b * fy, d: inv.d * fy, ty: inv.ty * fy }
+}
+
+/// `mip`, the smaller copy returned (None: sample `bits` as it is).
+pub fn mip_owned(bits: &Bits, inv: &Mat, smooth: bool) -> Option<(Vec<u32>, u32, u32, Mat)> {
+    let n = mip_steps(bits.w, bits.h, inv, smooth);
+    if n == 0 {
+        return None;
+    }
+    let (mut cur, mut w, mut h) = halve(bits.px, bits.w, bits.h);
+    for _ in 1..n {
+        (cur, w, h) = halve(&cur, w, h);
+    }
+    Some((cur, w, h, mip_inv((bits.w, bits.h), (w, h), inv)))
+}
+
+/// `mip` for a library bitmap: its smaller copies are kept for the whole
+/// run, as the bitmap itself is (a third of its size, all of them).
+pub fn mip_symbol(id: u16, bits: Bits<'static>, inv: Mat, smooth: bool) -> (Bits<'static>, Mat) {
+    type Copies = rustc_hash::FxHashMap<(u16, u32), &'static (Vec<u32>, u32, u32)>;
+    static KEPT: std::sync::LazyLock<std::sync::RwLock<Copies>> = std::sync::LazyLock::new(Default::default);
+    let n = mip_steps(bits.w, bits.h, &inv, smooth);
+    if n == 0 {
+        return (bits, inv);
+    }
+    let get = |n: u32| KEPT.read().unwrap().get(&(id, n)).copied();
+    let found = get(n).unwrap_or_else(|| {
+        let mut last: Option<&'static (Vec<u32>, u32, u32)> = None;
+        for i in 1..=n {
+            last = Some(get(i).unwrap_or_else(|| {
+                let made = match last {
+                    Some(l) => halve(&l.0, l.1, l.2),
+                    None => halve(bits.px, bits.w, bits.h),
+                };
+                // (another thread may have made it meanwhile)
+                *KEPT.write().unwrap().entry((id, i)).or_insert_with(|| Box::leak(Box::new(made)))
+            }));
+        }
+        last.unwrap()
+    });
+    let inv = mip_inv((bits.w, bits.h), (found.1, found.2), &inv);
+    (Bits { px: &found.0, w: found.1, h: found.2 }, inv)
+}
+
+/// A bitmap at half its size, rounded up: the rounded mean of each 2x2
+/// pixels (the last column and row stand in for ones missing).
+fn halve(src: &[u32], w: u32, h: u32) -> (Vec<u32>, u32, u32) {
+    let (w, h) = (w as usize, h as usize);
+    let (nw, nh) = (w.div_ceil(2), h.div_ceil(2));
+    let mut out = vec![0u32; nw * nh];
+    for y in 0..nh {
+        let (y0, y1) = (2 * y, (2 * y + 1).min(h - 1));
+        let (a, b) = (&src[y0 * w..][..w], &src[y1 * w..][..w]);
+        let o = &mut out[y * nw..][..nw];
+        halve_row(a, b, &mut o[..w / 2]);
+        if w % 2 == 1 {
+            halve_row(&[a[w - 1]; 2], &[b[w - 1]; 2], &mut o[w / 2..]);
+        }
+    }
+    (out, nw as u32, nh as u32)
+}
+
+crate::simd::wide! {
+    /// The rounded mean of each 2x2 pixels of two rows.
+    fn halve_row(a: &[u32], b: &[u32], out: &mut [u32]) {
+        let (a, b) = (a.as_chunks::<2>().0, b.as_chunks::<2>().0);
+        for ((o, a), b) in out.iter_mut().zip(a).zip(b) {
+            // two channels per word, 16 bits each
+            let lo = |p: u32| p & 0x00FF_00FF;
+            let hi = |p: u32| (p >> 8) & 0x00FF_00FF;
+            let l = lo(a[0]) + lo(a[1]) + lo(b[0]) + lo(b[1]) + 0x0002_0002;
+            let h = hi(a[0]) + hi(a[1]) + hi(b[0]) + hi(b[1]) + 0x0002_0002;
+            *o = ((l >> 2) & 0x00FF_00FF) | (((h >> 2) & 0x00FF_00FF) << 8);
+        }
+    }
 }
 
 pub enum Paint<'a> {
@@ -974,6 +1032,26 @@ mod tests {
                     let q = (255 << 24) | (c << 16) | (a << 8) | 128;
                     assert_eq!(blend(mode, p, q), blend_float(mode, p, q), "mode {mode}");
                     assert_eq!(blend(mode, q, p), blend_float(mode, q, p), "mode {mode}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn halving_takes_the_mean_of_four() {
+        for (w, h) in [(2u32, 2u32), (7, 5), (40, 31), (33, 2)] {
+            let px: Vec<u32> = (0..w * h).map(|i| i.wrapping_mul(2_654_435_761)).collect();
+            let (out, nw, nh) = halve(&px, w, h);
+            assert_eq!((nw, nh), (w.div_ceil(2), h.div_ceil(2)));
+            for y in 0..nh {
+                for x in 0..nw {
+                    let p = |x: u32, y: u32| px[(y.min(h - 1) * w + x.min(w - 1)) as usize];
+                    let q = [p(2 * x, 2 * y), p(2 * x + 1, 2 * y), p(2 * x, 2 * y + 1), p(2 * x + 1, 2 * y + 1)];
+                    let mut c = 0u32;
+                    for sh in [0, 8, 16, 24] {
+                        c |= ((q.iter().map(|p| (p >> sh) & 0xff).sum::<u32>() + 2) / 4) << sh;
+                    }
+                    assert_eq!(out[(y * nw + x) as usize], c);
                 }
             }
         }
