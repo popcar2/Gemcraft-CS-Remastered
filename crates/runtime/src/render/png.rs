@@ -35,3 +35,70 @@ pub fn encode(px: &[u32], w: u32, h: u32) -> Vec<u8> {
     chunk(&mut out, b"IEND", &[]);
     out
 }
+
+/// Decode an 8-bit RGB or RGBA, non-interlaced PNG to straight RGBA bytes
+/// (the kind AIR application icons are). Anything else gives None.
+pub fn decode(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    use std::io::Read;
+    let data = data.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
+    let (mut w, mut h, mut bpp, mut idat) = (0usize, 0usize, 0usize, Vec::new());
+    let mut i = 0;
+    while i + 8 <= data.len() {
+        let len = u32::from_be_bytes(data[i..i + 4].try_into().ok()?) as usize;
+        let body = data.get(i + 8..i + 8 + len)?;
+        match &data[i + 4..i + 8] {
+            b"IHDR" => {
+                let (depth, color, interlace) = (*body.get(8)?, *body.get(9)?, *body.get(12)?);
+                bpp = match (depth, color, interlace) {
+                    (8, 6, 0) => 4,
+                    (8, 2, 0) => 3,
+                    _ => return None,
+                };
+                w = u32::from_be_bytes(body[0..4].try_into().ok()?) as usize;
+                h = u32::from_be_bytes(body[4..8].try_into().ok()?) as usize;
+            }
+            b"IDAT" => idat.extend_from_slice(body),
+            b"IEND" => break,
+            _ => {}
+        }
+        i += 12 + len;
+    }
+    if bpp == 0 || w == 0 || h == 0 || w > 4096 || h > 4096 {
+        return None;
+    }
+    let stride = w * bpp;
+    let mut raw = Vec::new();
+    flate2::read::ZlibDecoder::new(&idat[..]).read_to_end(&mut raw).ok()?;
+    if raw.len() < (stride + 1) * h {
+        return None;
+    }
+    let mut prev = vec![0u8; stride];
+    let mut out = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        let filter = raw[y * (stride + 1)];
+        let mut line = raw[y * (stride + 1) + 1..(y + 1) * (stride + 1)].to_vec();
+        for x in 0..stride {
+            let a = if x >= bpp { line[x - bpp] as i16 } else { 0 };
+            let b = prev[x] as i16;
+            let c = if x >= bpp { prev[x - bpp] as i16 } else { 0 };
+            let add = match filter {
+                0 => 0,
+                1 => a,
+                2 => b,
+                3 => (a + b) / 2,
+                4 => {
+                    let p = a + b - c;
+                    let (pa, pb, pc) = ((p - a).abs(), (p - b).abs(), (p - c).abs());
+                    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+                }
+                _ => return None,
+            };
+            line[x] = line[x].wrapping_add(add as u8);
+        }
+        for px in line.chunks_exact(bpp) {
+            out.extend_from_slice(&[px[0], px[1], px[2], if bpp == 4 { px[3] } else { 255 }]);
+        }
+        prev = line;
+    }
+    Some((w as u32, h as u32, out))
+}

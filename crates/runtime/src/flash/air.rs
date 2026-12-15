@@ -41,6 +41,24 @@ pub fn app_id() -> &'static str {
     })
 }
 
+/// The application's icon file (the largest `<imageNxN>` under `<icon>` in
+/// META-INF/AIR/application.xml): the one AIR also built the exe's icon from.
+pub fn icon_file() -> Option<PathBuf> {
+    let dir = game_dir()?;
+    let xml = std::fs::read_to_string(dir.join("META-INF/AIR/application.xml")).ok()?;
+    let icon = xml.split("<icon>").nth(1)?.split("</icon>").next()?;
+    let mut best: Option<(u32, &str)> = None;
+    for part in icon.split("<image").skip(1) {
+        let Some((size, rest)) = part.split_once('>') else { continue };
+        let n: u32 = size.split('x').next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let path = rest.split('<').next().unwrap_or("").trim();
+        if !path.is_empty() && !path.contains("..") && best.map_or(true, |(b, _)| n > b) {
+            best = Some((n, path));
+        }
+    }
+    Some(dir.join(best?.1))
+}
+
 pub fn storage_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("GCCS_SAVE_DIR") {
         return PathBuf::from(d);
