@@ -129,10 +129,6 @@ pub fn field(c: *mut ClassRt, name: &str, default: Val, kind: u8) -> u32 {
     }
 }
 
-pub fn sconst_num(c: *mut ClassRt, name: &str, v: f64) {
-    sconst(c, name, Val::num(v));
-}
-
 pub fn sconst_int(c: *mut ClassRt, name: &str, v: i32) {
     sconst(c, name, Val::int(v));
 }

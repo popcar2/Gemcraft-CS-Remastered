@@ -18,7 +18,6 @@ pub enum Fill {
 pub struct Stroke {
     pub width: f64,
     pub color: u32,
-    pub pixel_hinting: bool,
     pub scale_mode: u8,
     pub caps: u8,
     pub joints: u8,
@@ -254,7 +253,6 @@ pub fn install(c: &mut Classes) {
         let s = Stroke {
             width: w.clamp(0.0, 255.0),
             color: argb(color, alpha),
-            pixel_hinting: arg_bool(a, 3, false),
             scale_mode,
             caps,
             joints,

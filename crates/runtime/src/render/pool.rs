@@ -133,11 +133,6 @@ unsafe impl<T> Send for SharedMut<T> {}
 unsafe impl<T> Sync for SharedMut<T> {}
 
 impl<T> SharedMut<T> {
-    /// (a method, so closures capture the whole Sync wrapper)
-    pub fn ptr(&self) -> *mut T {
-        self.0
-    }
-
     /// # Safety
     /// No two threads may use overlapping ranges at once.
     pub unsafe fn slice(&self, at: usize, len: usize) -> &mut [T] {

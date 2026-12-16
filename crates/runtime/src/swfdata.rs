@@ -22,7 +22,7 @@ pub enum Char {
     Text(&'static swf::Text),
     Font(&'static swf::Font<'static>),
     Sound(&'static swf::Sound<'static>),
-    Binary(&'static [u8]),
+    Binary,
 }
 
 pub enum BitmapSrc {
@@ -363,7 +363,7 @@ pub fn load(swf: &'static swf::Swf<'static>) {
                 l.chars.insert(s.id, Char::Sound(s));
             }
             Tag::DefineBinaryData(b) => {
-                l.chars.insert(b.id, Char::Binary(b.data));
+                l.chars.insert(b.id, Char::Binary);
             }
             Tag::SetBackgroundColor(c) => {
                 l.background = ((c.r as u32) << 16) | ((c.g as u32) << 8) | c.b as u32;

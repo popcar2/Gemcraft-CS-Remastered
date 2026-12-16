@@ -19,7 +19,6 @@ pub struct ScriptRt {
 
 pub struct AbcRt {
     pub abc: AbcFile,
-    pub strings: Vec<*mut Str>,
     pub string_vals: Vec<Val>,
     pub ns: Vec<NsId>,
     pub mns: Vec<Mn>,
@@ -114,29 +113,27 @@ pub fn load(abc: AbcFile, code: Vec<Option<CompiledFn>>) -> Box<AbcRt> {
     };
     let name_of = |i: u32| if i == 0 { std::ptr::null_mut() } else { strings[i as usize] };
 
-    let mut mns = vec![Mn { name: std::ptr::null_mut(), ns: NsSpec::One(NS_PUBLIC), rt_name: false, rt_ns: false, type_base: 0, type_param: 0 }];
+    let mut mns = vec![Mn { name: std::ptr::null_mut(), ns: NsSpec::One(NS_PUBLIC), type_base: 0, type_param: 0 }];
     for m in &pool.multinames {
         let mn = match m {
             Multiname::QName { namespace, name } | Multiname::QNameA { namespace, name } => {
-                Mn { name: name_of(name.0), ns: NsSpec::One(ns[namespace.0 as usize]), rt_name: false, rt_ns: false, type_base: 0, type_param: 0 }
+                Mn { name: name_of(name.0), ns: NsSpec::One(ns[namespace.0 as usize]), type_base: 0, type_param: 0 }
             }
             Multiname::RTQName { name } | Multiname::RTQNameA { name } => {
-                Mn { name: name_of(name.0), ns: NsSpec::One(NS_PUBLIC), rt_name: false, rt_ns: true, type_base: 0, type_param: 0 }
+                Mn { name: name_of(name.0), ns: NsSpec::One(NS_PUBLIC), type_base: 0, type_param: 0 }
             }
             Multiname::RTQNameL | Multiname::RTQNameLA => {
-                Mn { name: std::ptr::null_mut(), ns: NsSpec::One(NS_PUBLIC), rt_name: true, rt_ns: true, type_base: 0, type_param: 0 }
+                Mn { name: std::ptr::null_mut(), ns: NsSpec::One(NS_PUBLIC), type_base: 0, type_param: 0 }
             }
             Multiname::Multiname { namespace_set, name } | Multiname::MultinameA { namespace_set, name } => {
-                Mn { name: name_of(name.0), ns: nsset(namespace_set.0), rt_name: false, rt_ns: false, type_base: 0, type_param: 0 }
+                Mn { name: name_of(name.0), ns: nsset(namespace_set.0), type_base: 0, type_param: 0 }
             }
             Multiname::MultinameL { namespace_set } | Multiname::MultinameLA { namespace_set } => {
-                Mn { name: std::ptr::null_mut(), ns: nsset(namespace_set.0), rt_name: true, rt_ns: false, type_base: 0, type_param: 0 }
+                Mn { name: std::ptr::null_mut(), ns: nsset(namespace_set.0), type_base: 0, type_param: 0 }
             }
             Multiname::TypeName { base_type, parameters } => Mn {
                 name: std::ptr::null_mut(),
                 ns: NsSpec::One(NS_PUBLIC),
-                rt_name: false,
-                rt_ns: false,
                 type_base: base_type.0,
                 type_param: parameters.first().map(|p| p.0).unwrap_or(0),
             },
@@ -154,7 +151,6 @@ pub fn load(abc: AbcFile, code: Vec<Option<CompiledFn>>) -> Box<AbcRt> {
     let ntypes = mns.len();
     let mut rt = Box::new(AbcRt {
         abc,
-        strings,
         string_vals,
         ns,
         mns,
@@ -186,7 +182,7 @@ pub fn init_scripts() {
         let c = Box::into_raw(Box::new(ClassRt::new(name, format!("global${}", si), NS_PUBLIC, std::ptr::null_mut())));
         unsafe { (*c).sealed = false };
         vm_.all_classes.push(c);
-        let g = vm_.alloc(c, ObjKind::Global(si as u32));
+        let g = vm_.alloc(c, ObjKind::Global);
         let scope = vm_.new_scope(Val::obj(g), std::ptr::null_mut(), false);
         apply_traits(&s.traits, unsafe { &mut (*c).itraits }, scope, 0);
         fit_slots(g, unsafe { &(*c).itraits });
@@ -603,4 +599,13 @@ pub fn perf_map(a: &AbcRt, code_end: u64) {
         out += &format!("{p:x} {:x} as3:{}#{i}\n", end - p, names[i]);
     }
     let _ = std::fs::write(format!("/tmp/perf-{}.map", std::process::id()), out);
+    // the code itself, to disassemble at the addresses a profile names
+    // (file name holds the first address, in hex)
+    if let (Some(&(start, _)), Some(&(last, _))) = (at.first(), at.last()) {
+        let end = code_end.min(last + 0x10000);
+        if end > start {
+            let bytes = unsafe { std::slice::from_raw_parts(start as usize as *const u8, (end - start) as usize) };
+            let _ = std::fs::write(format!("/tmp/perf-{}.code-{start:x}", std::process::id()), bytes);
+        }
+    }
 }

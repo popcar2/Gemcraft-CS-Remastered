@@ -168,7 +168,6 @@ pub struct FontMetrics {
     pub em: f64,
     pub ascent: f64,
     pub descent: f64,
-    pub leading: f64,
     pub glyph_of: FxHashMap<u16, usize>,
     pub advances: Vec<f64>,
 }
@@ -188,13 +187,13 @@ pub fn font_metrics(id: u16) -> Option<&'static FontMetrics> {
     if !map.contains_key(&id) {
         let Some(Char::Font(f)) = lib().get(id) else { return None };
         let em = if f.version >= 3 { 20480.0 } else { 1024.0 };
-        let (ascent, descent, leading) = match &f.layout {
-            Some(l) => (l.ascent as f64, l.descent as f64, l.leading as f64),
-            None => (em * 0.9, em * 0.2, 0.0),
+        let (ascent, descent) = match &f.layout {
+            Some(l) => (l.ascent as f64, l.descent as f64),
+            None => (em * 0.9, em * 0.2),
         };
         let glyph_of = f.glyphs.iter().enumerate().map(|(i, g)| (g.code, i)).collect();
         let advances = f.glyphs.iter().map(|g| g.advance as f64).collect();
-        map.insert(id, FontMetrics { id, em, ascent, descent, leading, glyph_of, advances });
+        map.insert(id, FontMetrics { id, em, ascent, descent, glyph_of, advances });
     }
     map.get(&id)
 }

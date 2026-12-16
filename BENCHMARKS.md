@@ -25,6 +25,8 @@ but at the same point in the battle.
 |---|---|---|---|
 | Frame rate | 14.3 fps | 59.7 fps | 456 fps (402-496) |
 | Game logic | about 14 steps/s (half speed) | 30-31 steps/s | 30-31 steps/s |
+| Game frame (logic), CPU time | about 70 ms (median 67), drawing included | 12.6 ms (max 15.0) | 15.1 ms (max 17.1) |
+| Scene build per game frame | part of the 70 ms | 4.1 ms | 4.7 ms |
 | Gap between frames, 99% under | 153 ms | 21 ms | 36 ms (seen at 60 Hz) |
 | Longest freeze | 165 ms | 51 ms | 158 ms (seen at 60 Hz) |
 | CPU | 2.5 cores | 0.8 cores | 1.6 cores |
@@ -36,21 +38,14 @@ renders (`GCCS_GPU_STATS`), at about 1.9 ms of CPU each; the gap and freeze
 rows for it are measured on screen. The original has no uncapped mode: its
 30 fps limit is part of the game.
 
+Game frame times for the recomp are the per-second means from its own
+`[window]` stats line (`GCCS_WINDOW_STATS`) over the five minutes; the scene
+build is extra work on the same thread, so the game thread spends about 17 ms
+(vsync) or 20 ms (uncapped) of each 33 ms step. The original gives no such
+count. In Flash each picture is one game frame, logic and drawing together on
+one thread, so its figure is the time between its pictures as seen on screen
+(4,289 pictures; mean 69.7 ms, median 66.8 ms). That is a wall-clock time and
+includes drawing, so it is not a pure logic figure.
+
 The original's frame rate was steady over the five minutes (14.1-14.7 fps per
 minute), as was the recomp's with vsync on (59.5-59.9).
-
-## Recomp: typed translator, direct built-ins, faster scene builder
-
-Measured later on 2026-12-14, old and new build in turn, the same scripted
-battle and random seed. Means over 550 frames, at 2560x1440.
-
-| | Before | After |
-|---|---|---|
-| Game frame, 2,000 monsters | 5.9 ms | 3.7 ms |
-| Scene build, 2,000 monsters | 3.5 ms | 2.2 ms |
-| Game frame, modified game file (2,500 monsters) | 8.2 ms | 4.8 ms |
-| Scene build, modified game file | 4.6 ms | 2.8 ms |
-| Game frame, endurance battle, ordinary waves | 1.9 ms | 1.65 ms |
-| Game frame, 2,000 monsters, in a window | ~9.8 ms | ~6.0 ms |
-
-"Before" reads lower here than the 6.7 ms above: the machine was quieter.

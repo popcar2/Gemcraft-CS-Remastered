@@ -138,7 +138,7 @@ impl PropCache {
                 if let (Func::Native(f, name), false) = (m.f, crate::props::profile::on()) {
                     let r = vm().natives.entry(f as usize).or_insert_with(|| Box::new(NativeRef { f, name }));
                     c.call = fits;
-                    c.code = native_entry as usize as u64;
+                    c.code = native_entry as *const () as u64;
                     c.env = &**r as *const NativeRef as u64;
                 }
             }
@@ -182,18 +182,14 @@ pub struct Core {
     pub vector_int: *mut ClassRt,
     pub vector_uint: *mut ClassRt,
     pub vector_number: *mut ClassRt,
-    pub activation: *mut ClassRt,
     pub global: *mut ClassRt,
     pub scope: *mut ClassRt,
 }
 
 pub struct Names {
     pub empty: *mut Str,
-    pub length: *mut Str,
     pub to_string: *mut Str,
     pub value_of: *mut Str,
-    pub prototype: *mut Str,
-    pub constructor: *mut Str,
     pub message: *mut Str,
     pub name: *mut Str,
 }
@@ -279,17 +275,13 @@ impl Vm {
                 vector_int: std::ptr::null_mut(),
                 vector_uint: std::ptr::null_mut(),
                 vector_number: std::ptr::null_mut(),
-                activation: std::ptr::null_mut(),
                 global: std::ptr::null_mut(),
                 scope: std::ptr::null_mut(),
             },
             names: Names {
                 empty: std::ptr::null_mut(),
-                length: std::ptr::null_mut(),
                 to_string: std::ptr::null_mut(),
                 value_of: std::ptr::null_mut(),
-                prototype: std::ptr::null_mut(),
-                constructor: std::ptr::null_mut(),
                 message: std::ptr::null_mut(),
                 name: std::ptr::null_mut(),
             },
@@ -410,9 +402,14 @@ impl Vm {
 
     // ---------------------------------------------------------- GC
 
+    /// A collection: mark from the roots (the game waits), then sweep on
+    /// threads of their own (Heap::sweep). Returns what the previous
+    /// collection freed, if its sweep finished only now.
     pub fn collect(&mut self) -> (usize, usize) {
+        let before = self.heap.finish_sweep();
         let t0 = crate::window::hitch_clock();
-        let mut m = Marker::new();
+        self.heap.marked = !self.heap.marked;
+        let mut m = Marker::new(self.heap.marked);
         for &c in &self.all_classes {
             unsafe { (*c).trace(&mut m) };
         }
@@ -440,11 +437,21 @@ impl Vm {
         for h in self.weak_hooks.clone() {
             h();
         }
-        let n = self.heap.sweep();
+        let (n_obj, n_str) = (self.heap.objects.len(), self.heap.strings.len());
+        self.heap.sweep();
         let t2 = crate::window::hitch_clock();
+        if crate::log::env_flag!("GCCS_ALLOC_STATS") {
+            crate::gc::print_allocs();
+        }
         let ms = |a: f64, b: f64| (b - a) * 1000.0;
-        crate::window::hitch(&format!("collecting {} objects, {} strings: marking {:.1} ms, total", n.0, n.1, ms(t0, t1)), 0, ms(t0, t2));
-        n
+        crate::window::hitch(&format!("collecting among {n_obj} objects, {n_str} strings: marking {:.1} ms, total", ms(t0, t1)), 0, ms(t0, t2));
+        before
+    }
+
+    /// A whole collection, waiting for its sweep: what it freed.
+    pub fn collect_now(&mut self) -> (usize, usize) {
+        self.collect();
+        self.heap.finish_sweep()
     }
 }
 

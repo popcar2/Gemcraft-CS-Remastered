@@ -675,6 +675,52 @@ fn hi_queue(dst: &mut BmpData, hi: bool, src: Option<*const BmpData>, op: HiOp) 
 /// Memory held by all copies.
 static HI_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Pixel memory given to new bitmaps and copies since the last
+/// collection: bitmaps the game has let go are freed only by a
+/// collection, which counts objects, not pixels. The game makes its info
+/// panel as a new bitmap every frame while it is shown: their dead copies
+/// filled the budget, and the next panel got none (drawn at 1x, blurred).
+static PX_SINCE_GC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// GCCS_TRACE_HI: copies made since the last collection, by logical size.
+static HI_MADE: std::sync::Mutex<Vec<((u32, u32), usize)>> = std::sync::Mutex::new(Vec::new());
+
+fn hi_made(w: u32, h: u32) {
+    if crate::log::env_flag!("GCCS_TRACE_HI") {
+        let mut m = HI_MADE.lock().unwrap();
+        match m.iter_mut().find(|e| e.0 == (w, h)) {
+            Some(e) => e.1 += 1,
+            None => m.push(((w, h), 1)),
+        }
+    }
+}
+
+fn hi_added(bytes: usize) {
+    HI_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    HI_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PX_SINCE_GC.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a collection is due for the pixels' sake: a quarter of the
+/// copies' budget made since the last one, or the budget nearly full.
+pub fn hi_pressure() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (since, used, budget) = (PX_SINCE_GC.load(Relaxed), HI_BYTES.load(Relaxed), hi_budget());
+    since >= budget / 4 || (since >= 16 << 20 && used + budget / 8 > budget)
+}
+
+/// A collection ran.
+pub fn hi_collected() {
+    if crate::log::env_flag!("GCCS_TRACE_HI") {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut m = std::mem::take(&mut *HI_MADE.lock().unwrap());
+        m.sort_by(|a, b| b.1.cmp(&a.1));
+        m.truncate(8);
+        eprintln!("[hi] collection: {} MiB of pixels made since the last, {} MiB held; most made: {m:?}", PX_SINCE_GC.load(Relaxed) >> 20, HI_BYTES.load(Relaxed) >> 20);
+    }
+    PX_SINCE_GC.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Memory all copies may hold: GCCS_HI_BUDGET_MB, else 1536 MiB.
 fn hi_budget() -> usize {
     static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -792,6 +838,8 @@ impl BmpData {
     pub fn new(w: u32, h: u32, transparent: bool, fill: u32) -> BmpData {
         let c = premul(if transparent { fill } else { fill | 0xFF00_0000 });
         let version = crate::render::next_version();
+        // the pixels too are freed only by a collection
+        PX_SINCE_GC.fetch_add(w as usize * h as usize * 4, std::sync::atomic::Ordering::Relaxed);
         BmpData { w, h, transparent, px: vec![c; (w * h) as usize].into(), pending: None, disposed: false, locked: false, version, born: version, hi: None, content: None, content_ver: 0, clear_lo: None, log: None, lazy: false, in_lazy: false, feeds_gen: 0, turns: Turns::default(), sent_ver: 0, changes: Vec::new() }
     }
 
@@ -1114,8 +1162,8 @@ impl BmpData {
             }
             return false;
         }
-        HI_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-        HI_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        hi_added(bytes);
+        hi_made(self.w, self.h);
         self.decode();
         // a bitmap as it was made, all one color, needs no reading
         let blank = (self.version == self.born && !self.lazy && !self.px.busy_writing()).then(|| self.px[0]);
@@ -2196,11 +2244,38 @@ fn draw(t: Val, a: &[Val]) -> R {
     // vectors and text, or a bitmap with a copy of its own, are drawn into
     // this bitmap's copy at full resolution
     let crisp = crate::render::gains_resolution(source);
+    // trees, unless the player wants them sharper (Remaster Options): the
+    // copy is made from the logical pixels, enlarged as the ground they
+    // are drawn onto is, so the battlefield has one look
+    let soft = crisp && !crate::settings::sharp_trees() && is_tree(source);
     if crate::log::env_flag!("GCCS_TRACE_HI") && crisp && dst.hi.is_none() {
         let what = source.as_obj().map(|o| o.class().full_name.to_string()).unwrap_or_default();
         eprintln!("[hi] draw {what} into {}x{} at {:?}", w, h, (matrix.a, matrix.d, matrix.tx, matrix.ty));
     }
-    if dst.hi.is_some() || (crisp && dst.want_hi()) {
+    if soft && dst.hi.is_some() {
+        // the resampling filter reaches a few logical pixels past the
+        // drawing (see render::lanczos)
+        const REACH: f64 = 5.0;
+        let o = source.as_obj().unwrap() as *const Obj as *mut Obj;
+        let b = crate::render::reach_bounds(o, &matrix, 1.0, false, 0);
+        if !b.is_empty_bounds() {
+            let x0 = ((b.x0 - REACH).floor() as i32).max(clip.x0);
+            let y0 = ((b.y0 - REACH).floor() as i32).max(clip.y0);
+            let x1 = ((b.x1 + REACH).ceil() as i32).min(clip.x1);
+            let y1 = ((b.y1 + REACH).ceil() as i32).min(clip.y1);
+            dst.touch_rect(x0, y0, x1, y1);
+        }
+    } else if dst.hi.is_some() || (crisp && dst.want_hi()) {
+        // where it can have drawn: the GPU is sent that part again (blood
+        // splatted onto the ground at every kill sent the whole copy)
+        let reach = drawn_reach(source, &matrix).map(|r| {
+            const REACH: f64 = 5.0;
+            let x0 = ((r.x0 - REACH).floor().max(-1e9) as i32).max(clip.x0).max(0);
+            let y0 = ((r.y0 - REACH).floor().max(-1e9) as i32).max(clip.y0).max(0);
+            let x1 = ((r.x1 + REACH).ceil().min(1e9) as i32).min(clip.x1).min(w);
+            let y1 = ((r.y1 + REACH).ceil().min(1e9) as i32).min(clip.y1).min(h);
+            (x0, y0, x1, y1)
+        });
         let hi = dst.hi.as_deref_mut().unwrap();
         let hm = geom::Mat { a: hi.sx, d: hi.sy, ..geom::Mat::IDENTITY }.mul(&matrix);
         let (x0, y0, x1, y1) = hi.rect(clip.x0, clip.y0, clip.x1, clip.y1);
@@ -2217,9 +2292,37 @@ fn draw(t: Val, a: &[Val]) -> R {
                 }
             }
         }
+        if let Some((x0, y0, x1, y1)) = reach.filter(|_| !crate::log::env_flag!("GCCS_DRAW_SENDS_ALL")) {
+            let sent = dst.sent_ver;
+            dst.touch_hi();
+            dst.sent_ver = sent;
+            dst.changed(x0, y0, x1, y1);
+            return Ok(Val::UNDEF);
+        }
     }
     dst.touch_hi();
     Ok(Val::UNDEF)
+}
+
+/// Where draw() can change pixels drawing `source` with `m` (logical
+/// pixels, before clipping), when that is known.
+fn drawn_reach(source: Val, m: &geom::Mat) -> Option<geom::Rect> {
+    if let Some(b) = bmp_ptr_lazy(source) {
+        let b = unsafe { &*b };
+        return Some(m.transform_rect(&geom::Rect::xywh(0.0, 0.0, b.w as f64, b.h as f64)));
+    }
+    let o = source.as_obj()?;
+    super::display::try_disp(source)?;
+    let r = crate::render::reach_bounds(o as *const Obj as *mut Obj, m, 1.0, false, 0);
+    let ok = |v: f64| v.is_finite();
+    (ok(r.x0) && ok(r.y0) && ok(r.x1) && ok(r.y1)).then_some(r)
+}
+
+/// The game's tree pieces (TreePlanter draws them into the bitmaps trees
+/// are made in).
+fn is_tree(source: Val) -> bool {
+    const TREE: &str = "com.giab.games.gccs.steam.mcDyn::McTreeParts";
+    source.as_obj().is_some_and(|o| !o.class.is_null() && &*o.class().full_name == TREE)
 }
 
 fn filter_arg(v: Val) -> RF<Filter> {
@@ -2303,6 +2406,52 @@ fn apply_filter_now(t: Val, a: &[Val]) -> R {
             }
             dst.touch_hi();
             return Ok(Val::UNDEF);
+        }
+        // the same from another bitmap of the same size, all of it (the
+        // game recolors its map so as the weather changes): row by row
+        if src_v != t && (sx, sy, dx, dy) == (0, 0, 0.0, 0.0) && !crate::log::env_flag!("GCCS_FILTER_LAYERS") {
+            let dst = bmp(t)?;
+            let src = bmp_r(src_v)?;
+            let (bw, bh) = (dst.w, dst.h);
+            let same_hi = match (dst.hi.as_deref(), src.hi.as_deref()) {
+                (Some(a), Some(b)) => (a.w, a.h, a.sx.to_bits(), a.sy.to_bits()) == (b.w, b.h, b.sx.to_bits(), b.sy.to_bits()),
+                (None, None) => true,
+                _ => false,
+            };
+            if (src.w, src.h) == (bw, bh) && (sw, sh) == (bw as i32, bh as i32) && same_hi && !std::ptr::eq(dst, src) {
+                dst.decode();
+                dst.born = 0;
+                src.decode();
+                let opaque = !dst.transparent;
+                let op = |f: Filter| {
+                    move |to: &mut Band, from: &[Source]| {
+                        let w = to.w as usize;
+                        let (y0, y1) = (to.y0, to.y1);
+                        let (rows, _) = to.rows(y0, y1);
+                        rows.copy_from_slice(&from[0].px[y0 as usize * w..y1 as usize * w]);
+                        crate::render::filters::apply(&f, rows, w, rows.len() / w);
+                        if opaque {
+                            rows.iter_mut().for_each(|p| *p |= 0xFF00_0000);
+                        }
+                    }
+                };
+                let size = (bw, bh);
+                if work::enabled() {
+                    work::rows(&mut dst.px, size, &mut [(&mut src.px, size)], (bw * bh) as usize, true, Box::new(op(f.clone())));
+                } else {
+                    work::now(&mut dst.px, size, &[(&mut src.px, size)], op(f.clone()));
+                }
+                if let (Some(hi), Some(shi)) = (dst.hi.as_deref_mut(), src.hi.as_deref_mut()) {
+                    let size = (hi.w, hi.h);
+                    if work::enabled() {
+                        work::rows(&mut hi.px, size, &mut [(&mut shi.px, size)], (size.0 * size.1) as usize, false, Box::new(op(f.clone())));
+                    } else {
+                        work::now(&mut hi.px, size, &[(&mut shi.px, size)], op(f.clone()));
+                    }
+                }
+                dst.touch_hi();
+                return Ok(Val::UNDEF);
+            }
         }
     }
     flush_hi();
@@ -2622,8 +2771,8 @@ pub fn install(c: &mut Classes) {
         if let Some(hi) = src.hi.as_deref_mut() {
             let bytes = hi.px.size() * 4;
             if HI_BYTES.load(std::sync::atomic::Ordering::Relaxed) + bytes <= hi_budget() {
-                HI_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-                HI_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                hi_added(bytes);
+                hi_made(src.w, src.h);
                 let mut h = Hi::new(hi.w, hi.h, hi.sx, hi.sy, Vec::new());
                 h.px = copy_plane(&mut hi.px, (hi.w, hi.h));
                 n.hi = Some(Box::new(h));

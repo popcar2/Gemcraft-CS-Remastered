@@ -1,7 +1,7 @@
 //! Paints (solid, gradient, bitmap), color transforms and blend modes, all on
 //! premultiplied 0xAARRGGBB pixels.
 
-use crate::flash::bitmapdata::{premul, unmul};
+use crate::flash::bitmapdata::premul;
 use crate::flash::geom::{CxForm, Mat};
 
 // ------------------------------------------------------------------ color transforms
@@ -51,14 +51,16 @@ impl Cx {
     }
 
     /// Transform a premultiplied pixel.
+    #[cfg(test)]
     #[inline]
     pub fn apply(&self, p: u32) -> u32 {
         self.prepare().apply(p)
     }
 
     /// `apply` without its shortcuts, channel by channel (the reference).
+    #[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse4.1"))))]
     pub fn apply_scalar(&self, p: u32) -> u32 {
-        premul(self.apply_straight(unmul(p)))
+        premul(self.apply_straight(crate::flash::bitmapdata::unmul(p)))
     }
 
     /// The transform made ready for many pixels.

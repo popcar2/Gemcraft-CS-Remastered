@@ -306,7 +306,7 @@ fn prune_weak() {
     if !has_player() {
         return;
     }
-    player().clips.retain(|&o| unsafe { (*o).mark.get() });
+    player().clips.retain(|&o| crate::gc::reached(o));
 }
 
 fn init_player() {
@@ -414,12 +414,19 @@ pub fn is_on_stage(o: *mut Obj) -> bool {
 }
 
 /// The timelines that are not on the stage.
-fn clips_off_stage() -> Vec<*mut Obj> {
+/// Off-stage clips (`pending`: only those with a frame script waiting,
+/// the only ones the script phase runs; scripts run there cannot leave
+/// another clip's waiting, as a goto runs them at once).
+fn clips_off_stage(pending: bool) -> Vec<*mut Obj> {
     // clips made together mostly share their parent: one walk for all
     let mut last = (std::ptr::null_mut(), false);
     let p = player();
     let off = |&o: &*mut Obj| {
-        let parent = disp(unsafe { &*o }).parent;
+        let d = disp(unsafe { &*o });
+        if pending && !d.clip.as_ref().is_some_and(|c| c.script_pending) {
+            return false;
+        }
+        let parent = d.parent;
         if parent.is_null() {
             return o != p.stage;
         }
@@ -429,6 +436,12 @@ fn clips_off_stage() -> Vec<*mut Obj> {
         !last.1
     };
     p.clips.iter().copied().filter(off).collect()
+}
+
+/// The clips with no parent (but the stage): roots of off-stage trees.
+fn clips_without_parent() -> Vec<*mut Obj> {
+    let p = player();
+    p.clips.iter().copied().filter(|&o| o != p.stage && disp(unsafe { &*o }).parent.is_null()).collect()
 }
 
 fn is_ancestor(a: *mut Obj, of: *mut Obj) -> bool {
@@ -962,8 +975,8 @@ pub fn run_frame() {
     let p = player();
     // enter: advance timelines on stage, then orphans
     advance_tree(p.stage);
-    let orphans = clips_off_stage();
-    for o in orphans {
+    for o in clips_without_parent() {
+        // (one advanced before may have taken it in)
         if disp(unsafe { &*o }).parent.is_null() {
             advance_tree(o);
         }
@@ -972,8 +985,7 @@ pub fn run_frame() {
     broadcast("frameConstructed");
     // frame scripts
     run_scripts_tree(player().stage);
-    let orphans = clips_off_stage();
-    for o in orphans {
+    for o in clips_off_stage(true) {
         report(run_own_script(o), "a frame script");
     }
     broadcast("exitFrame");

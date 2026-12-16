@@ -187,7 +187,30 @@ pub struct Sprites {
     pub k: (f64, f64),
     pub fill: u32,
     pub smooth: bool,
-    pub ops: Vec<SpriteOp>,
+    pub ops: SpriteOps,
+}
+
+/// A drawing's sprite ops, which may still be being made on the sprite
+/// thread (reading them waits for it).
+pub struct SpriteOps {
+    /// how many there are
+    pub n: usize,
+    /// made on the sprite thread
+    pub away: bool,
+    pub v: std::sync::Arc<std::sync::OnceLock<Vec<SpriteOp>>>,
+}
+
+impl SpriteOps {
+    pub fn len(&self) -> usize {
+        self.n
+    }
+}
+
+impl std::ops::Deref for SpriteOps {
+    type Target = Vec<SpriteOp>;
+    fn deref(&self) -> &Vec<SpriteOp> {
+        self.v.wait()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -262,7 +285,7 @@ pub fn scene_print(s: &Scene) -> (u64, usize) {
                     }
                     Item::Sprites(sp) => {
                         self.sprites += sp.ops.len();
-                        for op in &sp.ops {
+                        for op in sp.ops.iter() {
                             match op {
                                 SpriteOp::Copy { src, sx, sy, w, h, dst, pdst, blend, alpha, turn } => {
                                     self.t(src.tex);

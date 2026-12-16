@@ -1,4 +1,4 @@
-//! gccs-native: a native player for GemCraft: Chasing Shadows.
+//! Gemcraft-CS-Remastered: a native player for GemCraft: Chasing Shadows.
 //!
 //! Put this executable in the game's folder and run it. It translates the
 //! game's ActionScript into native code on first launch (cached afterwards)
@@ -19,6 +19,7 @@ mod loader;
 mod log;
 mod memstats;
 mod object;
+mod oscursor;
 mod pacing;
 mod props;
 mod remaster;
@@ -255,6 +256,8 @@ pub fn frame() -> bool {
     flash::bitmapdata::flush_hi();
     flash::media::tick();
     flash::steam::tick();
+    // the last collection's sweep, once its lists are split
+    vm().heap.poll_sweep(false);
     if vm().heap.should_collect() {
         vm().collect();
     }
@@ -372,7 +375,7 @@ fn run_headless(frames: u32, script: &[(u32, Step)], k: f64) -> i32 {
         let p = |q: f64| logic_ms[((n - 1) as f64 * q) as usize];
         eprintln!("[bench] {n} game frames: mean {mean:.2} ms, p50 {:.2}, p95 {:.2}, max {:.2}", p(0.5), p(0.95), p(1.0));
     }
-    let (o, s) = vm().collect();
+    let (o, s) = vm().collect_now();
     eprintln!(
         "ran {frames} frames; {} live objects after collecting {o} objects and {s} strings",
         vm().heap.objects.len()

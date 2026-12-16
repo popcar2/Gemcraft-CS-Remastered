@@ -11,6 +11,9 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
+/// Folder name for this program's cache and (on Linux) data folders.
+pub const APP_DIR: &str = "Gemcraft-CS-Remastered";
+
 pub const SWF_NAME: &str = "gc-cs-steam.swf";
 
 pub struct Options {
@@ -110,7 +113,7 @@ pub fn parse_args() -> Result<Options, String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: gccs-native [path/to/{SWF_NAME}] [options]\n\n\
+                    "usage: Gemcraft-CS-Remastered [path/to/{SWF_NAME}] [options]\n\n\
                      Put this program in the game's folder and run it.\n\n\
                      options:\n  \
                      --recompile       ignore the code cache and translate again\n  \
@@ -208,14 +211,14 @@ fn cache_dirs() -> Vec<PathBuf> {
     }
     #[cfg(windows)]
     if let Some(d) = std::env::var_os("LOCALAPPDATA") {
-        v.push(PathBuf::from(d).join("gccs-native"));
+        v.push(PathBuf::from(d).join(APP_DIR));
     }
     #[cfg(not(windows))]
     {
         if let Some(d) = std::env::var_os("XDG_CACHE_HOME") {
-            v.push(PathBuf::from(d).join("gccs-native"));
+            v.push(PathBuf::from(d).join(APP_DIR));
         } else if let Some(h) = std::env::var_os("HOME") {
-            v.push(PathBuf::from(h).join(".cache/gccs-native"));
+            v.push(PathBuf::from(h).join(".cache").join(APP_DIR));
         }
     }
     v

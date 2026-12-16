@@ -26,7 +26,7 @@ pub fn tick(frame: u32) {
         return;
     }
     let t0 = crate::clock::ticks();
-    let (freed, freed_s) = vm().collect();
+    let (freed, freed_s) = vm().collect_now();
     let gc_ms = crate::clock::ticks_to_ms(crate::clock::ticks().wrapping_sub(t0));
     let v = vm();
     let mut by: rustc_hash::FxHashMap<&str, usize> = Default::default();
@@ -73,13 +73,14 @@ pub fn tick(frame: u32) {
     top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
     let mib = |b: usize| b as f64 / (1 << 20) as f64;
     eprintln!(
-        "[mem] frame {frame} (rss {} MiB): {} objects (gc freed {freed}, {freed_s} strings in {gc_ms:.1} ms), {} strings ({} interned), {elems} elements, {dynp} dynamic, {listeners} listeners; {bmps} bitmaps {:.0} MiB + {:.0} MiB copies, {ops} logged ops {logs:?}, {turns} turns; longest arrays {arrays:?}",
+        "[mem] frame {frame} (rss {} MiB): {} objects (gc freed {freed}, {freed_s} strings in {gc_ms:.1} ms), {} strings ({} interned), {elems} elements, {dynp} dynamic, {listeners} listeners; {bmps} bitmaps {:.0} MiB + {:.0} MiB copies ({:.0} MiB counted), {ops} logged ops {logs:?}, {turns} turns; longest arrays {arrays:?}",
         std::fs::read_to_string("/proc/self/statm").ok().and_then(|s| s.split_whitespace().nth(1)?.parse::<usize>().ok()).map_or(0, |p| p * 4096 >> 20),
         v.heap.objects.len(),
         v.heap.strings.len(),
         v.interned.len(),
         mib(px * 4),
         mib(hi * 4),
+        mib(crate::flash::bitmapdata::hi_usage().1),
     );
     big.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     {

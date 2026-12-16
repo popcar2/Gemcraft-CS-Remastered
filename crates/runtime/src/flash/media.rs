@@ -21,7 +21,6 @@ impl NativeData for SoundData {
 }
 
 pub struct ChannelData {
-    pub sound: Option<u16>,
     pub started: f64,
     pub start_offset: f64,
     pub length_ms: f64,
@@ -160,7 +159,6 @@ fn new_channel(sound: Option<u16>, length: f64, start: f64, loops: i32, transfor
         eprintln!("[sound] play {sound:?} ({length:.0} ms) from {start} ms, {loops} loops, gain {:?} -> voice {voice}", gains(transform));
     }
     f.ext = Some(Box::new(ChannelData {
-        sound,
         started: now_ms(),
         start_offset: start.clamp(0.0, length.max(0.0)),
         length_ms: length,

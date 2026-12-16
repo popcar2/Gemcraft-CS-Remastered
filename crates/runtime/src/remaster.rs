@@ -1,5 +1,6 @@
 //! "Remaster Options": a section of our own at the end of the game's Options
-//! screen, with a vsync switch, a frame rate limit and the Lanczos filter.
+//! screen, with a vsync switch, a frame rate limit, the Lanczos filter and
+//! sharper trees.
 //!
 //! It is made of the game's own pieces (its section title and option panel
 //! classes), added to the list the Options screen scrolls, so it looks and
@@ -55,6 +56,7 @@ struct Parts {
     vsync: Val,
     fps: Val,
     lanczos: Val,
+    trees: Val,
     /// the limit's panel: the chosen value
     value: Val,
     /// the list of choices, and its option panels in order
@@ -71,7 +73,7 @@ fn state() -> &'static mut State {
 
 fn trace(m: &mut Marker) {
     if let Some(p) = &state().parts {
-        for v in [p.mc, p.scr, p.vsync, p.fps, p.lanczos, p.value, p.list].into_iter().chain(p.rows) {
+        for v in [p.mc, p.scr, p.vsync, p.fps, p.lanczos, p.trees, p.value, p.list].into_iter().chain(p.rows) {
             m.val(v);
         }
     }
@@ -165,6 +167,7 @@ fn build() -> RF<Option<Parts>> {
     let vsync = panel("Vertical sync", LEFT_X, y + LINE)?;
     let fps = panel("Max FPS", RIGHT_X, y + LINE)?;
     let lanczos = panel("Apply Lanczos filter", LEFT_X, y + 2.0 * LINE)?;
+    let trees = panel("Sharper trees", RIGHT_X, y + 2.0 * LINE)?;
 
     // the chosen value: a panel's text (it brings the game's font), right
     // of the label, and an arrow in the panel's box
@@ -181,7 +184,7 @@ fn build() -> RF<Option<Parts>> {
     set(arrow, "y", Val::num(5.0))?;
     call(fps, "addChild", &[arrow])?;
 
-    for item in [title, vsync, fps, lanczos] {
+    for item in [title, vsync, fps, lanczos, trees] {
         call(items, "push", &[item])?;
         call(cnt, "addChild", &[item])?;
     }
@@ -209,12 +212,13 @@ fn build() -> RF<Option<Parts>> {
     on(get(vsync, "plate")?, "click", false, "vsync clicked", vsync_clicked)?;
     on(get(fps, "plate")?, "click", false, "limit clicked", fps_clicked)?;
     on(get(lanczos, "plate")?, "click", false, "lanczos clicked", lanczos_clicked)?;
+    on(get(trees, "plate")?, "click", false, "trees clicked", trees_clicked)?;
     // a press anywhere else closes the list (on the stage itself there is
     // no capture phase)
     let stage = Val::obj(display::player().stage);
     on(stage, "mouseDown", true, "pressed", pressed)?;
     on(stage, "mouseDown", false, "pressed", pressed)?;
-    Ok(Some(Parts { mc, scr, vsync, fps, lanczos, value, list, rows }))
+    Ok(Some(Parts { mc, scr, vsync, fps, lanczos, trees, value, list, rows }))
 }
 
 /// Show the current settings.
@@ -222,6 +226,7 @@ fn show(p: &Parts) -> RF<()> {
     let frame = |on: bool| [Val::int(if on { 2 } else { 1 })];
     call(get(p.vsync, "btn")?, "gotoAndStop", &frame(settings::vsync()))?;
     call(get(p.lanczos, "btn")?, "gotoAndStop", &frame(settings::lanczos()))?;
+    call(get(p.trees, "btn")?, "gotoAndStop", &frame(settings::sharp_trees()))?;
     set(p.value, "text", text(&settings::fps_label(settings::max_fps())))?;
     // text fields keep 2 pixels around their text
     let w = num(p.value, "textWidth")?;
@@ -262,6 +267,14 @@ fn vsync_clicked(_: Val, _: &[Val]) -> R {
 fn lanczos_clicked(_: Val, _: &[Val]) -> R {
     if let Some(p) = state().parts {
         settings::set_lanczos(!settings::lanczos());
+        show(&p)?;
+    }
+    Ok(Val::UNDEF)
+}
+
+fn trees_clicked(_: Val, _: &[Val]) -> R {
+    if let Some(p) = state().parts {
+        settings::set_sharp_trees(!settings::sharp_trees());
         show(&p)?;
     }
     Ok(Val::UNDEF)
@@ -368,6 +381,8 @@ fn update(p: &Parts, shown: bool) -> RF<()> {
         show_info(p, "Most frames drawn per second. Movement is smoothed up to this rate; the game's speed does not change.\n\nWith vertical sync on, the screen's refresh rate is the upper limit")?;
     } else if lit(p.lanczos)? {
         show_info(p, "Enlarges the game's low-resolution pictures (such as the battlefield ground) smoothly with a Lanczos filter, instead of as blocky squares.\n\nPictures already made keep their look until the game makes them again (for example, at the next battle)")?;
+    } else if lit(p.trees)? {
+        show_info(p, "Draws the battlefield's trees at the screen's full resolution.\n\nWhen off, trees are drawn at the game's own resolution and enlarged like the ground around them, so the whole battlefield has the same look.\n\nTakes effect at the next battle")?;
     }
     Ok(())
 }

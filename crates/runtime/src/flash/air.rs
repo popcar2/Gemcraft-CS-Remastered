@@ -3,8 +3,9 @@
 //! The game keeps its saves in `File.applicationStorageDirectory`. That is
 //! AIR's own folder on Windows (`%APPDATA%\<app id>\Local Store`), so
 //! existing saves keep working; on Linux it is
-//! `~/.local/share/gccs-native/Local Store`, filled once from the game's
-//! Proton prefix if the Windows version was played there. `GCCS_SAVE_DIR`
+//! `~/.local/share/Gemcraft-CS-Remastered/Local Store`, filled once from
+//! the folder older builds used (`~/.local/share/gccs-native`) or else from
+//! the game's Proton prefix if the Windows version was played there. `GCCS_SAVE_DIR`
 //! overrides both (tests use it).
 
 use std::path::{Path, PathBuf};
@@ -50,26 +51,61 @@ pub fn storage_dir() -> PathBuf {
             return PathBuf::from(a).join(app_id()).join("Local Store");
         }
     }
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("gccs-native").join("Local Store")
+    data_base().join(crate::launch::APP_DIR).join("Local Store")
 }
 
-/// Linux: saves made by the Windows version under Proton live in the
-/// game's Proton prefix. When the native save folder holds no files yet,
-/// they are copied over once. Existing files are never overwritten.
+/// Linux: `$XDG_DATA_HOME`, else `~/.local/share`.
+fn data_base() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Linux: older builds were named gccs-native and kept their saves and
+/// settings in `~/.local/share/gccs-native`. When the new save folder holds
+/// no files yet, the old folder's top-level files (settings) and its
+/// `Local Store` are copied over once. The old folder is left as it is and
+/// existing files are never overwritten.
+fn import_old_folder(dst: &Path) -> bool {
+    let old = data_base().join("gccs-native");
+    let src = old.join("Local Store");
+    if !has_files(&src) {
+        return false;
+    }
+    let mut n = 0;
+    let mut copy = || -> std::io::Result<()> {
+        n += copy_missing(&src, dst)?;
+        let Some(top) = dst.parent() else { return Ok(()) };
+        for e in std::fs::read_dir(&old)?.flatten() {
+            let to = top.join(e.file_name());
+            if e.file_type()?.is_file() && !to.exists() {
+                std::fs::copy(e.path(), &to)?;
+                n += 1;
+            }
+        }
+        Ok(())
+    };
+    match copy() {
+        Ok(()) => eprintln!("[saves] copied {n} file(s) from {}", old.display()),
+        Err(e) => eprintln!("[saves] could not copy the saves from {}: {e}", old.display()),
+    }
+    true
+}
+
+/// Linux: fill an empty save folder once, from older builds' folder if there
+/// is one, else from the game's Proton prefix (saves made by the Windows
+/// version under Proton). Existing files are never overwritten.
 pub fn import_proton_saves() {
     if !cfg!(target_os = "linux") || std::env::var_os("GCCS_SAVE_DIR").is_some() {
         return;
     }
-    let Some(game) = game_dir() else { return };
-    let Some(src) = proton_storage(&game) else { return };
     let dst = storage_dir();
-    if has_files(&dst) {
+    if has_files(&dst) || import_old_folder(&dst) {
         return;
     }
+    let Some(game) = game_dir() else { return };
+    let Some(src) = proton_storage(&game) else { return };
     match copy_missing(&src, &dst) {
         Ok(0) => {}
         Ok(n) => eprintln!("[saves] copied {n} file(s) from the Proton prefix ({})", src.display()),

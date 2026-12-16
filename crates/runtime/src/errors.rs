@@ -50,7 +50,7 @@ fn error_id(msg: &str) -> i32 {
 pub fn new_error(kind: ErrKind, msg: &str) -> Val {
     let c = unsafe { ERRORS.classes[kind as usize] };
     let vm_ = vm();
-    let o = vm_.alloc(c, ObjKind::Error { stack: String::new() });
+    let o = vm_.alloc(c, ObjKind::Error);
     let v = Val::obj(o);
     let m = vm_.str_val(msg);
     init_error(v, m, Val::int(error_id(msg)));

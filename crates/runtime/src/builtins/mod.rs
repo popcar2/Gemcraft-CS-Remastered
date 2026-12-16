@@ -182,10 +182,6 @@ pub fn getter(c: *mut ClassRt, name: &'static str, f: NativeFn) {
     set_accessor(unsafe { &mut (*c).itraits }, name, Some(f), None);
 }
 
-pub fn setter(c: *mut ClassRt, name: &'static str, f: NativeFn) {
-    set_accessor(unsafe { &mut (*c).itraits }, name, None, Some(f));
-}
-
 pub fn accessor(c: *mut ClassRt, name: &'static str, get: NativeFn, set: NativeFn) {
     set_accessor(unsafe { &mut (*c).itraits }, name, Some(get), Some(set));
 }
@@ -230,11 +226,8 @@ pub fn install() {
     assert!(p == NS_PUBLIC && as3 == NS_AS3);
     vm_.names = crate::vm::Names {
         empty: e,
-        length: vm_.intern("length"),
         to_string: vm_.intern("toString"),
         value_of: vm_.intern("valueOf"),
-        prototype: vm_.intern("prototype"),
-        constructor: vm_.intern("constructor"),
         message: vm_.intern("message"),
         name: vm_.intern("name"),
     };
@@ -257,7 +250,7 @@ pub fn install() {
     vm_.core.class = class;
     vm_.core.global = global;
     vm_.core.scope = scope;
-    vm_.native_global = vm_.alloc(global, ObjKind::Global(u32::MAX));
+    vm_.native_global = vm_.alloc(global, ObjKind::Global);
     for c in [object, class] {
         make_class_object(c);
         let n = unsafe { (*c).name };

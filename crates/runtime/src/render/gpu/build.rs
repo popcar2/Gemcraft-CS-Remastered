@@ -4,9 +4,10 @@
 //! the GPU from the outlines recorded here.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use rustc_hash::FxHashMap;
 
-use super::{Item, Layer, Node, Scene, SpriteOp, SpriteTurn, Sprites, SrcTex, TexId, TexOp, Tf};
+use super::{Item, Layer, Node, Scene, SpriteOp, SpriteOps, SpriteTurn, Sprites, SrcTex, TexId, TexOp, Tf};
 use crate::flash::bitmapdata::{bmp_ptr, bmp_ptr_lazy, turns_gen, BmpData, LogOp, Turn};
 use crate::gc::Val;
 use crate::flash::display::{disp, local_bounds, player, self_bounds, DKind, Disp};
@@ -164,8 +165,137 @@ impl LogPos {
 
 struct LogEntry {
     epoch: u64,
-    ops: Vec<LogPos>,
+    /// (made on the sprite thread for a big log)
+    ops: Arc<std::sync::OnceLock<Vec<LogPos>>>,
     used: u64,
+}
+
+/// Sprite logs with at least this many sprites are finished on the
+/// sprite thread.
+const SPRITES_AWAY: usize = 2000;
+
+/// What sprite_ops needs of a log operation, its textures looked up
+/// (Skip: one not drawn).
+#[derive(Clone, Copy)]
+enum WOp {
+    Copy { src: SrcTex, sx: i32, sy: i32, w: i32, h: i32, blend: bool, alpha: Option<(SrcTex, i32, i32)> },
+    Fill { x0: i32, y0: i32, x1: i32, y1: i32, c: u32 },
+    Skip,
+}
+
+/// The rest of Builder::sprites' work on one log, which needs no game
+/// state: matching each sprite with its earlier self, the places and
+/// angles shown, the ops for the GPU.
+struct SpriteJob {
+    wops: Vec<WOp>,
+    pos: Vec<LogPos>,
+    parts: Vec<Option<Part>>,
+    prev: Option<LogEntry>,
+    epoch: u64,
+    interp: bool,
+    frames: Vec<Arc<Frames>>,
+    frame: u64,
+    size: (u32, u32),
+}
+
+impl SpriteJob {
+    fn run(self) -> (Vec<SpriteOp>, Vec<LogPos>) {
+        let SpriteJob { wops, mut pos, parts, prev, epoch, interp, frames, frame, size } = self;
+        // (the one before is done first, on the same thread)
+        let prev = prev.as_ref().map(|p| (p.epoch, p.ops.wait()));
+        // each sprite's earlier self, if any
+        let matched: Vec<Option<usize>> = match prev {
+            Some((e, p)) if e == epoch => (0..pos.len()).map(|i| (i < p.len()).then_some(i)).collect(),
+            Some((_, p)) if interp => match_sprites(&pos, p),
+            _ => vec![None; pos.len()],
+        };
+        let same = prev.is_some_and(|p| p.0 == epoch);
+        // shown positions (and angles) now and a frame earlier
+        let mut pest: Vec<(f64, f64)> = Vec::with_capacity(pos.len());
+        let mut pshown: Vec<f64> = Vec::with_capacity(pos.len());
+        for (i, m) in matched.iter().enumerate() {
+            match (m, prev) {
+                (Some(j), Some((_, p))) => {
+                    let before = &p[*j];
+                    if same {
+                        // nothing was drawn again: it stays where it is shown
+                        pos[i] = *before;
+                    } else {
+                        pos[i] = pos[i].after(before);
+                    }
+                    pest.push(before.est);
+                    pshown.push(if before.key == pos[i].key { before.shown } else { pos[i].shown });
+                }
+                _ => {
+                    pest.push(pos[i].est);
+                    pshown.push(pos[i].shown);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(wops.len());
+        for (i, op) in wops.iter().enumerate() {
+            match *op {
+                WOp::Copy { src, mut sx, mut sy, mut w, mut h, blend, mut alpha } => {
+                    let p = &pos[i];
+                    let (mut dst, mut pdst) = (p.est, pest[i]);
+                    let mut turn = None;
+                    if p.key != 0 {
+                        // the frame turned closest to the angle shown,
+                        // turned the rest of the way about its pivot
+                        if let Some((f, x, y)) = parts[i].as_ref().and_then(|t| turned_frame(&frames, t, w, h, p.shown)) {
+                            let (ox, oy) = (f.rect.0 - x, f.rect.1 - y);
+                            (sx, sy, w, h) = (sx + ox, sy + oy, f.rect.2 - f.rect.0, f.rect.3 - f.rect.1);
+                            if let Some((_, ax, ay)) = alpha.as_mut() {
+                                (*ax, *ay) = (*ax + ox, *ay + oy);
+                            }
+                            let pv = (f.pivot.0 - f.rect.0 as f64, f.pivot.1 - f.rect.1 as f64);
+                            let (c, pc) = (p.pivot_at(p.est), p.pivot_at(pest[i]));
+                            dst = (c.0 - pv.0, c.1 - pv.1);
+                            pdst = (pc.0 - pv.0, pc.1 - pv.1);
+                            let angle = turn_diff(p.shown, f.angle);
+                            let pangle = angle + turn_diff(pshown[i], p.shown);
+                            if angle != 0.0 || pangle != 0.0 {
+                                turn = Some(SpriteTurn { pivot: pv, angle, pangle });
+                            }
+                        } else {
+                            let off = (p.pv.0.floor(), p.pv.1.floor());
+                            dst = (dst.0 - off.0, dst.1 - off.1);
+                            pdst = (pdst.0 - off.0, pdst.1 - off.1);
+                        }
+                    }
+                    out.push(SpriteOp::Copy { src, sx, sy, w, h, dst, pdst, blend, alpha, turn });
+                }
+                WOp::Fill { x0, y0, x1, y1, c } => out.push(SpriteOp::Fill { x0, y0, x1, y1, c }),
+                WOp::Skip => {}
+            }
+        }
+        if crate::log::env_flag!("GCCS_SPRITE_STATS") && frame % 30 == 0 {
+            let copies = out.iter().filter(|o| matches!(o, SpriteOp::Copy { .. })).count();
+            let moving = out.iter().filter(|o| o.moving()).count();
+            let turned = pos.iter().filter(|p| p.key != 0).count();
+            let turning = out.iter().filter(|o| matches!(o, SpriteOp::Copy { turn: Some(t), .. } if t.angle != t.pangle)).count();
+            eprintln!("[sprites] {}x{}: {} ops, {} sprites, {} moving, {} pre-turned, {} turning", size.0, size.1, out.len(), copies, moving, turned, turning);
+        }
+        (out, pos)
+    }
+}
+
+/// Run `job` on the sprite thread (one, so jobs run in order).
+fn sprite_thread(job: Box<dyn FnOnce() + Send>) {
+    static TX: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>> = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::Builder::new()
+            .name("sprites".into())
+            .spawn(move || {
+                while let Ok(j) = rx.recv() {
+                    j();
+                }
+            })
+            .expect("no sprite thread");
+        std::sync::Mutex::new(tx)
+    });
+    tx.lock().unwrap().send(job).expect("the sprite thread is gone");
 }
 
 struct Job {
@@ -562,7 +692,8 @@ impl Builder {
             h.u(0x5B);
             h.u(b.log.as_ref().map_or(0, |l| l.epoch));
             h.u(s.ops.len() as u64);
-            if s.ops.iter().any(|o| o.moving()) {
+            // (one made away is taken to move: it is a crowd)
+            if s.ops.away || s.ops.iter().any(|o| o.moving()) {
                 *moving = true;
             }
             return Some(Item::Sprites(Box::new(s)));
@@ -655,7 +786,10 @@ impl Builder {
     }
 
     /// A bitmap built from a sprite log, each sprite matched with where it
-    /// was in the bitmap's previous drawing.
+    /// was in the bitmap's previous drawing. Here the sprites' turned parts
+    /// and textures are looked up; the rest (matching, the places shown) is
+    /// done by sprite_ops, on the sprite thread for a big log when drawings
+    /// go between game frames (the renderer waits for it if it must).
     fn sprites(&mut self, b: &mut BmpData, smooth: bool) -> Sprites {
         let key = b as *const BmpData as usize;
         let k = b.hi.as_deref().map_or((1.0, 1.0), |hi| (hi.sx, hi.sy));
@@ -687,38 +821,6 @@ impl Builder {
                 }
             })
             .collect();
-        let prev = self.logs.remove(&key);
-        // each sprite's earlier self, if any
-        let matched: Vec<Option<usize>> = match &prev {
-            Some(p) if p.epoch == epoch => (0..pos.len()).map(|i| (i < p.ops.len()).then_some(i)).collect(),
-            Some(p) if self.interp => match_sprites(&pos, &p.ops),
-            _ => vec![None; pos.len()],
-        };
-        let same = prev.as_ref().is_some_and(|p| p.epoch == epoch);
-        let mut pos = pos;
-        // shown positions (and angles) now and a frame earlier
-        let mut pest: Vec<(f64, f64)> = Vec::with_capacity(pos.len());
-        let mut pshown: Vec<f64> = Vec::with_capacity(pos.len());
-        for (i, m) in matched.iter().enumerate() {
-            match (m, &prev) {
-                (Some(j), Some(p)) => {
-                    let before = &p.ops[*j];
-                    if same {
-                        // nothing was drawn again: it stays where it is shown
-                        pos[i] = *before;
-                    } else {
-                        pos[i] = pos[i].after(before);
-                    }
-                    pest.push(before.est);
-                    pshown.push(if before.key == pos[i].key { before.shown } else { pos[i].shown });
-                }
-                _ => {
-                    pest.push(pos[i].est);
-                    pshown.push(pos[i].shown);
-                }
-            }
-        }
-        let mut out = Vec::with_capacity(ops.len());
         // the sheets looked up last: most sprites share theirs with the one
         // before, or its shadow's
         let mut last: [(*mut BmpData, Option<SrcTex>); 4] = [(std::ptr::null_mut(), None); 4];
@@ -731,61 +833,48 @@ impl Builder {
             last[0] = (p, t);
             t
         };
-        for (i, op) in ops.iter().enumerate() {
-            match *op {
-                LogOp::Copy { src, mut sx, mut sy, mut w, mut h, dx, dy, blend, mut alpha, .. } => {
-                    let p = &pos[i];
-                    let (mut dst, mut pdst) = (p.est, pest[i]);
-                    let mut turn = None;
-                    if p.key != 0 {
-                        // the frame turned closest to the angle shown,
-                        // turned the rest of the way about its pivot
-                        if let Some((f, x, y)) = parts[i].as_ref().and_then(|t| tc.frame(t, w, h, p.shown)) {
-                            let (ox, oy) = (f.rect.0 - x, f.rect.1 - y);
-                            (sx, sy, w, h) = (sx + ox, sy + oy, f.rect.2 - f.rect.0, f.rect.3 - f.rect.1);
-                            if let Some((_, ax, ay)) = alpha.as_mut() {
-                                (*ax, *ay) = (*ax + ox, *ay + oy);
-                            }
-                            let pv = (f.pivot.0 - f.rect.0 as f64, f.pivot.1 - f.rect.1 as f64);
-                            let (c, pc) = (p.pivot_at(p.est), p.pivot_at(pest[i]));
-                            dst = (c.0 - pv.0, c.1 - pv.1);
-                            pdst = (pc.0 - pv.0, pc.1 - pv.1);
-                            let angle = turn_diff(p.shown, f.angle);
-                            let pangle = angle + turn_diff(pshown[i], p.shown);
-                            if angle != 0.0 || pangle != 0.0 {
-                                turn = Some(SpriteTurn { pivot: pv, angle, pangle });
-                            }
-                        } else {
-                            let off = (p.pv.0.floor(), p.pv.1.floor());
-                            dst = (dst.0 - off.0, dst.1 - off.1);
-                            pdst = (pdst.0 - off.0, pdst.1 - off.1);
-                        }
-                    }
-                    let Some(sp) = sheets.get(src) else { continue };
-                    let Some(st) = tex_of(self, sp) else { continue };
+        let mut n = 0;
+        let wops: Vec<WOp> = ops
+            .iter()
+            .map(|op| match *op {
+                LogOp::Copy { src, sx, sy, w, h, blend, alpha, .. } => {
+                    let Some(sp) = sheets.get(src) else { return WOp::Skip };
+                    let Some(st) = tex_of(self, sp) else { return WOp::Skip };
                     let alpha = match alpha {
                         Some((a, ax, ay)) => match sheets.get(a).and_then(|a| tex_of(self, a)) {
                             Some(at) => Some((at, ax, ay)),
-                            None => continue,
+                            None => return WOp::Skip,
                         },
                         None => None,
                     };
-                    let _ = (dx, dy);
-                    out.push(SpriteOp::Copy { src: st, sx, sy, w, h, dst, pdst, blend, alpha, turn });
+                    n += 1;
+                    WOp::Copy { src: st, sx, sy, w, h, blend, alpha }
                 }
-                LogOp::Fill { x0, y0, x1, y1, c } => out.push(SpriteOp::Fill { x0, y0, x1, y1, c }),
-            }
-        }
+                LogOp::Fill { x0, y0, x1, y1, c } => {
+                    n += 1;
+                    WOp::Fill { x0, y0, x1, y1, c }
+                }
+            })
+            .collect();
+        let job = SpriteJob { wops, pos, parts, prev: self.logs.remove(&key), epoch, interp: self.interp, frames: tc.frames.clone(), frame: self.frame, size: (w, hh) };
         self.turned = tc;
-        if crate::log::env_flag!("GCCS_SPRITE_STATS") && self.frame % 30 == 0 {
-            let copies = out.iter().filter(|o| matches!(o, SpriteOp::Copy { .. })).count();
-            let moving = out.iter().filter(|o| o.moving()).count();
-            let turned = pos.iter().filter(|p| p.key != 0).count();
-            let turning = out.iter().filter(|o| matches!(o, SpriteOp::Copy { turn: Some(t), .. } if t.angle != t.pangle)).count();
-            eprintln!("[sprites] {}x{}: {} ops, {} sprites, {} moving, {} pre-turned, {} turning", w, hh, out.len(), copies, moving, turned, turning);
+        let done = Arc::new(std::sync::OnceLock::new());
+        let placed = Arc::new(std::sync::OnceLock::new());
+        let away = self.interp && n >= SPRITES_AWAY && !crate::log::env_flag!("GCCS_SYNC_SPRITES");
+        if away {
+            let (d, p) = (done.clone(), placed.clone());
+            sprite_thread(Box::new(move || {
+                let (ops, pos) = job.run();
+                let _ = d.set(ops);
+                let _ = p.set(pos);
+            }));
+        } else {
+            let (ops, pos) = job.run();
+            let _ = done.set(ops);
+            let _ = placed.set(pos);
         }
-        self.logs.insert(key, LogEntry { epoch, ops: pos, used: self.frame });
-        Sprites { epoch, w, h: hh, k, fill, smooth, ops: out }
+        self.logs.insert(key, LogEntry { epoch, ops: placed, used: self.frame });
+        Sprites { epoch, w, h: hh, k, fill, smooth, ops: SpriteOps { n, away, v: done } }
     }
 
     /// Make the new leaves: their outlines are recorded on the render
@@ -1079,7 +1168,7 @@ struct TurnCache {
     at: FxHashMap<(usize, i32, i32, i32, i32), Option<(Turn, u32)>>,
     /// (bitmap, object turned) -> place in `frames`
     groups: FxHashMap<(usize, usize), u32>,
-    frames: Vec<Frames>,
+    frames: Vec<Arc<Frames>>,
 }
 
 impl TurnCache {
@@ -1107,7 +1196,7 @@ impl TurnCache {
             let b = unsafe { &*b };
             let t = *b.turn_at(x, y, w, h)?;
             let g = *groups.entry((b as *const BmpData as usize, t.key)).or_insert_with(|| {
-                frames.push(Frames::new(b.turns.iter().filter(|f| f.key == t.key).copied().collect()));
+                frames.push(Arc::new(Frames::new(b.turns.iter().filter(|f| f.key == t.key).copied().collect())));
                 frames.len() as u32 - 1
             });
             Some((t, g))
@@ -1115,15 +1204,16 @@ impl TurnCache {
         found.map(|(turn, frames)| Part { turn, frames, x, y })
     }
 
-    /// For a sprite `w` x `h` that copies a whole pre-turned frame: the
-    /// frame of the same sheet and object turned closest to `angle` (and
-    /// the corner looked up).
-    fn frame(&self, p: &Part, w: i32, h: i32, angle: f64) -> Option<(Turn, i32, i32)> {
-        if p.turn.rect != (p.x, p.y, p.x + w, p.y + h) {
-            return None;
-        }
-        self.frames[p.frames as usize].nearest(angle).map(|t| (*t, p.x, p.y))
+}
+
+/// For a sprite `w` x `h` that copies a whole pre-turned frame: the frame
+/// of the same sheet and object turned closest to `angle` (and the corner
+/// looked up).
+fn turned_frame(frames: &[Arc<Frames>], p: &Part, w: i32, h: i32, angle: f64) -> Option<(Turn, i32, i32)> {
+    if p.turn.rect != (p.x, p.y, p.x + w, p.y + h) {
+        return None;
     }
+    frames[p.frames as usize].nearest(angle).map(|t| (*t, p.x, p.y))
 }
 
 /// Where each sprite of a new drawing was in the previous one: the nearest

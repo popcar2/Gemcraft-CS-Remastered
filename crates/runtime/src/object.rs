@@ -56,17 +56,12 @@ pub struct Mn {
     /// interned name, or null when supplied at runtime
     pub name: *mut Str,
     pub ns: NsSpec,
-    pub rt_name: bool,
-    pub rt_ns: bool,
     /// TypeName (Vector.<T>): ABC multiname indices
     pub type_base: u32,
     pub type_param: u32,
 }
 
 impl Mn {
-    pub fn public(name: *mut Str) -> Mn {
-        Mn { name, ns: NsSpec::One(NS_PUBLIC), rt_name: false, rt_ns: false, type_base: 0, type_param: 0 }
-    }
     pub fn name_str(&self) -> String {
         if self.name.is_null() {
             "<runtime>".into()
@@ -188,7 +183,6 @@ pub type AllocFn = fn(*mut ClassRt) -> ObjKind;
 pub struct ClassRt {
     pub name: *mut Str,
     pub full_name: String,
-    pub ns: NsId,
     pub sup: *mut ClassRt,
     pub interfaces: Vec<*mut ClassRt>,
     pub is_interface: bool,
@@ -204,7 +198,6 @@ pub struct ClassRt {
     pub call_fn: Option<NativeFn>,
     pub alloc: Option<AllocFn>,
     pub abc_index: Option<u32>,
-    pub symbol_id: Option<u16>,
     /// Vector.<T>: element class (null = Object/*) and coercion kind
     pub vector_of: Option<(*mut ClassRt, u8)>,
     /// marker so native code can identify builtin kinds quickly
@@ -227,7 +220,7 @@ pub enum Builtin {
 }
 
 impl ClassRt {
-    pub fn new(name: *mut Str, full_name: String, ns: NsId, sup: *mut ClassRt) -> ClassRt {
+    pub fn new(name: *mut Str, full_name: String, _ns: NsId, sup: *mut ClassRt) -> ClassRt {
         let (itraits, alloc, sealed, interfaces) = if sup.is_null() {
             (Traits::default(), None, true, vec![])
         } else {
@@ -236,7 +229,6 @@ impl ClassRt {
         ClassRt {
             name,
             full_name,
-            ns,
             sup,
             interfaces,
             is_interface: false,
@@ -251,7 +243,6 @@ impl ClassRt {
             call_fn: None,
             alloc,
             abc_index: None,
-            symbol_id: None,
             vector_of: None,
             builtin: Builtin::None,
         }
@@ -361,9 +352,9 @@ pub enum ObjKind {
     Function(FuncObj),
     Class(*mut ClassRt),
     Activation,
-    Global(u32),
+    Global,
     Scope { val: Val, parent: *mut Obj, with: bool },
-    Error { stack: String },
+    Error,
     ByteArray(crate::builtins::bytearray::ByteArrayData),
     Native(Box<dyn NativeData>),
 }

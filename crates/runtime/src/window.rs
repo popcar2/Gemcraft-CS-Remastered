@@ -14,6 +14,9 @@ use crate::gc::Val;
 use crate::render;
 use crate::settings;
 
+/// The window's WM_CLASS on X11.
+pub const WM_CLASS: &str = "Gemcraft-CS-Remastered";
+
 pub struct WindowOptions {
     pub width: i32,
     pub height: i32,
@@ -494,9 +497,64 @@ struct Cursor {
     hot: (f32, f32),
 }
 
+/// The game's cursors made into system cursors (crate::oscursor), so they
+/// follow the pointer without waiting for drawings.
+struct SysCursors {
+    /// None: not tried yet; Some(None): the system cannot (draw instead)
+    native: Option<Option<crate::oscursor::Native>>,
+    /// made so far: (image key, cursor)
+    made: Vec<(u64, crate::oscursor::Image)>,
+    /// the one for the game's current cursor image
+    current: Option<u64>,
+    /// the one set on the window
+    shown: Option<u64>,
+    /// miniquad has cursor requests to carry out first (they would replace
+    /// ours): set ours at the next update
+    wait: bool,
+}
+
+impl SysCursors {
+    /// A system cursor for a new image of the game's cursor, made at most
+    /// once for each image.
+    fn take_image(&mut self, img: &CursorImage) {
+        self.current = None;
+        if std::env::var_os("GCCS_DRAWN_CURSOR").is_some() {
+            return;
+        }
+        let native = self.native.get_or_insert_with(|| {
+            let n = crate::oscursor::Native::new();
+            if n.is_none() {
+                eprintln!("[window] system cursors unavailable: drawing the game's cursor");
+            }
+            n
+        });
+        let Some(native) = native.as_mut() else { return };
+        let k = window::dpi_scale();
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = rustc_hash::FxHasher::default();
+            (&img.px, img.w, img.h, img.hot.0.to_bits(), img.hot.1.to_bits(), k.to_bits()).hash(&mut h);
+            h.finish()
+        };
+        if !self.made.iter().any(|m| m.0 == key) {
+            let Some(c) = native.make(&img.px, img.w, img.h, img.hot, k) else { return };
+            // keep a few (the game switches between a pressed and a
+            // released cursor)
+            if self.made.len() >= 8 {
+                if let Some(i) = self.made.iter().position(|m| Some(m.0) != self.shown) {
+                    native.free(self.made.remove(i).1);
+                }
+            }
+            self.made.push((key, c));
+        }
+        self.current = Some(key);
+    }
+}
+
 struct App {
     shared: Arc<Shared>,
     cursor: Cursor,
+    sys_cursors: SysCursors,
     /// the window's size when not fullscreen, in screen points
     windowed: (i32, i32),
     /// the pointer, in window pixels
@@ -612,6 +670,7 @@ impl App {
             shared,
             windowed: (if o.fullscreen { 0 } else { o.width }, if o.fullscreen { 0 } else { o.height }),
             cursor,
+            sys_cursors: SysCursors { native: None, made: Vec::new(), current: None, shown: None, wait: false },
             pointer: None,
             want_pointer: Pointer::Os(CursorIcon::Default),
             os_cursor: Some(CursorIcon::Default),
@@ -686,6 +745,9 @@ impl App {
                 self.ctx.texture_update(tex, bytes);
             }
         }
+        if let Some(img) = &image {
+            self.sys_cursors.take_image(img);
+        }
         if let (Some(img), Some(g)) = (&image, self.gpu.as_mut()) {
             g.set_texture(CURSOR_TEX, img.w, img.h, &img.px);
             self.cursor.size = (img.w, img.h);
@@ -708,6 +770,21 @@ impl App {
             window::set_window_size(px(w), px(h));
         }
         self.want_pointer = pointer;
+        if pointer == Pointer::Drawn && self.sys_cursors.current.is_some() {
+            self.show_sys_cursor();
+            return done.is_none();
+        }
+        if self.sys_cursors.shown.take().is_some() || self.sys_cursors.wait {
+            // back to miniquad's cursors: set its state again, whatever
+            // it was
+            self.sys_cursors.wait = false;
+            if let Some(n) = self.sys_cursors.native.as_mut().and_then(|n| n.as_mut()) {
+                n.hide();
+            }
+            self.os_cursor = Some(CursorIcon::Default);
+            window::show_mouse(true);
+            window::set_mouse_cursor(CursorIcon::Default);
+        }
         let want = match pointer {
             Pointer::Hidden => None,
             Pointer::Drawn if self.cursor.ready => None,
@@ -726,9 +803,38 @@ impl App {
         done.is_none()
     }
 
+    /// Show the game's current cursor as a system cursor.
+    fn show_sys_cursor(&mut self) {
+        let sc = &mut self.sys_cursors;
+        // Windows counts ShowCursor calls: the system cursor must be shown
+        // for ours to be (on X11 this sets miniquad's cursor, so ours
+        // follows at the next update)
+        if self.os_cursor.is_none() {
+            window::show_mouse(true);
+            self.os_cursor = Some(CursorIcon::Default);
+            sc.wait = true;
+            sc.shown = None;
+            return;
+        }
+        if std::mem::take(&mut sc.wait) {
+            sc.shown = None;
+        }
+        if sc.shown == sc.current {
+            return;
+        }
+        let Some(native) = sc.native.as_mut().and_then(|n| n.as_mut()) else { return };
+        if let Some((_, c)) = sc.made.iter().find(|m| Some(m.0) == sc.current) {
+            native.show(c);
+            sc.shown = sc.current;
+            if std::env::var_os("GCCS_WINDOW_STATS").is_some() {
+                eprintln!("[window] system cursor {:016x} shown", sc.shown.unwrap_or(0));
+            }
+        }
+    }
+
     fn draw_cursor(&mut self) {
         let Some((x, y)) = self.pointer else { return };
-        if self.want_pointer != Pointer::Drawn || !self.cursor.ready {
+        if self.want_pointer != Pointer::Drawn || !self.cursor.ready || self.sys_cursors.current.is_some() {
             return;
         }
         // system cursors are not scaled with the stage, only with the
@@ -993,7 +1099,7 @@ pub fn run(o: WindowOptions, boot: Box<dyn FnOnce() -> Result<(), String> + Send
         high_dpi: true,
         fullscreen: o.fullscreen,
         window_resizable: true,
-        platform: conf::Platform { swap_interval: Some(settings::vsync() as i32), linux_wm_class: "gccs-native", ..Default::default() },
+        platform: conf::Platform { swap_interval: Some(settings::vsync() as i32), linux_wm_class: WM_CLASS, ..Default::default() },
         icon: game_icon().or(conf::Conf::default().icon),
         ..Default::default()
     };

@@ -223,7 +223,7 @@ fn has_native_base(c: *mut ClassRt) -> bool {
 
 fn is_dynamic_holder(o: &Obj) -> bool {
     match o.kind {
-        ObjKind::Activation | ObjKind::Global(_) | ObjKind::Class(_) | ObjKind::Scope { .. } => true,
+        ObjKind::Activation | ObjKind::Global | ObjKind::Class(_) | ObjKind::Scope { .. } => true,
         _ => o.class.is_null() || !o.class().sealed,
     }
 }
@@ -391,10 +391,6 @@ pub fn set_named(v: Val, name: *mut Str, ns: &NsSpec, x: Val, cache: Option<&mut
     }
     o.set_dyn(name, x);
     Ok(())
-}
-
-pub fn set_public(v: Val, name: *mut Str, x: Val) -> RF<()> {
-    set_named(v, name, &NsSpec::One(NS_PUBLIC), x, None, false)
 }
 
 pub fn set_rt(v: Val, ns: &NsSpec, name: Val, x: Val, init: bool) -> RF<()> {
@@ -649,7 +645,7 @@ fn scope_has(v: Val, name: *mut Str, ns: &NsSpec, with: bool) -> bool {
         }
     }
     if let Some(o) = v.as_obj() {
-        if (with || matches!(o.kind, ObjKind::Global(_) | ObjKind::Activation)) && o.get_dyn(name).is_some() {
+        if (with || matches!(o.kind, ObjKind::Global | ObjKind::Activation)) && o.get_dyn(name).is_some() {
             return true;
         }
     }

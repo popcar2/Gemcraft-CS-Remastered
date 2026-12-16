@@ -4,7 +4,7 @@
 //! (texel row y is device row y), so uploaded bitmaps and drawn layers
 //! read the same way; only the final copy to the window flips.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use miniquad::gl::*;
 
@@ -206,7 +206,7 @@ void main() {
 "#;
 
 const FS_SPRITE: &str = r#"#version 330
-uniform sampler2D tx[8];
+uniform sampler2D tx[16];
 in vec2 v_uv;
 in vec2 v_uv2;
 flat in int v_ts;
@@ -220,7 +220,15 @@ vec4 smp(int i, vec2 uv) {
     if (i == 4) return textureLod(tx[4], uv, 0.0);
     if (i == 5) return textureLod(tx[5], uv, 0.0);
     if (i == 6) return textureLod(tx[6], uv, 0.0);
-    return textureLod(tx[7], uv, 0.0);
+    if (i == 7) return textureLod(tx[7], uv, 0.0);
+    if (i == 8) return textureLod(tx[8], uv, 0.0);
+    if (i == 9) return textureLod(tx[9], uv, 0.0);
+    if (i == 10) return textureLod(tx[10], uv, 0.0);
+    if (i == 11) return textureLod(tx[11], uv, 0.0);
+    if (i == 12) return textureLod(tx[12], uv, 0.0);
+    if (i == 13) return textureLod(tx[13], uv, 0.0);
+    if (i == 14) return textureLod(tx[14], uv, 0.0);
+    return textureLod(tx[15], uv, 0.0);
 }
 void main() {
     // a fill: its color (premultiplied) rides in the coordinates
@@ -233,8 +241,9 @@ void main() {
 }
 "#;
 
-/// Textures one sprite draw can use (FS_SPRITE's tx).
-const SPRITE_SLOTS: usize = 8;
+/// Textures one sprite draw can use (FS_SPRITE's tx; OpenGL 3.3 gives a
+/// fragment shader at least 16).
+const SPRITE_SLOTS: usize = 16;
 
 /// Sprites waiting to be drawn in one go: their quads with texture slots,
 /// the textures bound to the slots (and whether sampled bilinearly), and
@@ -470,6 +479,13 @@ impl Rt {
 /// Surface sizes are rounded up to this many pixels.
 const RT_STEP: i32 = 128;
 
+/// Spare surfaces kept for reuse (bytes): a busy battle draws some fifty
+/// layers per render, each with surfaces for its filter passes.
+const SPARE_BYTES: i64 = 256 << 20;
+
+/// Vertices in the ring single quads are sent through.
+const QUAD_RING: i32 = 6 * 8192;
+
 /// Where drawing goes: a surface covering device pixels (ox, oy, w, h),
 /// clipped to `clip` (device pixels).
 #[derive(Clone, Copy)]
@@ -507,8 +523,6 @@ struct CachedLayer {
 /// The multisampled surface vector drawings are filled in.
 struct Ms {
     fbo: GLuint,
-    color: GLuint,
-    stencil: GLuint,
 }
 
 /// What fills vector drawings.
@@ -535,6 +549,15 @@ pub struct Gpu {
     vbo: GLuint,
     draw: Prog,
     sprite: Prog,
+    /// the sprite draws of one surface, sent together: their vertices and
+    /// (first quad, quads, texture slots, blending)
+    sprite_verts: Vec<f32>,
+    sprite_draws: Vec<(usize, usize, Vec<(GLuint, bool)>, bool)>,
+    /// single quads go through this ring of vertices (attributes set up
+    /// once); `quad_at` is the next free vertex
+    quad_vao: GLuint,
+    quad_vbo: GLuint,
+    quad_at: i32,
     blend: Prog,
     boxp: Prog,
     shadow: Prog,
@@ -573,6 +596,9 @@ pub struct Gpu {
     /// counters for GCCS_GPU_STATS: surfaces made, draws, layers drawn,
     /// layers reused, filter passes
     n: [u32; 5],
+    /// GCCS_GPU_STATS: CPU ticks in sprite surfaces, filter passes, single
+    /// quads, new surfaces and clears, layers drawn (overlapping)
+    prof: [u64; 5],
     /// inside nodes whose transform moves between the game frames
     sliding: u32,
     /// GCCS_GPU_TIME: timer queries of filter passes (query, kind) waiting
@@ -619,7 +645,7 @@ fn compile(vs: &str, fs: &str) -> Result<Prog, String> {
             glGetProgramInfoLog(p, buf.len() as i32, &mut n, buf.as_mut_ptr() as *mut _);
             return Err(String::from_utf8_lossy(&buf[..n.max(0) as usize]).into_owned());
         }
-        Ok(Prog { id: p, locs: HashMap::new() })
+        Ok(Prog { id: p, locs: HashMap::default() })
     }
 }
 
@@ -677,13 +703,34 @@ impl Gpu {
             return Err(format!("OpenGL {maj}.{min} (3.3 needed)"));
         }
         let draw = compile(VS, FS_DRAW)?;
-        let sprite = compile(VS_SPRITE, FS_SPRITE)?;
+        let mut sprite = compile(VS_SPRITE, FS_SPRITE)?;
+        // slot i samples texture unit i, for good
+        unsafe {
+            glUseProgram(sprite.id);
+            for i in 0..SPRITE_SLOTS {
+                let n: &'static str = Box::leak(format!("tx[{i}]").into_boxed_str());
+                glUniform1i(sprite.loc(n), i as i32);
+            }
+            glUseProgram(0);
+        }
         let blend = compile(VS, FS_BLEND)?;
         let boxp = compile(VS, FS_BOX)?;
         let shadow = compile(VS, FS_SHADOW)?;
         let bevel = compile(VS, FS_BEVEL)?;
         let cmat = compile(VS, FS_CMATRIX)?;
         let (mut vao, mut vbo, mut max_tex) = (0, 0, 0);
+        let (mut quad_vao, mut quad_vbo) = (0, 0);
+        unsafe {
+            glGenVertexArrays(1, &mut quad_vao);
+            glGenBuffers(1, &mut quad_vbo);
+            glBindVertexArray(quad_vao);
+            glBindBuffer(GL_ARRAY_BUFFER, quad_vbo);
+            for (i, off) in [(0u32, 0usize), (1, 2), (2, 4)] {
+                glEnableVertexAttribArray(i);
+                glVertexAttribPointer(i, 2, GL_FLOAT, GL_FALSE as u8, 24, (off * 4) as *const _);
+            }
+            glBindVertexArray(0);
+        }
         let vec = unsafe {
             glGenVertexArrays(1, &mut vao);
             glGenBuffers(1, &mut vbo);
@@ -732,15 +779,20 @@ impl Gpu {
             bevel,
             cmat,
             sprite,
+            sprite_verts: Vec::new(),
+            sprite_draws: Vec::new(),
+            quad_vao,
+            quad_vbo,
+            quad_at: QUAD_RING,
             vec,
             vec_stats: (0, 0, 0),
             vec_times: [0.0; 4],
             up_stats: (0, 0),
-            textures: HashMap::new(),
+            textures: HashMap::default(),
             free_rts: Vec::new(),
             screen: None,
-            layers: HashMap::new(),
-            sprite_cache: HashMap::new(),
+            layers: HashMap::default(),
+            sprite_cache: HashMap::default(),
             frame: 0,
             scene: None,
             next: None,
@@ -753,6 +805,7 @@ impl Gpu {
             stats: std::env::var_os("GCCS_GPU_STATS").map(|_| (miniquad::date::now(), 0, 0.0)),
             last_alpha: 0.0,
             n: [0; 5],
+            prof: [0; 5],
             sliding: 0,
             timing: std::env::var_os("GCCS_GPU_TIME").is_some(),
             queries: Vec::new(),
@@ -807,9 +860,11 @@ impl Gpu {
         if !batch.is_empty() {
             self.fill_vectors(&batch);
         }
-        // a frame slower than the frame rate (loading) cannot be shown
-        // smoothly anyway: it does not count
-        let late = (now - s.at).clamp(0.0, s.step.min(0.05));
+        // a frame much slower than the frame rate (loading) cannot be shown
+        // smoothly anyway: it does not count. Up to half a game frame more
+        // is waited for, so one heavy game frame now and then (a
+        // collection, a crowded wave) does not stop the motion.
+        let late = (now - s.at).clamp(0.0, (s.step * 1.5).min(0.075));
         self.delay = if late > self.delay { late } else { self.delay + (late - self.delay) * 0.05 };
         if self.scene.is_none() {
             self.scene = Some(s);
@@ -918,6 +973,13 @@ impl Gpu {
     // -------------------------------------------------------------- surfaces
 
     fn rt(&mut self, w: i32, h: i32) -> Rt {
+        let t0 = crate::clock::ticks();
+        let r = self.rt_(w, h);
+        self.prof[3] += crate::clock::ticks() - t0;
+        r
+    }
+
+    fn rt_(&mut self, w: i32, h: i32) -> Rt {
         let (w, h) = (w.max(1), h.max(1));
         let (tw, th) = (((w + RT_STEP - 1) / RT_STEP) * RT_STEP, ((h + RT_STEP - 1) / RT_STEP) * RT_STEP);
         // the smallest spare surface it fits in (layers of a sliding
@@ -949,8 +1011,9 @@ impl Gpu {
 
     fn release(&mut self, r: Rt) {
         self.free_rts.push(r);
-        // keep a few spare surfaces of each recent size
-        if self.free_rts.len() > 48 {
+        // keep spare surfaces of recent sizes, the oldest going first
+        let bytes = |v: &[Rt]| v.iter().map(|r| r.tw as i64 * r.th as i64 * 4).sum::<i64>();
+        while self.free_rts.len() > 1 && (bytes(&self.free_rts) > SPARE_BYTES || self.free_rts.len() > 512) {
             let old = self.free_rts.remove(0);
             self.delete_rt(old);
         }
@@ -964,12 +1027,14 @@ impl Gpu {
     }
 
     fn clear(&mut self, r: &Rt, c: [f32; 4]) {
+        let t0 = crate::clock::ticks();
         unsafe {
             glBindFramebuffer(GL_FRAMEBUFFER, r.fbo);
             glDisable(GL_SCISSOR_TEST);
             glClearColor(c[0], c[1], c[2], c[3]);
             glClear(GL_COLOR_BUFFER_BIT);
         }
+        self.prof[3] += crate::clock::ticks() - t0;
     }
 
     // -------------------------------------------------------------- drawing
@@ -987,6 +1052,12 @@ impl Gpu {
     }
 
     fn emit(&mut self, q: &Quad) {
+        let t0 = crate::clock::ticks();
+        self.emit_(q);
+        self.prof[2] += crate::clock::ticks() - t0;
+    }
+
+    fn emit_(&mut self, q: &Quad) {
         let mut v = [0f32; 36];
         for (k, &i) in [0usize, 1, 2, 0, 2, 3].iter().enumerate() {
             v[k * 6] = q.pos[i].0 as f32;
@@ -997,41 +1068,20 @@ impl Gpu {
             v[k * 6 + 5] = q.uv2[i].1;
         }
         unsafe {
-            glBindVertexArray(self.vao);
-            glBindBuffer(GL_ARRAY_BUFFER, self.vbo);
-            glBufferData(GL_ARRAY_BUFFER, std::mem::size_of_val(&v) as _, v.as_ptr() as *const _, GL_STREAM_DRAW);
-            for (i, off) in [(0u32, 0usize), (1, 2), (2, 4)] {
-                glEnableVertexAttribArray(i);
-                glVertexAttribPointer(i, 2, GL_FLOAT, GL_FALSE as u8, 24, (off * 4) as *const _);
+            glBindVertexArray(self.quad_vao);
+            glBindBuffer(GL_ARRAY_BUFFER, self.quad_vbo);
+            if self.quad_at + 6 > QUAD_RING {
+                // a fresh store: the GPU may still be reading the old one
+                glBufferData(GL_ARRAY_BUFFER, (QUAD_RING * 24) as _, std::ptr::null(), GL_STREAM_DRAW);
+                self.quad_at = 0;
             }
-            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glBufferSubData(GL_ARRAY_BUFFER, (self.quad_at * 24) as _, std::mem::size_of_val(&v) as _, v.as_ptr() as *const _);
+            glDrawArrays(GL_TRIANGLES, self.quad_at, 6);
+            self.quad_at += 6;
         }
         self.n[1] += 1;
     }
 
-    /// Draw many quads with the state already set.
-    fn emit_all(&mut self, qs: &[Quad]) {
-        if qs.is_empty() {
-            return;
-        }
-        let mut v: Vec<f32> = Vec::with_capacity(qs.len() * 36);
-        for q in qs {
-            for &i in &[0usize, 1, 2, 0, 2, 3] {
-                v.extend_from_slice(&[q.pos[i].0 as f32, q.pos[i].1 as f32, q.uv[i].0, q.uv[i].1, q.uv2[i].0, q.uv2[i].1]);
-            }
-        }
-        unsafe {
-            glBindVertexArray(self.vao);
-            glBindBuffer(GL_ARRAY_BUFFER, self.vbo);
-            glBufferData(GL_ARRAY_BUFFER, (v.len() * 4) as _, v.as_ptr() as *const _, GL_STREAM_DRAW);
-            for (i, off) in [(0u32, 0usize), (1, 2), (2, 4)] {
-                glEnableVertexAttribArray(i);
-                glVertexAttribPointer(i, 2, GL_FLOAT, GL_FALSE as u8, 24, (off * 4) as *const _);
-            }
-            glDrawArrays(GL_TRIANGLES, 0, (qs.len() * 6) as i32);
-        }
-        self.n[1] += 1;
-    }
 
     fn set_blend(b: Blend) {
         unsafe {
@@ -1193,6 +1243,9 @@ impl Gpu {
                 let mut v = std::mem::take(&mut self.steps);
                 v.sort_by(f64::total_cmp);
                 let q = |p: f64| v.get(((v.len().max(1) - 1) as f64 * p) as usize).map_or(0.0, |s| s * 1000.0);
+                let pm = self.prof.map(|v| crate::clock::ticks_to_ms(v) / *n as f64);
+                eprintln!("[gpu prof] per render ms: sprite surfaces {:.2}, filter passes {:.2}, single quads {:.2}, surfaces+clears {:.2}, layers drawn {:.2}", pm[0], pm[1], pm[2], pm[3], pm[4]);
+                self.prof = [0; 5];
                 eprintln!("[gpu] movement per render: median {:.2} ms, 5-95% {:.2} to {:.2}, range {:.2} to {:.2}; {} renders showed the same moment", q(0.5), q(0.05), q(0.95), q(0.0), q(1.0), v.iter().filter(|s| s.abs() < 1e-6).count());
                 if self.timing {
                     let g = self.gpu_secs.map(|v| v * 1e3 / *n as f64);
@@ -1315,7 +1368,9 @@ impl Gpu {
                             c.rt
                         }
                         None => {
+                            let t0 = crate::clock::ticks();
                             let rt = self.render_sprites(s, t);
+                            self.prof[0] += crate::clock::ticks() - t0;
                             if still {
                                 self.sprite_cache.insert(key, CachedLayer { rt, used: self.frame, r: IRect::EMPTY, at: (0.0, 0.0) });
                             }
@@ -1370,7 +1425,7 @@ impl Gpu {
         // sprites go in one draw while they share blending and their
         // textures fit the draw's slots
         let mut batch = SpriteBatch::default();
-        for op in &s.ops {
+        for op in s.ops.iter() {
             match *op {
                 SpriteOp::Copy { src, sx, sy, w: sw, h: sh, dst, pdst, blend, alpha, turn } => {
                     let Some(stid) = self.textures.get(&src.tex).map(|x| x.id) else { continue };
@@ -1406,7 +1461,7 @@ impl Gpu {
                     let q = Quad { pos, uv, uv2 };
                     // the slots this sprite needs, drawing what waits first
                     // if they do not fit (or the blending differs)
-                    let mut fit = |b: &mut SpriteBatch| -> Option<(usize, Option<usize>)> {
+                    let fit = |b: &mut SpriteBatch| -> Option<(usize, Option<usize>)> {
                         if b.blend.is_some_and(|x| x != blend) {
                             return None;
                         }
@@ -1452,52 +1507,83 @@ impl Gpu {
             }
         }
         self.flush_sprites(&tgt, &mut batch);
+        self.draw_sprites(&tgt);
         rt
     }
 
-    /// Draw the sprites waiting in `batch` (one draw) and empty it.
-    fn flush_sprites(&mut self, tgt: &Tgt, batch: &mut SpriteBatch) {
+    /// Queue the sprites waiting in `batch` as one draw and empty it.
+    fn flush_sprites(&mut self, _tgt: &Tgt, batch: &mut SpriteBatch) {
         if batch.quads.is_empty() {
             batch.slots.clear();
             batch.blend = None;
             return;
         }
-        let view = self.sprite.loc("view");
-        let id = self.sprite.id;
-        self.bind_target(tgt, id, view);
-        unsafe {
-            for (i, &(t, linear)) in batch.slots.iter().enumerate() {
-                Self::bind_tex(i as u32, t, linear);
-            }
-            const NAMES: [&str; SPRITE_SLOTS] = ["tx[0]", "tx[1]", "tx[2]", "tx[3]", "tx[4]", "tx[5]", "tx[6]", "tx[7]"];
-            for (i, n) in NAMES.iter().enumerate() {
-                glUniform1i(self.sprite.loc(n), i as i32);
-            }
-        }
-        Self::set_blend(if batch.blend == Some(true) { Blend::Over } else { Blend::Replace });
-        let mut v: Vec<f32> = Vec::with_capacity(batch.quads.len() * 48);
+        let first = self.sprite_verts.len() / 8;
+        let v = &mut self.sprite_verts;
+        v.reserve(batch.quads.len() * 48);
         for (q, ts, ta) in &batch.quads {
             for &i in &[0usize, 1, 2, 0, 2, 3] {
                 v.extend_from_slice(&[q.pos[i].0 as f32, q.pos[i].1 as f32, q.uv[i].0, q.uv[i].1, q.uv2[i].0, q.uv2[i].1, *ts, *ta]);
             }
         }
+        self.sprite_draws.push((first, batch.quads.len() * 6, std::mem::take(&mut batch.slots), batch.blend == Some(true)));
+        batch.quads.clear();
+        batch.blend = None;
+    }
+
+    /// Send the queued sprite draws of one surface: their vertices in one
+    /// upload, then a draw per batch.
+    fn draw_sprites(&mut self, tgt: &Tgt) {
+        if self.sprite_draws.is_empty() {
+            return;
+        }
+        let view = self.sprite.loc("view");
+        let id = self.sprite.id;
+        self.bind_target(tgt, id, view);
+        let draws = std::mem::take(&mut self.sprite_draws);
         unsafe {
             glBindVertexArray(self.vao);
             glBindBuffer(GL_ARRAY_BUFFER, self.vbo);
+            let v = &self.sprite_verts;
             glBufferData(GL_ARRAY_BUFFER, (v.len() * 4) as _, v.as_ptr() as *const _, GL_STREAM_DRAW);
             for (i, off) in [(0u32, 0usize), (1, 2), (2, 4), (3, 6)] {
                 glEnableVertexAttribArray(i);
                 glVertexAttribPointer(i, 2, GL_FLOAT, GL_FALSE as u8, 32, (off * 4) as *const _);
             }
-            glDrawArrays(GL_TRIANGLES, 0, (batch.quads.len() * 6) as i32);
+            // textures stay bound to their units between draws; the way a
+            // texture is sampled is its own (not its unit's)
+            let mut bound: [GLuint; SPRITE_SLOTS] = [0; SPRITE_SLOTS];
+            let mut filter: HashMap<GLuint, bool> = HashMap::default();
+            let mut blend = None;
+            for (first, count, slots, over) in &draws {
+                for (i, &(t, linear)) in slots.iter().enumerate() {
+                    if bound[i] != t {
+                        glActiveTexture(GL_TEXTURE0 + i as u32);
+                        glBindTexture(GL_TEXTURE_2D, t);
+                        bound[i] = t;
+                    }
+                    if filter.get(&t) != Some(&linear) {
+                        glActiveTexture(GL_TEXTURE0 + i as u32);
+                        let f = if linear { GL_LINEAR } else { GL_NEAREST } as i32;
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
+                        filter.insert(t, linear);
+                    }
+                }
+                if blend != Some(*over) {
+                    Self::set_blend(if *over { Blend::Over } else { Blend::Replace });
+                    blend = Some(*over);
+                }
+                glDrawArrays(GL_TRIANGLES, *first as i32, *count as i32);
+                self.n[1] += 1;
+            }
             // the other programs' vertices have no slots
             glDisableVertexAttribArray(3);
             glActiveTexture(GL_TEXTURE0);
         }
-        self.n[1] += 1;
-        batch.quads.clear();
-        batch.slots.clear();
-        batch.blend = None;
+        self.sprite_verts.clear();
+        self.sprite_draws = draws;
+        self.sprite_draws.clear();
     }
 
     /// Children masked by a timeline mask layer.
@@ -1571,6 +1657,7 @@ impl Gpu {
             }
             None => {
                 self.n[2] += 1;
+                let tl = crate::clock::ticks();
                 let mut rt = self.rt(r.w(), r.h());
                 self.clear(&rt, [0.0; 4]);
                 let lt = Tgt { fbo: rt.fbo, ox: r.x0, oy: r.y0, w: r.w(), h: r.h(), clip: r };
@@ -1595,6 +1682,7 @@ impl Gpu {
                 if cacheable {
                     self.layers.insert(key, CachedLayer { rt, used: self.frame, r, at: (inner.tx, inner.ty) });
                 }
+                self.prof[4] += crate::clock::ticks() - tl;
                 rt
             }
         };
@@ -1717,6 +1805,13 @@ impl Gpu {
 
     /// A full-surface pass of program `which` from `src` into a new surface.
     fn pass(&mut self, src: &Rt, which: u8, setup: &dyn Fn(&mut Prog)) -> Rt {
+        let t0 = crate::clock::ticks();
+        let r = self.pass_(src, which, setup);
+        self.prof[1] += crate::clock::ticks() - t0;
+        r
+    }
+
+    fn pass_(&mut self, src: &Rt, which: u8, setup: &dyn Fn(&mut Prog)) -> Rt {
         self.n[4] += 1;
         let out = self.rt(src.w, src.h);
         let p = match which {
@@ -1936,7 +2031,7 @@ impl Gpu {
             glBindFramebuffer(GL_FRAMEBUFFER, self.vec.resolve);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rt, 0);
             self.vec.resolve_tex = rt;
-            self.vec.ms = Some(Ms { fbo, color, stencil });
+            self.vec.ms = Some(Ms { fbo });
             fbo
         }
     }

@@ -6,7 +6,7 @@ license.workspace = true
 description = "Drop-in native player: recompiles the game on first launch and runs it"
 
 [[bin]]
-name = "gccs-native"
+name = "Gemcraft-CS-Remastered"
 path = "src/main.rs"
 
 [dependencies]

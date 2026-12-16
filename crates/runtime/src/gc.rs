@@ -35,7 +35,6 @@ impl Val {
     pub const TRUE: Val = Val(abi::TRUE);
     pub const FALSE: Val = Val(abi::FALSE);
     pub const NAN: Val = Val(abi::CANONICAL_NAN);
-    pub const EXC: Val = Val(abi::EXC);
 
     #[inline(always)]
     pub fn int(i: i32) -> Val {
@@ -73,9 +72,6 @@ impl Val {
             return Val::NULL;
         }
         Val((TAG_OBJ << TAG_SHIFT) | (o as u64 & PAYLOAD_MASK))
-    }
-    pub fn opt_obj(o: Option<*mut Obj>) -> Val {
-        o.map(|p| Val::obj(p)).unwrap_or(Val::NULL)
     }
 
     #[inline(always)]
@@ -199,7 +195,6 @@ impl std::fmt::Debug for Val {
 pub struct Str {
     pub mark: Cell<bool>,
     pub interned: bool,
-    pub hash: u32,
     pub chars: Box<[u16]>,
 }
 
@@ -213,36 +208,64 @@ impl Str {
     pub fn to_string_lossy(&self) -> String {
         String::from_utf16_lossy(&self.chars)
     }
-    pub fn eq_str(&self, s: &str) -> bool {
-        self.chars.iter().copied().eq(s.encode_utf16())
-    }
-}
-
-pub fn hash_u16(c: &[u16]) -> u32 {
-    let mut h: u32 = 2166136261;
-    for &x in c {
-        h ^= x as u32;
-        h = h.wrapping_mul(16777619);
-    }
-    h
 }
 
 // ------------------------------------------------------------------ heap
+
+thread_local! {
+    /// GCCS_ALLOC_STATS: objects made per class since the last collection
+    pub static ALLOCS: std::cell::RefCell<rustc_hash::FxHashMap<usize, u64>> = Default::default();
+}
+
+/// GCCS_ALLOC_STATS: print the classes most objects were made of.
+pub fn print_allocs() {
+    let mut v: Vec<(u64, usize)> = ALLOCS.with(|a| a.borrow_mut().drain().map(|(k, n)| (n, k)).collect());
+    v.sort_unstable_by(|a, b| b.cmp(a));
+    let total: u64 = v.iter().map(|x| x.0).sum();
+    let top: Vec<String> = v
+        .iter()
+        .take(14)
+        .map(|&(n, c)| {
+            let name = if c == 0 { "(no class)".to_string() } else { unsafe { (*(c as *mut crate::object::ClassRt)).full_name.clone() } };
+            format!("{name} {n}")
+        })
+        .collect();
+    eprintln!("[allocs] {total} objects since last collection: {}", top.join(", "));
+}
 
 pub struct Heap {
     pub objects: Vec<*mut Obj>,
     pub strings: Vec<*mut Str>,
     pub bytes_since_gc: usize,
     pub threshold: usize,
+    /// what a mark bit holds for "reached" in the last collection; the next
+    /// one sets the other value, so marks are never cleared
+    pub marked: bool,
+    /// the lists of the last collection being split on threads of their
+    /// own while the game goes on
+    sweeping: Option<std::thread::JoinHandle<Swept>>,
 }
+
+/// A heap list split by a sweep: survivors, dead ones, dead ones to drop
+/// on the game thread.
+struct Swept {
+    objects: Vec<Split<Obj>>,
+    strings: Vec<Split<Str>>,
+}
+unsafe impl Send for Swept {}
 
 impl Heap {
     pub fn new() -> Heap {
-        Heap { objects: Vec::new(), strings: Vec::new(), bytes_since_gc: 0, threshold: 64 << 20 }
+        Heap { objects: Vec::new(), strings: Vec::new(), bytes_since_gc: 0, threshold: 64 << 20, marked: false, sweeping: None }
     }
 
     pub fn alloc_obj(&mut self, o: Obj) -> *mut Obj {
         self.bytes_since_gc += std::mem::size_of::<Obj>() + o.slots.len() * 8;
+        if crate::log::env_flag!("GCCS_ALLOC_STATS") {
+            ALLOCS.with(|a| *a.borrow_mut().entry(o.class as usize).or_insert(0) += 1);
+        }
+        // not reached, for the next collection
+        o.mark.set(self.marked);
         let p = Box::into_raw(Box::new(o));
         self.objects.push(p);
         p
@@ -250,25 +273,70 @@ impl Heap {
 
     pub fn alloc_str(&mut self, chars: Box<[u16]>, interned: bool) -> *mut Str {
         self.bytes_since_gc += 48 + chars.len() * 2;
-        let hash = hash_u16(&chars);
-        let p = Box::into_raw(Box::new(Str { mark: Cell::new(false), interned, hash, chars }));
+        let p = Box::into_raw(Box::new(Str { mark: Cell::new(self.marked), interned, chars }));
         self.strings.push(p);
         p
     }
 
     pub fn should_collect(&self) -> bool {
-        self.bytes_since_gc >= self.threshold
+        self.bytes_since_gc >= self.threshold || crate::flash::bitmapdata::hi_pressure()
     }
 }
 
 /// Mark stack used during collection.
 pub struct Marker {
     stack: Vec<*mut Obj>,
+    /// marking on several threads: where spare work is shared (null when
+    /// marking alone), and the stack size to offer some at next
+    par: *const ParMark,
+    share_at: usize,
+    /// the value marks get
+    want: bool,
 }
 
+/// Set a mark bit; true when it was clear (the caller then owns the
+/// object's tracing). Marks may be set from several threads at once.
+#[inline]
+fn take_mark(c: &Cell<bool>, want: bool) -> bool {
+    // a Cell<bool> is a byte, as an AtomicBool is
+    let a = unsafe { &*(c as *const Cell<bool> as *const std::sync::atomic::AtomicBool) };
+    a.load(std::sync::atomic::Ordering::Relaxed) != want && a.swap(want, std::sync::atomic::Ordering::Relaxed) != want
+}
+
+#[inline]
+fn set_mark(c: &Cell<bool>, want: bool) {
+    let a = unsafe { &*(c as *const Cell<bool> as *const std::sync::atomic::AtomicBool) };
+    a.store(want, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the last collection reached `o` (for weak lists).
+pub fn reached(o: *mut Obj) -> bool {
+    unsafe { (*o).mark.get() == crate::vm::vm().heap.marked }
+}
+
+/// Objects waiting to be traced in a parallel marking, shared between its
+/// threads: batches, and how many threads take part and how many found
+/// nothing to do.
+struct ParMark {
+    q: std::sync::Mutex<ParQueue>,
+    cv: std::sync::Condvar,
+    want: bool,
+}
+
+struct ParQueue {
+    batches: Vec<Vec<*mut Obj>>,
+    active: usize,
+    idle: usize,
+    done: bool,
+}
+
+/// Objects handed to the queue at a time.
+const BATCH: usize = 256;
+
 impl Marker {
-    pub fn new() -> Marker {
-        Marker { stack: Vec::with_capacity(4096) }
+    /// A marker setting marks to `want` (Heap::marked of the collection).
+    pub fn new(want: bool) -> Marker {
+        Marker { stack: Vec::with_capacity(4096), par: std::ptr::null(), share_at: usize::MAX, want }
     }
 
     #[inline]
@@ -276,7 +344,7 @@ impl Marker {
         if v.is_obj() {
             self.obj(v.obj_ptr());
         } else if v.is_str() {
-            unsafe { (*v.str_ptr()).mark.set(true) };
+            unsafe { set_mark(&(*v.str_ptr()).mark, self.want) };
         }
     }
 
@@ -286,20 +354,96 @@ impl Marker {
             return;
         }
         unsafe {
-            if !(*o).mark.get() {
-                (*o).mark.set(true);
+            if take_mark(&(*o).mark, self.want) {
                 self.stack.push(o);
+                if self.stack.len() >= self.share_at {
+                    self.share();
+                }
             }
         }
     }
 
     pub fn str(&mut self, s: *mut Str) {
         if !s.is_null() {
-            unsafe { (*s).mark.set(true) };
+            unsafe { set_mark(&(*s).mark, self.want) };
         }
     }
 
+    /// Give a batch of waiting objects to the other marking threads.
+    #[cold]
+    fn share(&mut self) {
+        let p = unsafe { &*self.par };
+        let mut q = p.q.lock().unwrap();
+        if q.idle > 0 || q.batches.len() < 4 {
+            let rest = self.stack.split_off(self.stack.len() - BATCH);
+            q.batches.push(rest);
+            drop(q);
+            p.cv.notify_one();
+            self.share_at = self.stack.len() + BATCH;
+        } else {
+            // the others are busy: ask again when this has grown more
+            self.share_at = self.stack.len() + 2 * BATCH;
+        }
+    }
+
+    /// Trace everything reachable from the marked objects waiting here,
+    /// on the render pool when there is much to do.
     pub fn drain(&mut self) {
+        // GCCS_SERIAL_GC: mark on this thread alone
+        if self.stack.len() < 64 || crate::log::env_flag!("GCCS_SERIAL_GC") {
+            self.drain_here();
+            return;
+        }
+        // a little first, to have work for every thread
+        let mut n = 0;
+        while n < 4096 {
+            let Some(o) = self.stack.pop() else { return };
+            unsafe { (*o).trace(self) };
+            n += 1;
+        }
+        let batches: Vec<Vec<*mut Obj>> = std::mem::take(&mut self.stack).chunks(BATCH).map(|c| c.to_vec()).collect();
+        let par = ParMark { q: std::sync::Mutex::new(ParQueue { batches, active: 0, idle: 0, done: false }), cv: std::sync::Condvar::new(), want: self.want };
+        struct P(*const ParMark);
+        unsafe impl Sync for P {}
+        impl P {
+            fn get(&self) -> *const ParMark {
+                self.0
+            }
+        }
+        let pp = P(&par);
+        crate::render::pool::pool().run(&|| {
+            let pm = pp.get();
+            let p = unsafe { &*pm };
+            let mut m = Marker { stack: Vec::with_capacity(4 * BATCH), par: pm, share_at: 2 * BATCH, want: p.want };
+            let mut q = p.q.lock().unwrap();
+            q.active += 1;
+            loop {
+                if q.done {
+                    return;
+                }
+                if let Some(b) = q.batches.pop() {
+                    drop(q);
+                    m.stack = b;
+                    m.share_at = m.stack.len() + BATCH;
+                    m.drain_here();
+                    q = p.q.lock().unwrap();
+                    continue;
+                }
+                // nothing waiting: done when every thread taking part is
+                // out of work too (then nobody can add any)
+                q.idle += 1;
+                if q.idle == q.active {
+                    q.done = true;
+                    p.cv.notify_all();
+                    return;
+                }
+                q = p.cv.wait(q).unwrap();
+                q.idle -= 1;
+            }
+        });
+    }
+
+    fn drain_here(&mut self) {
         while let Some(o) = self.stack.pop() {
             unsafe { (*o).trace(self) };
         }
@@ -353,64 +497,153 @@ struct Split<T> {
     here: Vec<*mut T>,
 }
 
-/// Split a heap list on the render pool, in pieces. `sort` says where an
-/// entry goes (0 live, 1 dead, 2 dead and dropped here); it is called once
-/// for each, from any thread.
-fn split<T>(list: &[*mut T], sort: impl Fn(&T) -> u8 + Sync) -> Vec<Split<T>> {
-    use crate::render::pool::{par_for, SharedMut};
+/// Split a heap list in pieces, on threads started for it (the render
+/// pool stays free for the game). `sort` says where an entry goes (0 live,
+/// 1 dead, 2 dead and dropped on the game thread).
+fn split_on_threads<T>(list: &[*mut T], sort: impl Fn(&T) -> u8 + Sync) -> Vec<Split<T>> {
     const PIECE: usize = 8192;
-    let mut out: Vec<Split<T>> = list.chunks(PIECE).map(|_| Split { live: vec![], dead: vec![], here: vec![] }).collect();
-    let (to, from) = (SharedMut(out.as_mut_ptr()), SharedMut(list.as_ptr() as *mut *mut T));
-    let n = list.len();
-    par_for(out.len(), 1, &|range| {
-        for i in range {
-            // each piece is read and written by one thread
-            let (o, items) = unsafe { (&mut to.slice(i, 1)[0], from.slice(i * PIECE, PIECE.min(n - i * PIECE))) };
-            o.live.reserve(items.len());
-            for &p in items.iter() {
-                match sort(unsafe { &*p }) {
-                    0 => o.live.push(p),
-                    1 => o.dead.push(p),
-                    _ => o.here.push(p),
-                }
+    const THREADS: usize = 4;
+    let pieces: Vec<&[*mut T]> = list.chunks(PIECE).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    struct Out<T>(Vec<Option<Split<T>>>);
+    unsafe impl<T> Send for Out<T> {}
+    let results: Vec<Out<T>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (next, pieces, sort) = (&next, &pieces, &sort);
+                struct Ptrs<'a, T>(&'a [&'a [*mut T]]);
+                unsafe impl<T> Send for Ptrs<'_, T> {}
+                unsafe impl<T> Sync for Ptrs<'_, T> {}
+                let pp = Ptrs(pieces);
+                sc.spawn(move || {
+                    let pp = pp;
+                    let mut out = Out((0..pp.0.len()).map(|_| None).collect());
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= pp.0.len() {
+                            break;
+                        }
+                        let mut o = Split { live: Vec::with_capacity(pp.0[i].len()), dead: vec![], here: vec![] };
+                        for &p in pp.0[i] {
+                            match sort(unsafe { &*p }) {
+                                0 => o.live.push(p),
+                                1 => o.dead.push(p),
+                                _ => o.here.push(p),
+                            }
+                        }
+                        out.0[i] = Some(o);
+                    }
+                    out
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    // pieces in list order, whichever thread split them
+    let mut merged: Vec<Option<Split<T>>> = (0..pieces.len()).map(|_| None).collect();
+    for r in results {
+        for (i, o) in r.0.into_iter().enumerate() {
+            if o.is_some() {
+                merged[i] = o;
             }
         }
-    });
-    out
+    }
+    merged.into_iter().map(|o| o.unwrap()).collect()
 }
 
 impl Heap {
-    /// Free everything not marked, and clear marks on survivors.
-    pub fn sweep(&mut self) -> (usize, usize) {
-        let before = (self.objects.len(), self.strings.len());
-        let objects = split(&self.objects, |o| {
-            if o.mark.replace(false) {
-                return 0;
-            }
-            // these may be listed elsewhere until they are dropped, or have
-            // a file to close
-            match o.kind {
-                ObjKind::Native(_) | ObjKind::ByteArray(_) => 2,
-                _ => 1,
-            }
-        });
-        let strings = split(&self.strings, |s| if s.mark.replace(false) || s.interned { 0 } else { 1 });
-        self.objects.clear();
-        self.strings.clear();
+    /// Free everything the last marking did not reach: the lists are split
+    /// on threads of their own while the game goes on (marks are only
+    /// read), and finished by finish_sweep. Until then the dead stay
+    /// allocated, so whatever still points at them (lists pruned when they
+    /// are dropped) stays safe.
+    pub fn sweep(&mut self) {
+        self.finish_sweep();
+        let objects = std::mem::take(&mut self.objects);
+        let strings = std::mem::take(&mut self.strings);
+        let want = self.marked;
+        self.bytes_since_gc = 0;
+        crate::flash::bitmapdata::hi_collected();
+        let job = move || {
+            let objects = split_on_threads(&objects, |o| {
+                if o.mark.get() == want {
+                    return 0;
+                }
+                // bitmaps may be listed (per thread) until they are dropped;
+                // other natives drop without side effects, on the thread
+                // that frees the rest
+                match &o.kind {
+                    ObjKind::Native(n) if n.as_any().is::<crate::flash::bitmapdata::BmpData>() => 2,
+                    ObjKind::ByteArray(_) => 2,
+                    _ => 1,
+                }
+            });
+            let strings = split_on_threads(&strings, |s| if s.mark.get() == want || s.interned { 0 } else { 1 });
+            Swept { objects, strings }
+        };
+        // GCCS_SERIAL_GC: all of it now, on this thread
+        if crate::log::env_flag!("GCCS_SERIAL_GC") {
+            let sw = job();
+            self.finish(sw);
+            return;
+        }
+        struct J<F>(F);
+        unsafe impl<F> Send for J<F> {}
+        let j = J(job);
+        self.sweeping = std::thread::Builder::new()
+            .name("gc-sweep".into())
+            .spawn(move || {
+                let j = j;
+                (j.0)()
+            })
+            .ok();
+    }
+
+    /// Finish the sweep under way, if its lists are split (or `wait`).
+    /// Returns the objects and strings freed (0, 0 when none was).
+    pub fn poll_sweep(&mut self, wait: bool) -> (usize, usize) {
+        match &self.sweeping {
+            Some(h) if wait || h.is_finished() => {}
+            _ => return (0, 0),
+        }
+        let h = self.sweeping.take().unwrap();
+        let sw = h.join().expect("the sweep thread failed");
+        self.finish(sw)
+    }
+
+    pub fn finish_sweep(&mut self) -> (usize, usize) {
+        self.poll_sweep(true)
+    }
+
+    fn finish(&mut self, sw: Swept) -> (usize, usize) {
+        let t0 = crate::clock::ticks();
+        // survivors first, then what was made since
+        let mut objects = Vec::with_capacity(sw.objects.iter().map(|s| s.live.len()).sum::<usize>() + self.objects.len());
+        let mut strings = Vec::with_capacity(sw.strings.iter().map(|s| s.live.len()).sum::<usize>() + self.strings.len());
         let mut g = Garbage { objects: vec![], strings: vec![] };
-        for mut s in objects {
-            self.objects.append(&mut s.live);
+        let (mut n_obj, mut n_str, mut here) = (0, 0, 0);
+        for mut s in sw.objects {
+            objects.append(&mut s.live);
+            here += s.here.len();
+            n_obj += s.here.len() + s.dead.len();
             for o in s.here {
                 drop(unsafe { Box::from_raw(o) });
             }
             g.objects.push(s.dead);
         }
-        for mut s in strings {
-            self.strings.append(&mut s.live);
+        for mut s in sw.strings {
+            strings.append(&mut s.live);
+            n_str += s.dead.len();
             g.strings.push(s.dead);
         }
+        objects.append(&mut self.objects);
+        strings.append(&mut self.strings);
+        self.objects = objects;
+        self.strings = strings;
         g.free_later();
-        self.bytes_since_gc = 0;
-        (before.0 - self.objects.len(), before.1 - self.strings.len())
+        if crate::log::env_flag!("GCCS_ALLOC_STATS") {
+            eprintln!("[sweep] finished: {n_obj} objects, {n_str} strings freed; {here} dropped here; {:.1} ms", crate::clock::ticks_to_ms(crate::clock::ticks() - t0));
+        }
+        (n_obj, n_str)
     }
 }
