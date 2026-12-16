@@ -34,6 +34,8 @@ With 3000 monsters onscreen for 5 minutes:
 
 Bonus: Another benchmark scene showing a stable 60fps with over 5000 monsters on screen (the regular game would barely run during this)
 
+https://github.com/user-attachments/assets/dc05124b-5c63-4ce0-ab55-83330420028e
+
 ## How it works
 
 Essentially, this is a Rust recompilation of Gemcraft, using Ruffle as a base. On first launch it translates the game's ActionScript 3 bytecode into native x86-64 code with Cranelift and caches the result. After that it runs the game directly with no Adobe Flash or AIR runtime, leading to much better performance.
