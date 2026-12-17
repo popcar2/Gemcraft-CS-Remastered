@@ -1632,6 +1632,22 @@ pub(crate) fn copy_pixels(t: Val, a: &[Val]) -> R {
     let alpha_pt = geom::point_of(arg(a, 4))?.unwrap_or((0.0, 0.0));
     let merge = arg_bool(a, 5, false);
     let dst = bmp_q(t)?;
+    copy_pixels_core(t, dst, src_v, (sx, sy, sw, sh), (dx, dy), alpha_v, alpha_pt, merge)
+}
+
+/// copyPixels(src, rect, point, null, null, true) into `dst` (the
+/// BitmapData of `t`) with the rectangle and point already read: what
+/// copy_pixels does after reading its arguments.
+pub(crate) fn copy_pixels_merge(t: Val, dst: &'static mut BmpData, src_v: Val, rect: (f64, f64, f64, f64), point: (f64, f64)) -> R {
+    if src_v.is_nullish() {
+        return Err(null_arg("sourceBitmapData"));
+    }
+    copy_pixels_core(t, dst, src_v, rect, point, Val::NULL, (0.0, 0.0), true)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn copy_pixels_core(t: Val, dst: &'static mut BmpData, src_v: Val, (sx, sy, sw, sh): (f64, f64, f64, f64), (dx, dy): (f64, f64), alpha_v: Val, alpha_pt: (f64, f64), merge: bool) -> R {
     let src = bmp_q(src_v)?;
     hi_order(dst, Some(src));
     dst.will_change();

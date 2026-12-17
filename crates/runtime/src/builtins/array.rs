@@ -109,6 +109,26 @@ pub fn qsort<T, E>(slice: &mut [T], cmp: &mut impl FnMut(&T, &T) -> Result<Order
     qsort(snd, cmp)
 }
 
+// Each key as one integer ordered as the comparison below orders
+// them (equal integers: equal), so the sort makes the same
+// comparisons with the same results: undefined elements last (all
+// equal), then NaN after the numbers (before them, descending), -0
+// equal to 0.
+fn sort_key(x: f64, undef: bool, desc: bool) -> u64 {
+    const NAN: u64 = u64::MAX - 1;
+    if undef {
+        return u64::MAX;
+    }
+    let k = if x.is_nan() {
+        NAN
+    } else {
+        let b = (x + 0.0).to_bits(); // (-0 + 0 = +0)
+        if b >> 63 == 0 { b | 1 << 63 } else { !b }
+    };
+    // (numbers' keys are below NAN: the largest, +Infinity, is 0xFFF0 << 48)
+    if desc { NAN - k } else { k }
+}
+
 pub fn cmp_numeric(a: Val, b: Val) -> RF<Ordering> {
     let (x, y) = (conv::to_number(a)?, conv::to_number(b)?);
     Ok(match (x.is_nan(), y.is_nan()) {
@@ -250,6 +270,22 @@ fn sort_on(this: Val, a: &[Val]) -> R {
     // comparison results as below, so the same order.
     if names.len() == 1 && opts[0] & NUMERIC != 0 {
         let (n, desc) = (names[0], opts[0] & DESCENDING != 0);
+        if values.len() < u32::MAX as usize {
+            let mut rows: Vec<(u64, u32)> = Vec::with_capacity(values.len());
+            for &(i, x) in &values {
+                let f = if x.is_nullish() { Val::UNDEF } else { props::get_public(x, n)? };
+                rows.push((sort_key(conv::to_number(f)?, x.is_undef(), desc), i as u32));
+            }
+            let mut unique = true;
+            qsort(&mut rows, &mut |&(x, _): &(u64, u32), &(y, _): &(u64, u32)| -> RF<Ordering> {
+                let c = x.cmp(&y);
+                unique &= c != Ordering::Equal;
+                Ok(c)
+            })?;
+            let values = rows.into_iter().map(|(_, i)| values[i as usize]).collect();
+            let ok = first & UNIQUESORT == 0 || unique;
+            return finish_sort(this, values, first, ok);
+        }
         let mut rows: Vec<(f64, usize, Val)> = Vec::with_capacity(values.len());
         for &(i, x) in &values {
             let f = if x.is_nullish() { Val::UNDEF } else { props::get_public(x, n)? };
@@ -564,5 +600,50 @@ mod tests {
         qsort::<_, ()>(&mut v, &mut |a, b| Ok(a.0.cmp(&b.0))).unwrap();
         let keys: Vec<i32> = v.iter().map(|x| x.0).collect();
         assert_eq!(keys, vec![1, 1, 1, 2, 2, 3, 3]);
+    }
+
+    /// sortOn's numeric keys give the comparison's results.
+    #[test]
+    fn sort_keys_compare_like_numbers() {
+        let old = |x: f64, a: bool, y: f64, b: bool, desc: bool| match (a, b) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            _ => {
+                let c = match (x.is_nan(), y.is_nan()) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) => Ordering::Greater,
+                    (false, true) => Ordering::Less,
+                    _ => x.partial_cmp(&y).unwrap(),
+                };
+                if desc { c.reverse() } else { c }
+            }
+        };
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let special = [0.0, -0.0, 1.0, -1.0, f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MIN_POSITIVE, -f64::MIN_POSITIVE, 5e-324, -5e-324, f64::MAX, f64::MIN];
+        let mut vals: Vec<(f64, bool)> = special.iter().map(|&x| (x, false)).collect();
+        vals.push((0.0, true));
+        for _ in 0..300 {
+            let r = rnd();
+            vals.push(match r % 4 {
+                0 => (f64::from_bits(rnd()), false),
+                1 => ((r >> 8) as i32 as f64 / 7.0, false),
+                2 => (special[(r >> 8) as usize % special.len()], false),
+                _ => ((r >> 8) as u8 as f64, false),
+            });
+        }
+        for desc in [false, true] {
+            for &(x, a) in &vals {
+                for &(y, b) in &vals {
+                    assert_eq!(sort_key(x, a, desc).cmp(&sort_key(y, b, desc)), old(x, a, y, b, desc), "{x} {a} {y} {b} {desc}");
+                }
+            }
+        }
     }
 }

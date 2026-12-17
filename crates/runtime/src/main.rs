@@ -366,7 +366,7 @@ pub fn frame() -> bool {
 }
 
 /// GCCS_FRAME_LOG=FILE: append "frame ms" for every headless game frame.
-fn frame_log(i: u32, ms: f64) {
+fn frame_log(i: u32, ms: f64, scene: f64) {
     use std::io::Write;
     static LOG: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
     let log = LOG.get_or_init(|| {
@@ -374,7 +374,7 @@ fn frame_log(i: u32, ms: f64) {
         std::fs::File::create(p).ok().map(std::sync::Mutex::new)
     });
     if let Some(f) = log {
-        let _ = writeln!(f.lock().unwrap(), "{i} {ms:.3}");
+        let _ = writeln!(f.lock().unwrap(), "{i} {ms:.3} {scene:.3}");
     }
 }
 
@@ -426,7 +426,6 @@ fn run_headless(frames: u32, script: &[(u32, Step)], k: f64) -> i32 {
         if ms > 50.0 && *SLOW.get_or_init(|| std::env::var_os("GCCS_SLOW_FRAMES").is_some()) {
             eprintln!("[frame] {i}: {ms:.0} ms");
         }
-        frame_log(i, ms);
         if i + 1 == frames || quit {
             sampler::finish();
         }
@@ -435,11 +434,13 @@ fn run_headless(frames: u32, script: &[(u32, Step)], k: f64) -> i32 {
         if benching.is_some() {
             logic_ms.push(ms);
         }
+        let mut build_ms = 0.0;
         if let (Some(b), Some(size)) = (builder.as_mut(), gpu) {
             let t0 = clock::ticks();
             let scene = std::hint::black_box(b.build(size, i as f64 / rate, 1.0 / rate));
+            build_ms = clock::ticks_to_ms(clock::ticks().wrapping_sub(t0));
             if benching.is_some() {
-                scene_ms.push(clock::ticks_to_ms(clock::ticks().wrapping_sub(t0)));
+                scene_ms.push(build_ms);
             }
             // GCCS_SCENE_LOG: what each scene holds, to compare builds
             if log::env_flag!("GCCS_SCENE_LOG") {
@@ -447,6 +448,8 @@ fn run_headless(frames: u32, script: &[(u32, Step)], k: f64) -> i32 {
                 println!("[scene] {i} {n} {h:016x}");
             }
         }
+        // (the game frame, and the scene built after it on the same thread)
+        frame_log(i, ms, build_ms);
         if let Some((_, n)) = benching {
             let lib = swfdata::lib();
             let (w, h) = ((lib.stage_w * k).round() as i32, (lib.stage_h * k).round() as i32);

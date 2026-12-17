@@ -323,6 +323,8 @@ struct ParMark {
     q: std::sync::Mutex<ParQueue>,
     cv: std::sync::Condvar,
     want: bool,
+    /// threads waiting for work (ParQueue::idle, readable without the lock)
+    hungry: std::sync::atomic::AtomicUsize,
 }
 
 struct ParQueue {
@@ -404,7 +406,7 @@ impl Marker {
             n += 1;
         }
         let batches: Vec<Vec<*mut Obj>> = std::mem::take(&mut self.stack).chunks(BATCH).map(|c| c.to_vec()).collect();
-        let par = ParMark { q: std::sync::Mutex::new(ParQueue { batches, active: 0, idle: 0, done: false }), cv: std::sync::Condvar::new(), want: self.want };
+        let par = ParMark { q: std::sync::Mutex::new(ParQueue { batches, active: 0, idle: 0, done: false }), cv: std::sync::Condvar::new(), want: self.want, hungry: std::sync::atomic::AtomicUsize::new(0) };
         struct P(*const ParMark);
         unsafe impl Sync for P {}
         impl P {
@@ -417,38 +419,81 @@ impl Marker {
             let pm = pp.get();
             let p = unsafe { &*pm };
             let mut m = Marker { stack: Vec::with_capacity(4 * BATCH), par: pm, share_at: 2 * BATCH, want: p.want };
+            let t0 = crate::clock::now_ms();
+            let mut traced = 0usize;
+            let stats = crate::log::env_flag!("GCCS_GC_STATS");
+            let report = |traced: usize| {
+                if stats {
+                    eprintln!("[gc] thread {:?}: traced {traced} in {:.1} ms", std::thread::current().name(), crate::clock::now_ms() - t0);
+                }
+            };
             let mut q = p.q.lock().unwrap();
             q.active += 1;
             loop {
                 if q.done {
+                    drop(q);
+                    report(traced);
                     return;
                 }
                 if let Some(b) = q.batches.pop() {
                     drop(q);
                     m.stack = b;
                     m.share_at = m.stack.len() + BATCH;
-                    m.drain_here();
+                    traced += m.drain_here();
                     q = p.q.lock().unwrap();
                     continue;
                 }
                 // nothing waiting: done when every thread taking part is
                 // out of work too (then nobody can add any)
                 q.idle += 1;
+                p.hungry.store(q.idle, std::sync::atomic::Ordering::Relaxed);
                 if q.idle == q.active {
                     q.done = true;
                     p.cv.notify_all();
+                    drop(q);
+                    report(traced);
                     return;
                 }
                 q = p.cv.wait(q).unwrap();
                 q.idle -= 1;
+                p.hungry.store(q.idle, std::sync::atomic::Ordering::Relaxed);
             }
         });
     }
 
-    fn drain_here(&mut self) {
+    fn drain_here(&mut self) -> usize {
+        let mut n = 0;
         while let Some(o) = self.stack.pop() {
             unsafe { (*o).trace(self) };
+            n += 1;
+            // others waiting while this holds plenty: hand them the oldest
+            // entries (pushes only offer work while a stack grows, so one
+            // thread could otherwise be left with a huge array's elements)
+            if n & 63 == 0 && self.stack.len() >= 2 * BATCH && !self.par.is_null() {
+                let p = unsafe { &*self.par };
+                if p.hungry.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                    self.give_away();
+                }
+            }
         }
+        n
+    }
+
+    /// Give batches from the bottom of the stack to idle marking threads.
+    #[cold]
+    fn give_away(&mut self) {
+        let p = unsafe { &*self.par };
+        let mut q = p.q.lock().unwrap();
+        let want = q.idle.saturating_sub(q.batches.len()).min(self.stack.len() / (2 * BATCH));
+        for _ in 0..want {
+            let b: Vec<*mut Obj> = self.stack.drain(..BATCH).collect();
+            q.batches.push(b);
+        }
+        drop(q);
+        if want > 0 {
+            p.cv.notify_all();
+        }
+        self.share_at = self.stack.len() + BATCH;
     }
 }
 

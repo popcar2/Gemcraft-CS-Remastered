@@ -597,7 +597,7 @@ mod anim {
     use super::Job;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    const LISTS: usize = 8;
+    const LISTS: usize = 32;
     static mut JOBS: [Vec<Job>; LISTS] = [const { Vec::new() }; LISTS];
     static PENDING: AtomicBool = AtomicBool::new(false);
 
@@ -622,31 +622,22 @@ mod anim {
         if !PENDING.swap(false, Ordering::Relaxed) {
             return;
         }
-        struct List(*mut Vec<Job>);
-        unsafe impl Send for List {}
-        let lists = unsafe { &mut *std::ptr::addr_of_mut!(JOBS) };
-        let total: usize = lists.iter().map(|l| l.len()).sum();
-        let work = |l: &mut Vec<Job>| {
-            for j in l.iter() {
-                unsafe { j.run() };
+        let lists = crate::render::pool::SharedMut(unsafe { std::ptr::addr_of_mut!(JOBS) as *mut Vec<Job> });
+        let total: usize = unsafe { lists.slice(0, LISTS) }.iter().map(|l| l.len()).sum();
+        // (the jobs of one monster are in one list, in order)
+        let work = |r: std::ops::Range<usize>| {
+            for l in unsafe { lists.slice(r.start, r.len()) } {
+                for j in l.iter() {
+                    unsafe { j.run() };
+                }
+                l.clear();
             }
-            l.clear();
         };
         if total < 2000 {
-            lists.iter_mut().for_each(work);
-            return;
+            work(0..LISTS);
+        } else {
+            crate::render::pool::par_for(LISTS, 1, &work);
         }
-        std::thread::scope(|sc| {
-            let (first, rest) = lists.split_first_mut().unwrap();
-            for l in rest.iter_mut() {
-                let l = List(l as *mut Vec<Job>);
-                sc.spawn(move || {
-                    let l = l;
-                    work(unsafe { &mut *l.0 })
-                });
-            }
-            work(first);
-        });
     }
 }
 
@@ -1530,6 +1521,13 @@ unsafe fn prefetch_monsters(this: u64, m: &Monster) {
     };
     AT = at;
     let a = a.unwrap_unchecked();
+    if at == 0 {
+        warm::start(a, m);
+    }
+    warm::progress(at);
+    if warm::on() && crate::log::env_flag!("GCCS_WARM_ONLY") {
+        return;
+    }
     let obj_at = |k: usize| -> Option<*mut Obj> { a.get(at + k)?.as_obj().map(|o| o as *mut Obj) };
     #[inline(always)]
     unsafe fn pf<T>(p: *const T) {
@@ -1582,6 +1580,228 @@ unsafe fn prefetch_monsters(this: u64, m: &Monster) {
                 }
             }
         }
+    }
+}
+
+/// Stop the warming threads (before a collection: what they read must stay
+/// allocated while they read it).
+pub fn stop_warm() {
+    warm::stop();
+}
+
+/// Warming: the monster loop is one thread waiting on memory. A few helper
+/// threads walk the list a little ahead of it and read what each monster's
+/// doEnterFrame will read, so it is in the shared cache when the game gets
+/// there. They only read, and read only objects the collector keeps (it
+/// stops them first); anything derived from a value that may change under
+/// them is only prefetched, which cannot fault. Values are never used:
+/// the game computes exactly as before. GCCS_NO_WARM=1 turns it off.
+mod warm {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+    use std::sync::{Condvar, Mutex, RwLock};
+
+    /// monsters a helper may be ahead of the game (a few MB of data)
+    fn window() -> usize {
+        static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *N.get_or_init(|| std::env::var("GCCS_WARM_WINDOW").ok().and_then(|s| s.parse().ok()).unwrap_or(1024))
+    }
+    static BEHIND: AtomicUsize = AtomicUsize::new(0);
+    static DONE: AtomicUsize = AtomicUsize::new(0);
+    /// monsters a helper takes at a time
+    const CHUNK: usize = 16;
+
+    struct Shared {
+        /// the list as it stood when the loop started
+        list: RwLock<Vec<u64>>,
+        gen: Mutex<u64>,
+        cv: Condvar,
+        next: AtomicUsize,
+        progress: AtomicUsize,
+        len: AtomicUsize,
+        stop: AtomicBool,
+        active: AtomicUsize,
+        /// Monster layout pointer and its line mask
+        layout: AtomicUsize,
+        lines: AtomicU64,
+    }
+
+    static S: Shared = Shared {
+        list: RwLock::new(Vec::new()),
+        gen: Mutex::new(0),
+        cv: Condvar::new(),
+        next: AtomicUsize::new(0),
+        progress: AtomicUsize::new(0),
+        len: AtomicUsize::new(0),
+        stop: AtomicBool::new(true),
+        active: AtomicUsize::new(0),
+        layout: AtomicUsize::new(0),
+        lines: AtomicU64::new(0),
+    };
+
+    fn helpers() -> usize {
+        static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *N.get_or_init(|| {
+            if crate::log::env_flag!("GCCS_NO_WARM") {
+                return 0;
+            }
+            let n = std::env::var("GCCS_WARM_THREADS").ok().and_then(|s| s.parse().ok());
+            // a quarter of the hardware threads, leaving the rest to the
+            // game, the window and the renderer
+            let n = n.unwrap_or_else(|| (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) / 4).min(4));
+            for k in 0..n {
+                let _ = std::thread::Builder::new().name(format!("warm-{k}")).spawn(helper);
+            }
+            n
+        })
+    }
+
+    /// The loop starts: hand the helpers its list.
+    pub fn start(list: &[Val], m: &Monster) {
+        if helpers() == 0 || list.len() < 2 * window() {
+            return;
+        }
+        stop();
+        if crate::log::env_flag!("GCCS_WARM_STATS") {
+            eprintln!("[warm] {} chunks, {} started behind the game", DONE.swap(0, Relaxed), BEHIND.swap(0, Relaxed));
+        }
+        {
+            let mut l = S.list.write().unwrap();
+            l.clear();
+            l.extend(list.iter().map(|v| v.0));
+        }
+        S.layout.store(m as *const Monster as usize, Relaxed);
+        S.lines.store(m.lines(), Relaxed);
+        S.len.store(list.len(), Relaxed);
+        S.progress.store(0, Relaxed);
+        S.next.store(0, Relaxed);
+        S.stop.store(false, Release);
+        *S.gen.lock().unwrap() += 1;
+        S.cv.notify_all();
+    }
+
+    pub fn on() -> bool {
+        helpers() > 0
+    }
+
+    /// Where the game is (told every 16 monsters: the helpers read it
+    /// all the time, and every store takes the line away from them).
+    #[inline(always)]
+    pub fn progress(at: usize) {
+        if at % 16 == 0 {
+            S.progress.store(at, Relaxed);
+        }
+    }
+
+    /// Wait until no helper reads anything.
+    pub fn stop() {
+        // (the generation lock: a helper is counted active before it
+        // looks at `stop`, see helper)
+        drop(S.gen.lock().unwrap());
+        S.stop.store(true, SeqCst);
+        while S.active.load(SeqCst) != 0 {
+            std::hint::spin_loop();
+        }
+    }
+
+    fn helper() {
+        let mut seen = 0u64;
+        loop {
+            {
+                let mut g = S.gen.lock().unwrap();
+                while *g == seen {
+                    g = S.cv.wait(g).unwrap();
+                }
+                seen = *g;
+                S.active.fetch_add(1, SeqCst);
+            }
+            if !S.stop.load(SeqCst) {
+                let list = S.list.read().unwrap();
+                unsafe { walk(&list) };
+            }
+            S.active.fetch_sub(1, SeqCst);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn pf<T>(p: *const T) {
+        #[cfg(target_arch = "x86_64")]
+        std::arch::x86_64::_mm_prefetch(p as *const i8, std::arch::x86_64::_MM_HINT_T0);
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = p;
+    }
+
+    #[inline(always)]
+    unsafe fn load(p: *const u64) -> u64 {
+        (*(p as *const AtomicU64)).load(Relaxed)
+    }
+
+    unsafe fn walk(list: &[u64]) {
+        let len = S.len.load(Relaxed).min(list.len());
+        let m = &*(S.layout.load(Relaxed) as *const Monster);
+        let lines = S.lines.load(Relaxed);
+        let held = [
+            m.leg_xs, m.leg_ys, m.leg_blit_frames, m.leg_blit_sheets, m.leg_optimal_xs, m.leg_optimal_ys, m.elbow_xs, m.elbow_ys,
+            m.elbow_rot_xs, m.elbow_rot_ys, m.arm_blit_frames, m.lower_arm_blit_frames, m.lower_arm_motion_steps,
+            m.lower_arm_motion_speeds, m.hp, m.hp_max, m.hp_regen, m.armor_level,
+        ];
+        let mut sink = 0u64;
+        loop {
+            let i0 = S.next.fetch_add(CHUNK, Relaxed);
+            if i0 >= len {
+                break;
+            }
+            let mut spins = 0u32;
+            DONE.fetch_add(1, Relaxed);
+            if i0 < S.progress.load(Relaxed) {
+                BEHIND.fetch_add(1, Relaxed);
+            }
+            while i0 > S.progress.load(Relaxed) + window() {
+                if S.stop.load(Relaxed) {
+                    return;
+                }
+                spins += 1;
+                if spins % 64 == 0 {
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+            if S.stop.load(Relaxed) {
+                return;
+            }
+            for &v in &list[i0..(i0 + CHUNK).min(len)] {
+                let Some(o) = Val(v).as_obj() else { continue };
+                let o = o as *const Obj;
+                if (*o).class != m.class {
+                    continue;
+                }
+                let s = (*o).slots.as_ptr() as *const u64;
+                let mut b = lines;
+                while b != 0 {
+                    let k = b.trailing_zeros() as usize;
+                    b &= b - 1;
+                    sink = sink.wrapping_add(load(s.add(k * 8)));
+                }
+                for &i in &held {
+                    let x = Val(load(s.add(i)));
+                    let Some(x) = x.as_obj() else { continue };
+                    let x = x as *const Obj;
+                    // the object (its first line holds what is read), then
+                    // what it holds: only prefetched (it may be replaced)
+                    sink = sink.wrapping_add((*x).class as u64);
+                    match &(*x).kind {
+                        ObjKind::Array(a) => {
+                            let p = a.as_ptr();
+                            pf(p);
+                            pf((p as *const u8).wrapping_add(63));
+                        }
+                        _ => pf((*x).slots.as_ptr()),
+                    }
+                }
+            }
+        }
+        std::hint::black_box(sink);
     }
 }
 
@@ -1680,6 +1900,9 @@ layout! {
     }
     statics {}
 }
+
+pub static RM_DRAWS: AtomicU64 = AtomicU64::new(0);
+pub static mut RM_COPY_MS: f64 = 0.0;
 
 mod rm {
     use super::*;
@@ -1782,6 +2005,8 @@ mod rm {
         pub freeze: Val,
         pub curse: Val,
         pub shields: bool,
+        pub b7: std::cell::Cell<Option<*mut crate::flash::bitmapdata::BmpData>>,
+        pub b8: std::cell::Cell<Option<*mut crate::flash::bitmapdata::BmpData>>,
     }
 
     impl Env {
@@ -1796,6 +2021,7 @@ mod rm {
         /// dst.copyPixels(src, rect, r6, alpha, r19, true)
         #[inline(always)]
         pub fn copy(&self, dst: Val, src: Val, rect: Val, alpha: Val) -> O<()> {
+            super::RM_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let apt = if alpha.is_nullish() { Val::NULL } else { self.r19 };
             crate::flash::bitmapdata::copy_pixels(dst, &[src, rect, self.r6, alpha, apt, Val::TRUE]).ok().map(|_| ())
         }
@@ -1809,13 +2035,44 @@ mod rm {
 
         pub fn base(&self, dst: Val, t: &Tables, s: usize, f: usize, x: f64, y: f64, dark: bool) -> O<()> {
             let (r, rx, ry) = rect(at(at(t.r4, s)?, f)?)?;
-            Env::set(self.r6, x, y);
             if dark {
+                Env::set(self.r6, x, y);
                 Env::set(self.r19, rx, ry);
                 self.copy(dst, self.tomb, r, bitmap(at(t.r3, s)?)?)
             } else {
-                self.copy(dst, bitmap(at(t.r3, s)?)?, r, Val::NULL)
+                self.copy_at(dst, bitmap(at(t.r3, s)?)?, r, x, y)
             }
+        }
+
+        /// dst.copyPixels(src, rect, r6, null, null, true) with r6 = (x, y),
+        /// without going through r6: copyPixels reads back from a Point
+        /// what was stored in it, the numbers as Number slots give them.
+        /// (r6 is the method's own Point, which nothing else reads before
+        /// it is set again.)
+        #[inline(always)]
+        pub fn copy_at(&self, dst: Val, src: Val, rect: Val, x: f64, y: f64) -> O<()> {
+            let r = crate::flash::geom::rect_of(rect).ok()??;
+            let dstb = self.dst_bmp(dst)?;
+            crate::flash::bitmapdata::copy_pixels_merge(dst, dstb, src, r, (raw(x).numv(), raw(y).numv())).ok().map(|_| ())
+        }
+
+        /// The BitmapData of r7 or r8 (looked up once).
+        #[inline(always)]
+        fn dst_bmp(&self, dst: Val) -> O<&'static mut crate::flash::bitmapdata::BmpData> {
+            let c = if dst == self.r7 { &self.b7 } else if dst == self.r8 { &self.b8 } else { return crate::flash::bitmapdata::bmp_q(dst).ok() };
+            let p = match c.get() {
+                Some(p) => p,
+                None => {
+                    let p = crate::flash::bitmapdata::bmp_q(dst).ok()? as *mut _;
+                    c.set(Some(p));
+                    p
+                }
+            };
+            // (copyPixels fails on a disposed bitmap: bmp_q again then)
+            if unsafe { (*p).disposed } {
+                return crate::flash::bitmapdata::bmp_q(dst).ok();
+            }
+            Some(unsafe { &mut *p })
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1876,6 +2133,162 @@ unsafe fn rm_buffs(e: &rm::Env, dst: Val, b: &rm::Tables, o: &Obj, l: &Rm, r21: 
         }
     }
     Some(())
+}
+
+/// rm_buffs with the monster's values read already (`on`: bit k = aura k).
+unsafe fn rm_buffs_at(e: &rm::Env, dst: Val, b: &rm::Tables, x: f64, y: f64, f: i32, on: u8) -> Option<()> {
+    use rm::*;
+    for k in 0..6 {
+        if on & (1 << k) != 0 {
+            let f = idx(Val::int(f))?;
+            let (px, py) = b.base(k, f)?;
+            Env::set(e.r6, x - px, y - py);
+            let (r, _, _) = rect(at(at(b.r4, k)?, f)?)?;
+            e.copy(dst, bitmap(at(b.r3, k)?)?, r, Val::NULL)?;
+        }
+    }
+    Some(())
+}
+
+/// One sprite of a drawn monster: sheet, frame and where it goes.
+#[derive(Clone, Copy, Default)]
+struct Part {
+    s: u32,
+    f: u32,
+    x: f64,
+    y: f64,
+}
+
+const RV_DARK: u8 = 1;
+const RV_FROZEN: u8 = 2;
+const RV_CURSED: u8 = 4;
+/// a second body sprite (long body)
+const RV_LONG: u8 = 8;
+/// a shield to draw (shield > 0)
+const RV_SHIELD: u8 = 16;
+
+/// What renderMonsters' reaver passes read of a drawn reaver.
+#[derive(Clone, Copy, Default)]
+struct Rv {
+    legs: [Part; 4],
+    body: Part,
+    long: Part,
+    arms: [Part; 4],
+    head: Part,
+    x: f64,
+    y: f64,
+    /// bodyBlittingFrame as the aura pass reads it (an int)
+    buff_f: i32,
+    bits: u8,
+    buffs: u8,
+}
+
+impl Rv {
+    #[inline(always)]
+    fn flags(&self) -> (bool, bool, bool) {
+        (self.bits & RV_DARK != 0, self.bits & RV_FROZEN != 0, self.bits & RV_CURSED != 0)
+    }
+}
+
+/// A sheet or frame number kept in a record (u32: what the tables can index).
+#[inline(always)]
+fn small(i: usize) -> Option<u32> {
+    u32::try_from(i).ok()
+}
+
+/// The reavers' records: the same reads, checks and arithmetic as the
+/// passes made of them (legs only when they are drawn, auras only when
+/// they are), None where a pass would give up.
+unsafe fn rv_one(o: &Obj, mbp: &rm::Tables, legs: bool, auras: bool, r21: f64) -> Option<Rv> {
+    use rm::*;
+    let l = rm::layout(&RM, o.class, MONSTER_NAME, Rm::resolve)?;
+    let s = &o.slots;
+    let mut r = Rv::default();
+    let (dark, frozen, cursed) = (boolean(s[l.is_dark])?, boolean(s[l.is_frozen])?, boolean(s[l.is_cursed])?);
+    r.bits = (dark as u8) * RV_DARK | (frozen as u8) * RV_FROZEN | (cursed as u8) * RV_CURSED;
+    let elem_n = |a: Val, i: usize| -> Option<f64> { num(at(a, i)?) };
+    let part = |sh: usize, f: usize, x: f64, y: f64| -> Option<Part> { Some(Part { s: small(sh)?, f: small(f)?, x, y }) };
+    if legs {
+        for j in 0..4 {
+            let sh = idx(at(s[l.leg_sheets], j)?)?;
+            let f = idx(at(s[l.leg_frames], j)?)?;
+            let (bx, by) = mbp.base(sh, f)?;
+            let px = elem_n(s[l.leg_xs], j)? - bx;
+            let py = elem_n(s[l.leg_ys], j)? - by;
+            r.legs[j] = part(sh, f, px, py)?;
+        }
+    }
+    // body
+    let (x, y) = (dbl(s[l.x])?, dbl(s[l.y])?);
+    let (b, f) = (idx(s[l.r_body])?, idx(s[l.body_frame])?);
+    let (bx, by) = mbp.base(b, f)?;
+    r.body = part(b, f, x - bx, y - by)?;
+    let d = dbl(s[l.long_body])?;
+    if d > 1.0 {
+        let a = dbl(s[l.motion_angle])?;
+        r.long = part(b, f, (x - d * cos(a)) - bx, (y - d * sin(a)) - by)?;
+        r.bits |= RV_LONG;
+    }
+    r.x = x;
+    r.y = y;
+    if auras {
+        r.buff_f = int(s[l.body_frame])?;
+        let on = [
+            dbl(s[l.buff0])? > 0.0,
+            dbl(s[l.buff1])? > r21,
+            int(s[l.buff2])? > 0,
+            dbl(s[l.buff3])? > 0.0,
+            dbl(s[l.buff4])? > 0.0,
+            dbl(s[l.buff5])? > 0.0,
+        ];
+        for (k, on) in on.into_iter().enumerate() {
+            r.buffs |= (on as u8) << k;
+        }
+    }
+    // arms
+    let (lo, up) = (int(s[l.r_arm_lower])?, int(s[l.r_arm_upper])?);
+    let parts = [(lo, l.lower_arm_frames, 0usize), (lo + 1000, l.lower_arm_frames, 1), (up, l.arm_frames, 0), (up + 1000, l.arm_frames, 1)];
+    for (k, &(sheet, frames, i)) in parts.iter().enumerate() {
+        let sh = idx(Val::int(sheet))?;
+        let f = idx(at(s[frames], i)?)?;
+        let (bx, by) = mbp.base(sh, f)?;
+        r.arms[k] = part(sh, f, elem_n(s[l.elbow_xs], i)? - bx, elem_n(s[l.elbow_ys], i)? - by)?;
+    }
+    // head and shield
+    let (h, f) = (idx(s[l.r_head])?, idx(s[l.head_frame])?);
+    let (bx, by) = mbp.base(h, f)?;
+    let px = (dbl(s[l.x])? + dbl(s[l.head_x])?) - bx;
+    let py = (dbl(s[l.y])? + dbl(s[l.head_y])?) - by;
+    r.head = part(h, f, px, py)?;
+    if int(s[l.shield])? > 0 {
+        r.bits |= RV_SHIELD;
+    }
+    Some(r)
+}
+
+/// rv_one for every drawn reaver, on the render pool.
+unsafe fn rv_gather(reavers: &[*mut Obj], mbp: &rm::Tables, legs: bool, auras: bool, r21: f64) -> Option<Vec<Rv>> {
+    let n = reavers.len();
+    let mut out: Vec<Rv> = vec![Rv::default(); n];
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let to = crate::render::pool::SharedMut(out.as_mut_ptr());
+    let from = crate::render::pool::SharedMut(reavers.as_ptr() as *mut *mut Obj);
+    let mbp = *mbp;
+    let work = |range: std::ops::Range<usize>| {
+        let (to, from) = (&to, &from);
+        for i in range {
+            match rv_one(&**from.0.add(i), &mbp, legs, auras, r21) {
+                Some(r) => *to.0.add(i) = r,
+                None => failed.store(true, Ordering::Relaxed),
+            }
+        }
+    };
+    if std::env::var_os("GCCS_RM_SERIAL").is_some() {
+        work(0..n);
+    } else {
+        crate::render::pool::par_for(n, 256, &work);
+    }
+    (!failed.load(Ordering::Relaxed)).then_some(out)
 }
 
 static RM: rm::Cell<Rm> = rm::Cell(std::sync::OnceLock::new());
@@ -1961,9 +2374,11 @@ unsafe fn render_monsters_fast(this: Val) -> Option<RF<Val>> {
         }
         Some((lv, all, shown))
     };
+    let t_vis = crate::clock::now_ms();
     let (giants_v, _, giants) = visible("monstersOnSceneGiant", "_giantRenderLimitPerTile")?;
     let (reavers_v, _, reavers) = visible("monstersOnSceneReaver", "_reaverRenderLimitPerTile")?;
     let (_, swarm_all, _) = visible("monstersOnSceneSwarmling", "_swarmlingRenderLimitPerTile")?;
+    let t_vis_end = crate::clock::now_ms();
     let buff_sw = tables("buffSwBmpds", "buffSwRects", "buffSwBasePts")?;
     let shadow_t = tables("shadowParticeBmpds", "shadowParticeRects", "shadowParticeBasePts")?;
     let r19 = props::construct(crate::flash::cls().point, &[Val::int(0), Val::int(0)]).ok()?;
@@ -1980,10 +2395,17 @@ unsafe fn render_monsters_fast(this: Val) -> Option<RF<Val>> {
         freeze: bitmap(get(bank, "bmpdFreezePlate")?)?,
         curse: bitmap(get(bank, "bmpdCursePlate")?)?,
         shields,
+        b7: std::cell::Cell::new(None),
+        b8: std::cell::Cell::new(None),
     };
     let m = |o: &Obj| -> Option<&'static Rm> { rm::layout(&RM, o.class, MONSTER_NAME, Rm::resolve) };
     let flags = |o: &Obj, l: &Rm| -> Option<(bool, bool, bool)> { Some((boolean(o.slots[l.is_dark])?, boolean(o.slots[l.is_frozen])?, boolean(o.slots[l.is_cursed])?)) };
     let elem_n = |a: Val, i: usize| -> Option<f64> { num(at(a, i)?) };
+    // everything the reaver passes read of each drawn reaver, read once and
+    // on several threads (nothing changes a monster while this method runs)
+    let t_g = crate::clock::now_ms();
+    let rv = rv_gather(&reavers, &mbp, r22, r23, r21)?;
+    unsafe { RM_COPY_MS = crate::clock::now_ms() - t_g };
     let shield = |dst: Val, o: &Obj, l: &Rm, d: f64, bmp: &str, rect_n: &str| -> Option<()> {
         if int(o.slots[l.shield])? > 0 && e.shields {
             Env::set(e.r6, dbl(o.slots[l.x])? - d, dbl(o.slots[l.y])? - d);
@@ -2036,18 +2458,10 @@ unsafe fn render_monsters_fast(this: Val) -> Option<RF<Val>> {
         }
         // reavers' legs
         same("monstersOnSceneReaver", reavers_v)?;
-        for &p in reavers.iter() {
-            let o = &*p;
-            let l = m(o)?;
-            let s = &o.slots;
-            let (dark, frozen, cursed) = flags(o, l)?;
-            for j in 0..4 {
-                let sh = idx(at(s[l.leg_sheets], j)?)?;
-                let f = idx(at(s[l.leg_frames], j)?)?;
-                let (bx, by) = mbp.base(sh, f)?;
-                let px = elem_n(s[l.leg_xs], j)? - bx;
-                let py = elem_n(s[l.leg_ys], j)? - by;
-                e.part(r7, &mbp, sh, f, px, py, dark, frozen, cursed)?;
+        for r in rv.iter() {
+            let (dark, frozen, cursed) = r.flags();
+            for p in r.legs.iter() {
+                e.part(r7, &mbp, p.s as usize, p.f as usize, p.x, p.y, dark, frozen, cursed)?;
             }
         }
     }
@@ -2092,60 +2506,39 @@ unsafe fn render_monsters_fast(this: Val) -> Option<RF<Val>> {
     }
     // reavers' bodies
     same("monstersOnSceneReaver", reavers_v)?;
-    for &p in reavers.iter() {
-        let o = &*p;
-        let l = m(o)?;
-        let s = &o.slots;
-        let (dark, frozen, cursed) = flags(o, l)?;
-        let (x, y) = (dbl(s[l.x])?, dbl(s[l.y])?);
-        let (b, f) = (idx(s[l.r_body])?, idx(s[l.body_frame])?);
-        let (bx, by) = mbp.base(b, f)?;
-        e.part(r7, &mbp, b, f, x - bx, y - by, dark, frozen, cursed)?;
-        let d = dbl(s[l.long_body])?;
-        if d > 1.0 {
-            let a = dbl(s[l.motion_angle])?;
-            e.part(r7, &mbp, b, f, (x - d * cos(a)) - bx, (y - d * sin(a)) - by, dark, frozen, cursed)?;
+    for r in rv.iter() {
+        let (dark, frozen, cursed) = r.flags();
+        let b = r.body;
+        e.part(r7, &mbp, b.s as usize, b.f as usize, b.x, b.y, dark, frozen, cursed)?;
+        if r.bits & RV_LONG != 0 {
+            let q = r.long;
+            e.part(r7, &mbp, q.s as usize, q.f as usize, q.x, q.y, dark, frozen, cursed)?;
         }
         if r23 {
-            rm_buffs(&e, r7, &buff_nr, o, l, r21)?;
+            rm_buffs_at(&e, r7, &buff_nr, r.x, r.y, r.buff_f, r.buffs)?;
         }
     }
     // reavers' arms: lower and upper, both sides
-    for &p in reavers.iter() {
-        let o = &*p;
-        let l = m(o)?;
-        let s = &o.slots;
-        let (dark, frozen, cursed) = flags(o, l)?;
-        let (lo, up) = (int(s[l.r_arm_lower])?, int(s[l.r_arm_upper])?);
-        let parts = [(lo, l.lower_arm_frames, 0usize), (lo + 1000, l.lower_arm_frames, 1), (up, l.arm_frames, 0), (up + 1000, l.arm_frames, 1)];
-        let mut at_ = [(0usize, 0usize, 0f64, 0f64); 4];
-        for (k, &(sheet, frames, i)) in parts.iter().enumerate() {
-            let sh = idx(Val::int(sheet))?;
-            let f = idx(at(s[frames], i)?)?;
-            let (bx, by) = mbp.base(sh, f)?;
-            at_[k] = (sh, f, elem_n(s[l.elbow_xs], i)? - bx, elem_n(s[l.elbow_ys], i)? - by);
+    for r in rv.iter() {
+        let (dark, frozen, cursed) = r.flags();
+        for p in r.arms.iter() {
+            e.base(r7, &mbp, p.s as usize, p.f as usize, p.x, p.y, dark)?;
         }
-        for &(sh, f, px, py) in at_.iter() {
-            e.base(r7, &mbp, sh, f, px, py, dark)?;
-        }
-        for &(sh, f, px, py) in at_.iter() {
-            e.over(r7, &mbp, sh, f, px, py, frozen, cursed)?;
+        for p in r.arms.iter() {
+            e.over(r7, &mbp, p.s as usize, p.f as usize, p.x, p.y, frozen, cursed)?;
         }
     }
     // reavers' heads and shields
-    for &p in reavers.iter() {
-        let o = &*p;
-        let l = m(o)?;
-        let s = &o.slots;
-        let (h, f) = (idx(s[l.r_head])?, idx(s[l.head_frame])?);
-        let (bx, by) = mbp.base(h, f)?;
-        let px = (dbl(s[l.x])? + dbl(s[l.head_x])?) - bx;
-        let py = (dbl(s[l.y])? + dbl(s[l.head_y])?) - by;
-        let (dark, frozen, cursed) = flags(o, l)?;
+    for r in rv.iter() {
+        let (dark, frozen, cursed) = r.flags();
         if !(dark || frozen || cursed) {
-            e.base(r7, &mbp, h, f, px, py, false)?;
+            let h = r.head;
+            e.base(r7, &mbp, h.s as usize, h.f as usize, h.x, h.y, false)?;
         }
-        shield(r7, o, l, 32.0, "bmpdShieldReaver", "vRectShieldReaver")?;
+        if r.bits & RV_SHIELD != 0 && e.shields {
+            Env::set(e.r6, r.x - 32.0, r.y - 32.0);
+            e.copy(r7, get(cls_this, "bmpdShieldReaver")?, get(cls_this, "vRectShieldReaver")?, Val::NULL)?;
+        }
     }
     // giants
     let buff_gi = tables("buffGiBmpds", "buffGiRects", "buffGiBasePts")?;
@@ -2241,6 +2634,7 @@ unsafe fn render_monsters_fast(this: Val) -> Option<RF<Val>> {
         rect(sel_rect)?;
     }
     // from here on it is done here
+    let n_r9 = draws.len();
     let run = || -> RF<Val> {
         for (src, r, x, y) in draws {
             Env::set(r6, x, y);
@@ -2249,6 +2643,12 @@ unsafe fn render_monsters_fast(this: Val) -> Option<RF<Val>> {
         for (x, y) in marks {
             let p = props::construct(crate::flash::cls().point, &[raw(x), raw(y)])?;
             crate::flash::bitmapdata::copy_pixels(r9, &[sel_bmp, sel_rect, p, Val::NULL, Val::NULL, Val::TRUE])?;
+        }
+        if crate::log::env_flag!("GCCS_RM_TIME") {
+            let t = crate::clock::now_ms();
+            eprintln!("[rm] visible {:.2} ms, rest {:.2} ms, {} draws + {} r9", t_vis_end - t_vis, t - t_vis_end, RM_DRAWS.swap(0, Ordering::Relaxed), n_r9);
+            eprintln!("[rm] gather {:.2} ms", RM_COPY_MS);
+            RM_COPY_MS = 0.0;
         }
         Ok(Val::UNDEF)
     };
@@ -2290,3 +2690,4 @@ unsafe fn rm_check(env: u64, this: u64, argc: u64, argv: *const u64) {
         eprintln!("[rmcheck] lengths {} {}", a.len(), b.len());
     }
 }
+

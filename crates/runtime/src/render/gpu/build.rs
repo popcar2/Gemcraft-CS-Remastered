@@ -183,13 +183,46 @@ enum WOp {
     Skip,
 }
 
+/// One operation of a sprite log as Builder::sprites hands it to the job:
+/// the copy it makes (an index in the job's `uniq`, or FILL_BIT and an
+/// index in its `fills`) and where it goes.
+#[derive(Clone, Copy)]
+struct SeqOp {
+    u: u32,
+    dx: i32,
+    dy: i32,
+    blend: bool,
+}
+
+const FILL_BIT: u32 = 1 << 31;
+
+/// A copy (source rectangle, alpha) as many sprites of a log make it, with
+/// what was looked up for it.
+#[derive(Clone, Copy)]
+struct Uniq {
+    sp: Option<*mut BmpData>,
+    part: Option<Part>,
+    alpha_sheet: Option<(Option<*mut BmpData>, i32, i32)>,
+    sx: i32,
+    sy: i32,
+    w: i32,
+    h: i32,
+    tex: Option<SrcTex>,
+    alpha_tex: Option<(SrcTex, i32, i32)>,
+    /// drawn (its textures were found)
+    ok: bool,
+}
+
+// the job only compares the sheet pointers (as numbers)
+unsafe impl Send for Uniq {}
+
 /// The rest of Builder::sprites' work on one log, which needs no game
 /// state: matching each sprite with its earlier self, the places and
 /// angles shown, the ops for the GPU.
 struct SpriteJob {
-    wops: Vec<WOp>,
-    pos: Vec<LogPos>,
-    parts: Vec<Option<Part>>,
+    seq: Vec<SeqOp>,
+    uniq: Vec<Uniq>,
+    fills: Vec<(i32, i32, i32, i32, u32)>,
     prev: Option<LogEntry>,
     epoch: u64,
     interp: bool,
@@ -199,8 +232,40 @@ struct SpriteJob {
 }
 
 impl SpriteJob {
+    /// Each operation of the log as Builder::sprites used to give it: its
+    /// place (LogPos), its turned part, and what the GPU draws (WOp).
+    fn expand(seq: &[SeqOp], uniq: &[Uniq], fills: &[(i32, i32, i32, i32, u32)]) -> (Vec<WOp>, Vec<LogPos>, Vec<Option<Part>>) {
+        let mut wops = Vec::with_capacity(seq.len());
+        let mut pos = Vec::with_capacity(seq.len());
+        let mut parts = Vec::with_capacity(seq.len());
+        for o in seq {
+            if o.u & FILL_BIT != 0 {
+                let (x0, y0, x1, y1, c) = fills[(o.u & !FILL_BIT) as usize];
+                parts.push(None);
+                pos.push(LogPos::at(0, x1 - x0, y1 - y0, (x0, y0)));
+                wops.push(WOp::Fill { x0, y0, x1, y1, c });
+                continue;
+            }
+            let q = &uniq[o.u as usize];
+            let (w, h) = (q.w, q.h);
+            let sp = q.sp.map_or(1, |p| p as usize);
+            parts.push(q.part);
+            pos.push(match q.part {
+                Some(Part { turn: t, x, y, .. }) => LogPos::turned(sp, w, h, (o.dx, o.dy), t.key, (t.pivot.0 - x as f64, t.pivot.1 - y as f64), t.angle),
+                None => LogPos::at(sp, w, h, (o.dx, o.dy)),
+            });
+            wops.push(match (q.ok, q.tex) {
+                (true, Some(src)) => WOp::Copy { src, sx: q.sx, sy: q.sy, w, h, blend: o.blend, alpha: q.alpha_tex },
+                _ => WOp::Skip,
+            });
+        }
+        (wops, pos, parts)
+    }
+
     fn run(self) -> (Vec<SpriteOp>, Vec<LogPos>) {
-        let SpriteJob { wops, mut pos, parts, prev, epoch, interp, frames, frame, size } = self;
+        let SpriteJob { seq, uniq, fills, prev, epoch, interp, frames, frame, size } = self;
+        let (wops, mut pos, parts) = SpriteJob::expand(&seq, &uniq, &fills);
+        drop((seq, uniq, fills));
         // (the one before is done first, on the same thread)
         let prev = prev.as_ref().map(|p| (p.epoch, p.ops.wait()));
         // each sprite's earlier self, if any
@@ -796,31 +861,57 @@ impl Builder {
         let (w, hh) = (b.w, b.h);
         let log = b.log.as_deref().unwrap();
         let (epoch, fill) = (log.epoch, log.fill);
-        let ops: Vec<LogOp> = log.ops.clone();
+        // (the log does not change while the scene is built)
+        let ops: &[LogOp] = unsafe { &*(log.ops.as_slice() as *const [LogOp]) };
         let mut tc = std::mem::take(&mut self.turned);
         tc.refresh();
         // most sprites share their sheet with the one before
         let mut sheets = Sheets::default();
-        // the turned part each one copies
-        let mut parts: Vec<Option<Part>> = Vec::with_capacity(ops.len());
-        let pos: Vec<LogPos> = ops
-            .iter()
-            .map(|op| match *op {
-                LogOp::Copy { src, sx, sy, w, h, dx, dy, alpha, .. } => {
-                    let sp = sheets.get(src).map_or(1, |p| p as usize);
-                    let part = tc.part(&mut sheets, src, sx, sy, w, h, alpha);
-                    parts.push(part);
-                    match part {
-                        Some(Part { turn: t, x, y, .. }) => LogPos::turned(sp, w, h, (dx, dy), t.key, (t.pivot.0 - x as f64, t.pivot.1 - y as f64), t.angle),
-                        None => LogPos::at(sp, w, h, (dx, dy)),
-                    }
+        // Each different copy (source, rectangle, alpha) is looked up once:
+        // its sheet, its turned part, then its textures. What is looked up
+        // gives the same answer every time within one scene, and the
+        // textures are asked for in the order the copies first appear, as
+        // before. The rest, per sprite, is done by the job (SpriteJob::expand).
+        let mut uniq: Vec<Uniq> = Vec::new();
+        let mut fills: Vec<(i32, i32, i32, i32, u32)> = Vec::new();
+        let mut seq: Vec<SeqOp> = Vec::with_capacity(ops.len());
+        const MEMO: usize = 4096;
+        let mut memo: Vec<(u64, i32, i32, i32, i32, u32)> = vec![(0, 0, 0, 0, 0, u32::MAX); MEMO];
+        for op in ops {
+            match *op {
+                LogOp::Copy { src, sx, sy, w, h, dx, dy, blend, alpha, .. } => {
+                    let slot = if alpha.is_none() {
+                        let hsh = (src.0 ^ (sx as u64).wrapping_mul(0x9E37_79B9) ^ (sy as u64).wrapping_mul(0x85EB_CA6B) ^ ((w as u64) << 20) ^ ((h as u64) << 40)).wrapping_mul(0x2545_F491_4F6C_DD1D);
+                        Some((hsh >> 52) as usize % MEMO)
+                    } else {
+                        None
+                    };
+                    let hit = slot.and_then(|i| {
+                        let m = memo[i];
+                        (m.5 != u32::MAX && m.0 == src.0 && (m.1, m.2, m.3, m.4) == (sx, sy, w, h)).then_some(m.5)
+                    });
+                    let u = match hit {
+                        Some(u) => u,
+                        None => {
+                            let sp = sheets.get(src);
+                            let part = tc.part(&mut sheets, src, sx, sy, w, h, alpha);
+                            let alpha_sheet = alpha.map(|(a, ax, ay)| (sheets.get(a), ax, ay));
+                            uniq.push(Uniq { sp, part, alpha_sheet, sx, sy, w, h, tex: None, alpha_tex: None, ok: false });
+                            let u = uniq.len() as u32 - 1;
+                            if let Some(i) = slot {
+                                memo[i] = (src.0, sx, sy, w, h, u);
+                            }
+                            u
+                        }
+                    };
+                    seq.push(SeqOp { u, dx, dy, blend });
                 }
-                LogOp::Fill { x0, y0, x1, y1, .. } => {
-                    parts.push(None);
-                    LogPos::at(0, x1 - x0, y1 - y0, (x0, y0))
+                LogOp::Fill { x0, y0, x1, y1, c } => {
+                    fills.push((x0, y0, x1, y1, c));
+                    seq.push(SeqOp { u: FILL_BIT | (fills.len() as u32 - 1), dx: 0, dy: 0, blend: false });
                 }
-            })
-            .collect();
+            }
+        }
         // the sheets looked up last: most sprites share theirs with the one
         // before, or its shadow's
         let mut last: [(*mut BmpData, Option<SrcTex>); 4] = [(std::ptr::null_mut(), None); 4];
@@ -833,30 +924,23 @@ impl Builder {
             last[0] = (p, t);
             t
         };
-        let mut n = 0;
-        let wops: Vec<WOp> = ops
-            .iter()
-            .map(|op| match *op {
-                LogOp::Copy { src, sx, sy, w, h, blend, alpha, .. } => {
-                    let Some(sp) = sheets.get(src) else { return WOp::Skip };
-                    let Some(st) = tex_of(self, sp) else { return WOp::Skip };
-                    let alpha = match alpha {
-                        Some((a, ax, ay)) => match sheets.get(a).and_then(|a| tex_of(self, a)) {
-                            Some(at) => Some((at, ax, ay)),
-                            None => return WOp::Skip,
-                        },
-                        None => None,
-                    };
-                    n += 1;
-                    WOp::Copy { src: st, sx, sy, w, h, blend, alpha }
-                }
-                LogOp::Fill { x0, y0, x1, y1, c } => {
-                    n += 1;
-                    WOp::Fill { x0, y0, x1, y1, c }
-                }
-            })
-            .collect();
-        let job = SpriteJob { wops, pos, parts, prev: self.logs.remove(&key), epoch, interp: self.interp, frames: tc.frames.clone(), frame: self.frame, size: (w, hh) };
+        for q in uniq.iter_mut() {
+            let Some(sp) = q.sp else { continue };
+            let Some(st) = tex_of(self, sp) else { continue };
+            q.tex = Some(st);
+            match q.alpha_sheet {
+                Some((a, ax, ay)) => match a.and_then(|a| tex_of(self, a)) {
+                    Some(at) => {
+                        q.alpha_tex = Some((at, ax, ay));
+                        q.ok = true;
+                    }
+                    None => {}
+                },
+                None => q.ok = true,
+            }
+        }
+        let n = seq.iter().filter(|o| o.u & FILL_BIT != 0 || uniq[o.u as usize].ok).count();
+        let job = SpriteJob { seq, uniq, fills, prev: self.logs.remove(&key), epoch, interp: self.interp, frames: tc.frames.clone(), frame: self.frame, size: (w, hh) };
         self.turned = tc;
         let done = Arc::new(std::sync::OnceLock::new());
         let placed = Arc::new(std::sync::OnceLock::new());

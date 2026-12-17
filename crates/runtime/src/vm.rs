@@ -428,6 +428,7 @@ impl Vm {
     pub fn collect(&mut self) -> (usize, usize) {
         // deferred work may still write into arrays the collection could free
         crate::fast::flush_anim();
+        crate::fast::stop_warm();
         let before = self.heap.finish_sweep();
         let t0 = crate::window::hitch_clock();
         self.heap.marked = !self.heap.marked;
@@ -454,7 +455,11 @@ impl Vm {
         for h in self.root_hooks.clone() {
             h(&mut m);
         }
+        let tr = crate::window::hitch_clock();
         m.drain();
+        if crate::log::env_flag!("GCCS_GC_STATS") {
+            eprintln!("[gc] roots {:.1} ms, drain {:.1} ms", (tr - t0) * 1000.0, (crate::window::hitch_clock() - tr) * 1000.0);
+        }
         let t1 = crate::window::hitch_clock();
         for h in self.weak_hooks.clone() {
             h();
