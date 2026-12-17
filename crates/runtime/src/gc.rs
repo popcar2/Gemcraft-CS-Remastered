@@ -260,7 +260,9 @@ impl Heap {
     }
 
     pub fn alloc_obj(&mut self, o: Obj) -> *mut Obj {
-        self.bytes_since_gc += std::mem::size_of::<Obj>() + o.slots.len() * 8;
+        const OBJ_BYTES: usize = 104;
+        // (the size before Obj was aligned, so that collections come when they did)
+        self.bytes_since_gc += OBJ_BYTES + o.slots.len() * 8;
         if crate::log::env_flag!("GCCS_ALLOC_STATS") {
             ALLOCS.with(|a| *a.borrow_mut().entry(o.class as usize).or_insert(0) += 1);
         }

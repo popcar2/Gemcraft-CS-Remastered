@@ -245,6 +245,43 @@ fn sort_on(this: Val, a: &[Val]) -> R {
     }
     let first = opts[0] & (UNIQUESORT | RETURNINDEXEDARRAY);
     let mut values: Vec<(usize, Val)> = snapshot(this)?.into_iter().enumerate().collect();
+    // one numeric key (sorting by position, depth...): keys kept beside the
+    // values, so comparing reads no other memory. Same sort, same
+    // comparison results as below, so the same order.
+    if names.len() == 1 && opts[0] & NUMERIC != 0 {
+        let (n, desc) = (names[0], opts[0] & DESCENDING != 0);
+        let mut rows: Vec<(f64, usize, Val)> = Vec::with_capacity(values.len());
+        for &(i, x) in &values {
+            let f = if x.is_nullish() { Val::UNDEF } else { props::get_public(x, n)? };
+            rows.push((conv::to_number(f)?, i, x));
+        }
+        let mut unique = true;
+        qsort(&mut rows, &mut |&(x, _, a): &(f64, usize, Val), &(y, _, b): &(f64, usize, Val)| -> RF<Ordering> {
+            match (a.is_undef(), b.is_undef()) {
+                (true, true) => {
+                    unique = false;
+                    return Ok(Ordering::Equal);
+                }
+                (true, false) => return Ok(Ordering::Greater),
+                (false, true) => return Ok(Ordering::Less),
+                _ => {}
+            }
+            let c = match (x.is_nan(), y.is_nan()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                _ => x.partial_cmp(&y).unwrap(),
+            };
+            if c != Ordering::Equal {
+                return Ok(if desc { c.reverse() } else { c });
+            }
+            unique = false;
+            Ok(Ordering::Equal)
+        })?;
+        let values = rows.into_iter().map(|(_, i, x)| (i, x)).collect();
+        let ok = first & UNIQUESORT == 0 || unique;
+        return finish_sort(this, values, first, ok);
+    }
     // read and convert every key once, not at every comparison
     enum Key {
         Num(f64),

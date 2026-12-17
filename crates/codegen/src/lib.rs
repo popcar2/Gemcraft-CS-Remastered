@@ -205,6 +205,39 @@ pub fn compile(abc_bytes: &[u8], target: Target, threads: usize, progress: &Prog
     Ok(module)
 }
 
+/// Developer aid: compile one method as compile() does and return its code
+/// with (start, end, bytecode position) ranges of the machine code.
+pub fn srcmap(abc_bytes: &[u8], target: Target, mi: usize) -> Result<(Vec<u8>, Vec<(u32, u32, u32)>), String> {
+    let abc: AbcFile = swf::avm2::read::Reader::new(abc_bytes).read().map_err(|e| format!("ABC parse error: {}", e))?;
+    let isa = make_isa(target)?;
+    let mut analyses = Vec::new();
+    let (mut pc, mut fc, mut base) = (0u32, 0u32, (0, 0));
+    for (i, m) in abc.methods.iter().enumerate() {
+        if i == mi {
+            base = (pc, fc);
+        }
+        analyses.push(match m.body {
+            Some(bi) => {
+                let an = analyze::analyze(&abc, &abc.method_bodies[bi.0 as usize], i as u32)?;
+                let (p, f) = translate::count_caches(&an);
+                pc += p;
+                fc += f;
+                Some(an)
+            }
+            None => None,
+        });
+    }
+    let info = ModuleInfo::new(&abc, analyses);
+    let an = info.analyses[mi].as_ref().ok_or("no body")?;
+    let mut fctx = FunctionBuilderContext::new();
+    let mut ctx = Context::new();
+    ctx.func = translate::translate(&info, mi as u32, an, isa.default_call_conv(), base.0, base.1, &mut fctx, isa.frontend_config());
+    let b0 = ctx.func.params.base_srcloc();
+    let cc = ctx.compile(&*isa, &mut ControlPlane::default()).map_err(|e| format!("{:?}", e))?;
+    let map = cc.buffer.get_srclocs_sorted().iter().map(|l| (l.start, l.end, if l.loc.is_abs() { l.loc.as_abs().bits() } else { l.loc.relocate(b0).bits() })).collect();
+    Ok((cc.code_buffer().to_vec(), map))
+}
+
 pub fn swf_hash(abc: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in abc {

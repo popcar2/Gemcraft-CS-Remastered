@@ -57,15 +57,25 @@ fn check_layout() -> Result<(), String> {
     }
 }
 
+/// Where each method's translated code is (0: none), replaced or not
+/// (abcrt::perf_map names it).
+pub static TRANSLATED: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+
 /// Copy the module's code into fresh memory, resolve its relocations and
 /// make it executable. Returns the entry point of every method with a body.
-pub fn map(m: &abi::Module) -> Result<Vec<Option<CompiledFn>>, String> {
+/// `overrides` gets the translated entry points and returns replacements
+/// (see fast.rs): calls to a replaced method go to its replacement.
+pub fn map(m: &abi::Module, overrides: impl FnOnce(&[Option<CompiledFn>]) -> Vec<Option<CompiledFn>>) -> Result<Vec<Option<CompiledFn>>, String> {
     check_layout()?;
     let imports = crate::imports::table();
     let vm = crate::vm::vm();
     let len = m.code.len().max(1);
     let mut mem = region::alloc(len, region::Protection::READ_WRITE).map_err(|e| format!("code allocation: {e}"))?;
     let base = mem.as_mut_ptr::<u8>();
+    let entry = |o: u32| unsafe { std::mem::transmute::<*const u8, CompiledFn>(base.add(o as usize)) };
+    let translated: Vec<Option<CompiledFn>> = m.method_offsets.iter().map(|&o| (o != abi::NO_BODY).then(|| entry(o))).collect();
+    let replaced = overrides(&translated);
+    let _ = TRANSLATED.set(translated.iter().map(|f| f.map_or(0, |f| f as usize as u64)).collect());
     unsafe {
         std::ptr::copy_nonoverlapping(m.code.as_ptr(), base, m.code.len());
         for &(off, kind, target) in &m.relocs {
@@ -73,7 +83,10 @@ pub fn map(m: &abi::Module) -> Result<Vec<Option<CompiledFn>>, String> {
                 abi::RELOC_IMPORT => *imports.get(target as usize).ok_or("bad import relocation")? as u64,
                 abi::RELOC_METHOD => {
                     let o = *m.method_offsets.get(target as usize).ok_or("bad method relocation")?;
-                    base as u64 + o as u64
+                    match replaced.get(target as usize).copied().flatten() {
+                        Some(f) => f as usize as u64,
+                        None => base as u64 + o as u64,
+                    }
                 }
                 abi::RELOC_PROP_CACHE => vm.prop_fast.get(target as usize).ok_or("bad cache relocation")? as *const _ as u64,
                 abi::RELOC_FIND_CACHE => vm.find_caches.get(target as usize).ok_or("bad cache relocation")? as *const _ as u64,
@@ -89,17 +102,7 @@ pub fn map(m: &abi::Module) -> Result<Vec<Option<CompiledFn>>, String> {
     }
     // the code lives for the whole run
     std::mem::forget(mem);
-    Ok(m
-        .method_offsets
-        .iter()
-        .map(|&o| {
-            if o == abi::NO_BODY {
-                None
-            } else {
-                Some(unsafe { std::mem::transmute::<*const u8, CompiledFn>(base.add(o as usize)) })
-            }
-        })
-        .collect())
+    Ok(translated.iter().enumerate().map(|(i, &f)| replaced.get(i).copied().flatten().or(f)).collect())
 }
 
 #[cfg(test)]

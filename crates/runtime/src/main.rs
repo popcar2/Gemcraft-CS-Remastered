@@ -4,12 +4,102 @@
 //! game's ActionScript into native code on first launch (cached afterwards)
 //! and runs the game without Flash or AIR.
 
+/// The game keeps tens of thousands of monsters, each made of dozens of
+/// small blocks it reads every frame: mimalloc keeps small blocks of one
+/// size together in the order they were made, so a monster's parts stay
+/// close (fewer cache and TLB misses than the system allocator gives).
+/// Big blocks (pixel planes, code) stay with the system allocator, which
+/// gives them back sooner (render::work::share_heaps). The blocks of a
+/// monster being made go to region.rs.
+struct Alloc;
+
+const SMALL: usize = 4096;
+
+unsafe impl std::alloc::GlobalAlloc for Alloc {
+    #[inline]
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        if region::wants(l) {
+            let p = region::alloc(l);
+            if !p.is_null() {
+                return p;
+            }
+        }
+        if l.size() <= SMALL && l.align() <= 64 {
+            mimalloc::MiMalloc.alloc(l)
+        } else {
+            std::alloc::System.alloc(l)
+        }
+    }
+    #[inline]
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        if region::wants(l) {
+            let p = region::alloc(l);
+            if !p.is_null() {
+                std::ptr::write_bytes(p, 0, l.size());
+                return p;
+            }
+        }
+        if l.size() <= SMALL && l.align() <= 64 {
+            mimalloc::MiMalloc.alloc_zeroed(l)
+        } else {
+            std::alloc::System.alloc_zeroed(l)
+        }
+    }
+    #[inline]
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        if region::owns(p) {
+            region::dealloc(p);
+            return;
+        }
+        if l.size() <= SMALL && l.align() <= 64 {
+            mimalloc::MiMalloc.dealloc(p, l)
+        } else {
+            std::alloc::System.dealloc(p, l)
+        }
+    }
+    #[inline]
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, new: usize) -> *mut u8 {
+        let small = |n: usize| n <= SMALL && l.align() <= 64;
+        // a block of the slabs that grows while a monster is made (arrays
+        // filled by push) stays in them, later it moves out (alloc and
+        // dealloc pick the place); other blocks stay where they are
+        let n = std::alloc::Layout::from_size_align_unchecked(new, l.align());
+        if region::owns(p) {
+            let q = self.alloc(n);
+            if !q.is_null() {
+                std::ptr::copy_nonoverlapping(p, q, l.size().min(new));
+                self.dealloc(p, l);
+            }
+            return q;
+        }
+        match (small(l.size()), small(new)) {
+            (true, true) => mimalloc::MiMalloc.realloc(p, l, new),
+            (false, false) => std::alloc::System.realloc(p, l, new),
+            _ => {
+                let n = std::alloc::Layout::from_size_align_unchecked(new, l.align());
+                let q = self.alloc(n);
+                if !q.is_null() {
+                    std::ptr::copy_nonoverlapping(p, q, l.size().min(new));
+                    self.dealloc(p, l);
+                }
+                q
+            }
+        }
+    }
+}
+
+#[global_allocator]
+static ALLOC: Alloc = Alloc;
+
 mod abcrt;
+mod region;
+mod sampler;
 mod audio;
 mod clock;
 mod builtins;
 mod conv;
 mod errors;
+mod fast;
 mod flash;
 mod gc;
 mod gpu;
@@ -61,9 +151,9 @@ fn boot(game: &launch::Game, screen: Option<(u32, u32)>) -> Result<Val, String> 
     vm::PropCache::table(vm_, game.module.prop_caches as usize);
     vm_.find_caches = vec![Default::default(); game.module.find_caches as usize];
     vm::ClassInfo::table(vm_, &game.module.slot_sums);
-    let entries = loader::map(&game.module)?;
-    memstats::mark("code mapped");
     let abc = swf::avm2::read::Reader::new(&game.abc).read().map_err(|e| format!("ABC parse error: {e}"))?;
+    let entries = loader::map(&game.module, |code| fast::overrides(&abc, code))?;
+    memstats::mark("code mapped");
     let rt = abcrt::load(abc, entries);
     abcrt::perf_map(&rt, u64::MAX >> 16);
     vm_.abc = Some(rt);
@@ -116,8 +206,13 @@ enum Step {
 /// Run a `call` step: look the class up by its full name, follow the
 /// properties and call the last one with no arguments.
 fn call_path(path: &str, args: &[f64]) {
-    // "?PATH" prints the value at PATH instead of calling it
+    // "?PATH" prints the value at PATH instead of calling it; "=PATH V"
+    // sets it to the number V
     let (show, path) = match path.strip_prefix('?') {
+        Some(p) => (true, p),
+        None => (false, path),
+    };
+    let (assign, path) = match path.strip_prefix('=') {
         Some(p) => (true, p),
         None => (false, path),
     };
@@ -139,6 +234,11 @@ fn call_path(path: &str, args: &[f64]) {
                 Err(_) => props::get_public(this, v.intern(p)),
             }
             .map_err(err)?;
+        }
+        if assign {
+            let name = Val::str(v.intern(parts[parts.len() - 1]));
+            let x = Val::number(*args.first().ok_or("=PATH needs a value")?);
+            return props::set_rt(this, &object::NsSpec::One(object::NS_PUBLIC), name, x, false).map_err(err);
         }
         let f = props::get_public(this, v.intern(parts[parts.len() - 1])).map_err(err)?;
         if show {
@@ -252,6 +352,7 @@ pub fn frame() -> bool {
     render::work::next_frame();
     flash::input::process();
     flash::display::run_frame();
+    fast::flush_anim();
     remaster::tick();
     flash::bitmapdata::flush_hi();
     flash::media::tick();
@@ -302,6 +403,7 @@ fn run_headless(frames: u32, script: &[(u32, Step)], k: f64) -> i32 {
     });
     let mut scene_ms: Vec<f64> = Vec::new();
     for i in 0..frames {
+        sampler::frame(i);
         let benching = bench.filter(|b| i >= b.0);
         if bench.is_some_and(|b| i == b.0) {
             props::profile::reset();
@@ -325,6 +427,10 @@ fn run_headless(frames: u32, script: &[(u32, Step)], k: f64) -> i32 {
             eprintln!("[frame] {i}: {ms:.0} ms");
         }
         frame_log(i, ms);
+        if i + 1 == frames || quit {
+            sampler::finish();
+        }
+        fast::state_log(i);
         memstats::tick(i);
         if benching.is_some() {
             logic_ms.push(ms);
@@ -376,6 +482,9 @@ fn run_headless(frames: u32, script: &[(u32, Step)], k: f64) -> i32 {
         eprintln!("[bench] {n} game frames: mean {mean:.2} ms, p50 {:.2}, p95 {:.2}, max {:.2}", p(0.5), p(0.95), p(1.0));
     }
     let (o, s) = vm().collect_now();
+    if log::env_flag!("GCCS_ALLOC_STATS") {
+        eprintln!("[region] {}", region::stats());
+    }
     eprintln!(
         "ran {frames} frames; {} live objects after collecting {o} objects and {s} strings",
         vm().heap.objects.len()
@@ -580,6 +689,7 @@ fn disasm(abc_bytes: &[u8], pattern: &str) -> Result<(), String> {
 }
 
 fn main() {
+    region::init();
     render::work::share_heaps();
     gpu::prefer_discrete();
     clock::anchor();

@@ -958,6 +958,8 @@ impl<'a, 'b> Tx<'a, 'b> {
         // (an exception in a method translated in place belongs to the call)
         if self.inline_to.is_none() {
             self.cur_pos = ins.pos;
+            // (metadata only: the machine code is the same; see srcmap())
+            self.b.set_srcloc(cranelift_codegen::ir::SourceLoc::new(ins.pos as u32));
         }
         let pool = &self.info.abc.constant_pool;
         use Op::*;

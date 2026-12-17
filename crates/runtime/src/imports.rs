@@ -173,7 +173,11 @@ pub mod f {
     }
     pub extern "C" fn get_slot(obj: u64, slot: u64) -> u64 {
         match Val(obj).as_obj() {
-            Some(o) => match o.slots.get(slot as usize - 1) {
+            Some(o) => match o.slots.get(match o.kind {
+                ObjKind::Class(_) => slot as usize - 1,
+                _ if o.class.is_null() => slot as usize - 1,
+                _ => o.class().itraits.place(slot as usize - 1),
+            }) {
                 Some(v) => v.0,
                 None => ret(Err(throw_error(ErrKind::Reference, "Error #1065: slot out of range"))),
             },
@@ -193,7 +197,10 @@ pub mod f {
                 )))
             }
         };
-        let i = slot as usize - 1;
+        let mut i = slot as usize - 1;
+        if !o.class.is_null() && !matches!(o.kind, ObjKind::Class(_)) {
+            i = o.class().itraits.place(i);
+        }
         let kind = match o.kind {
             ObjKind::Class(c) => unsafe { (&(*c).ctraits.slot_kinds).get(i).copied() },
             _ if o.class.is_null() => None,

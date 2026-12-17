@@ -111,9 +111,18 @@ pub struct Traits {
     pub by_name: FxHashMap<*mut Str, SmallVec<[(NsId, Binding); 1]>>,
     pub slot_defaults: Vec<Val>,
     pub slot_kinds: Vec<u8>,
+    /// where slot i (as the ABC numbers them) is, when not at i: see
+    /// abcrt::hot_first
+    pub perm: Vec<u32>,
 }
 
 impl Traits {
+    /// The place of slot `i` as the ABC numbers them (getslot / setslot).
+    #[inline]
+    pub fn place(&self, i: usize) -> usize {
+        self.perm.get(i).map_or(i, |&p| p as usize)
+    }
+
     #[inline]
     pub fn slot_count(&self) -> usize {
         self.slot_defaults.len()
@@ -360,8 +369,10 @@ pub enum ObjKind {
 }
 
 /// The order of the fields is part of the contract with translated code
-/// (abi::layout, checked by loader::check_layout).
-#[repr(C)]
+/// (abi::layout, checked by loader::check_layout). Aligned to a cache line:
+/// all that is read on the way to a slot or an element (class, slots,
+/// kind, an Array's elements) is in the object's first line.
+#[repr(C, align(64))]
 pub struct Obj {
     pub class: *mut ClassRt,
     pub slots: Box<[Val]>,

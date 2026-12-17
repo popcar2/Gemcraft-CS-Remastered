@@ -216,7 +216,7 @@ pub struct SpriteLog {
 
 thread_local! {
     /// counts game frames (next_frame)
-    static FRAME: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub static FRAME: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// draw and applyFilter calls of this game frame
     static MADE: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
 }
@@ -1420,7 +1420,7 @@ fn bmp_r(v: Val) -> RF<&'static mut BmpData> {
 }
 
 /// bmp() without running the queued copy work.
-fn bmp_q(v: Val) -> RF<&'static mut BmpData> {
+pub(crate) fn bmp_q(v: Val) -> RF<&'static mut BmpData> {
     let o = this_obj(v)?;
     let b = o
         .native_mut::<BmpData>()
@@ -1621,7 +1621,7 @@ pub(super) fn point_arg(a: &[Val], i: usize, name: &str) -> RF<(f64, f64)> {
     geom::point_of(arg(a, i))?.ok_or_else(|| null_arg(name))
 }
 
-fn copy_pixels(t: Val, a: &[Val]) -> R {
+pub(crate) fn copy_pixels(t: Val, a: &[Val]) -> R {
     let src_v = arg(a, 0);
     if src_v.is_nullish() {
         return Err(null_arg("sourceBitmapData"));

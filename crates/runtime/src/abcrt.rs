@@ -298,6 +298,37 @@ fn override_binding(t: &mut Traits, name: *mut Str, ns: NsId, b: Binding) {
     t.set(name, ns, b);
 }
 
+/// abi::HOT_SLOTS: lay the slots of class `name` out in that order (as
+/// codegen Classes::hot_first does, which the slot sums check).
+fn hot_first(t: &mut Traits, name: &str) {
+    let n = t.slot_count();
+    let mut names: Vec<Option<String>> = vec![None; n];
+    for (k, v) in &t.by_name {
+        for (_, b) in v {
+            if let Binding::Slot { idx, .. } = b {
+                names[*idx as usize].get_or_insert_with(|| unsafe { (**k).to_string_lossy() });
+            }
+        }
+    }
+    let refs: Vec<Option<&str>> = names.iter().map(|x| x.as_deref()).collect();
+    let Some(at) = abi::slot_order(name, &refs) else { return };
+    let (mut d, mut kinds) = (vec![Val::UNDEF; n], vec![0; n]);
+    for i in 0..n {
+        d[at[i] as usize] = t.slot_defaults[i];
+        kinds[at[i] as usize] = t.slot_kinds[i];
+    }
+    t.slot_defaults = d;
+    t.slot_kinds = kinds;
+    for v in t.by_name.values_mut() {
+        for (_, b) in v.iter_mut() {
+            if let Binding::Slot { idx, .. } = b {
+                *idx = at[*idx as usize];
+            }
+        }
+    }
+    t.perm = at;
+}
+
 /// Apply ABC traits. `base_slots`: slots inherited from the superclass.
 pub fn apply_traits(traits: &[Trait], t: &mut Traits, scope: *mut Obj, base_slots: usize) {
     let a = abc();
@@ -453,6 +484,9 @@ pub fn new_class(ci: u32, base: Val, scope: *mut Obj) -> RF<Val> {
         apply_traits(&cls.traits, &mut (*c).ctraits, class_scope, 0);
         fit_slots(cobj, &(*c).ctraits);
         apply_traits(&inst.traits, &mut (*c).itraits, class_scope, base_slots);
+        if base_slots == 0 {
+            hot_first(&mut (*c).itraits, &nm);
+        }
         (*c).iinit = Some(MethodRef { f: a.methods[inst.init_method.0 as usize], scope: class_scope });
         // interface methods are reachable through the interface's namespace
         let ifaces = (*c).interfaces.clone();
@@ -590,8 +624,12 @@ pub fn perf_map(a: &AbcRt, code_end: u64) {
             }
         }
     }
-    let mut at: Vec<(u64, usize)> =
-        a.methods.iter().enumerate().filter_map(|(i, m)| if let Func::Compiled(f, _) = m { Some((*f as usize as u64, i)) } else { None }).collect();
+    // the translated code of every method, also of those fast.rs replaced
+    // (the replacements are named by the binary's own symbols)
+    let mut at: Vec<(u64, usize)> = match crate::loader::TRANSLATED.get() {
+        Some(t) => t.iter().enumerate().filter(|(_, &f)| f != 0).map(|(i, &f)| (f, i)).collect(),
+        None => a.methods.iter().enumerate().filter_map(|(i, m)| if let Func::Compiled(f, _) = m { Some((*f as usize as u64, i)) } else { None }).collect(),
+    };
     at.sort();
     let mut out = String::new();
     for (k, &(p, i)) in at.iter().enumerate() {

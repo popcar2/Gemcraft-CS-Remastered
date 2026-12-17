@@ -17,6 +17,14 @@ pub fn seed(s: u64) {
     unsafe { RNG = [next(), next()] };
 }
 
+/// The random generator's state (to check hand-written methods: see fast.rs).
+pub fn rng_state() -> [u64; 2] {
+    unsafe { RNG }
+}
+pub fn set_rng_state(s: [u64; 2]) {
+    unsafe { RNG = s }
+}
+
 pub fn random() -> f64 {
     // xorshift128+
     unsafe {

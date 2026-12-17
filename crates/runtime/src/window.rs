@@ -308,6 +308,7 @@ impl Game {
                     crate::vm::vm().virtual_ms = Some(self.game_frames as f64 * 1000.0 / rate);
                 }
                 crate::window_script(self.game_frames, self.size);
+                crate::fast::state_log(self.game_frames);
                 crate::memstats::tick(self.game_frames);
                 if crate::frame() {
                     return display::player().exit_requested.unwrap_or(0);

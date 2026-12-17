@@ -237,9 +237,41 @@ impl Classes {
         };
         let inherited = it.kinds.len();
         self.apply(abc, kind_of, &inst.traits, &mut it, inherited, ci);
+        if inherited == 0 {
+            self.hot_first(abc, ci, &mut it);
+        }
         let mut st = Traits::default();
         self.apply(abc, kind_of, &cls.traits, &mut st, 0, ci);
         made[ci as usize] = Some(Class { sup, base, interface: inst.is_interface, inst: it, stat: st, below: Vec::new() });
+    }
+
+    /// As abcrt::hot_first: abi::HOT_SLOTS.
+    fn hot_first(&self, abc: &AbcFile, ci: u32, t: &mut Traits) {
+        let text: HashMap<Name, String> = self.names.iter().map(|(k, v)| (*v, String::from_utf8_lossy(k).into_owned())).collect();
+        let mut names: Vec<Option<&str>> = vec![None; t.kinds.len()];
+        for (n, v) in &t.by_name {
+            for (_, m) in v {
+                if let Member::Slot(Field { slot, .. }) | Member::Other(slot) = m {
+                    names[*slot as usize].get_or_insert(text[n].as_str());
+                }
+            }
+        }
+        let Some(name) = self.mn(abc, abc.instances[ci as usize].name.0) else { return };
+        let Some(at) = abi::slot_order(&text[&name.name], &names) else { return };
+        let mut kinds = vec![0; t.kinds.len()];
+        for (i, k) in t.kinds.iter().enumerate() {
+            kinds[at[i] as usize] = *k;
+        }
+        t.kinds = kinds;
+        for v in t.by_name.values_mut() {
+            for (_, m) in v.iter_mut() {
+                match m {
+                    Member::Slot(f) => f.slot = at[f.slot as usize],
+                    Member::Other(slot) => *slot = at[*slot as usize],
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// As abcrt::apply_traits.

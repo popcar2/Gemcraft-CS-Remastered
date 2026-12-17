@@ -150,6 +150,62 @@ pub mod layout {
 // sum up what they get, independently of any order, and the runtime
 // compares (abcrt::new_class).
 
+/// Instance slots laid out hot first: what is read of every monster every
+/// frame (Monster.doEnterFrame, IngameRenderer.renderMonsters,
+/// Tower.tryToFindCreatureTarget) together in a few cache lines instead of
+/// spread over all of them. Only the layout changes: names and slot ids
+/// mean what they did (getslot/setslot go through Traits::perm).
+/// (class name, slot names in the order wanted); a class with no slots
+/// from a superclass, and only if it has all of them.
+pub const HOT_SLOTS: &[(&str, &[&str])] = &[(
+    "Monster",
+    &[
+        // tested by every pass over the monsters
+        "_canRender", "x", "y", "currentSector", "isKilled", "isKillingShotOnTheWay",
+        // Monster.doEnterFrame (fast.rs)
+        "isGiant", "legBlitFrames", "legBlitSheets", "legXs", "legYs", "legOptimalXs", "legOptimalYs",
+        "footBlitFrames", "idMbpGiantLeg", "idMbpReaverLeg", "elbowRotatedBasePosXs", "elbowRotatedBasePosYs",
+        "elbowActualPosXs", "elbowActualPosYs", "elbowMotionAngle", "motionAngle", "armBlitFrames",
+        "lowerArmBlitFrames", "lowerArmMotionSteps", "speedCos", "speedSin", "speedCurrent",
+        "timeSinceLastLegPull", "nextLegToAdjust", "killingShotTimer", "isHealingStopped",
+        "healingStopTimeLeft", "hp", "hpMax", "hpRegenPerMin", "armorLevel", "isPoisoned", "isCursed",
+        "isFrozen", "isSlowed", "isStunned", "healthBarTimeLeft", "poisonDamagePerFrame",
+        "poisonDamageSuffered", "isAchi414Triggered", "poisonTimeLeft", "isPoisonedByShrine",
+        "poisonDamageByShrinePerFrame", "poisonByShrineTimeLeft", "curseTimeLeft", "freezeTimeLeft",
+        "stunTimeLeft", "slowTimeLeft", "isSlowedByShrine", "slowByShrineTimeLeft", "speedMax", "slowRatio",
+        "isSwarmling", "swarmlingBodyDiffChangeTimer", "swarmlingBodyDiffX", "swarmlingBodyDiffY",
+        "swarmlingLegsFrame", "lowerArmMotionSpeeds", "distanceFromOrb", "nextSector", "targetNode",
+        "carriedOrblet", "hpForSorting", "armorLevelForSorting",
+        // IngameRenderer.renderMonsters, for the ones drawn
+        "bodyBlittingFrame", "idMbpReaverBody", "idMbpReaverArmUpper", "idMbpReaverArmLower",
+        "idMbpReaverHead", "headBlittingFrame", "headPosX", "headPosY", "isDark", "idMbpSwarmlingBody",
+        "idMbpGiantArmUpper1", "idMbpGiantArmUpper2", "idMbpGiantArmLower1", "idMbpGiantArmLower2",
+        "idMbpGiantBodyUpper", "idMbpGiantBodyLower", "idMbpGiantFoot", "idMbpGiantHead",
+    ],
+)];
+
+/// The layout HOT_SLOTS asks for: `names[i]` names slot i (as the ABC
+/// lays it out); returns the new place of each slot, or None to keep them.
+pub fn slot_order(class: &str, names: &[Option<&str>]) -> Option<Vec<u32>> {
+    let (_, hot) = HOT_SLOTS.iter().find(|(c, _)| *c == class)?;
+    let mut at = vec![u32::MAX; names.len()];
+    let mut next = 0;
+    for h in hot.iter() {
+        let i = names.iter().position(|n| *n == Some(*h))?;
+        if at[i] == u32::MAX {
+            at[i] = next;
+            next += 1;
+        }
+    }
+    for a in at.iter_mut() {
+        if *a == u32::MAX {
+            *a = next;
+            next += 1;
+        }
+    }
+    Some(at)
+}
+
 /// One named slot's part of a class's sum.
 pub fn slot_sum(name: &str, slot: u32, kind: u8, cnst: bool) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
