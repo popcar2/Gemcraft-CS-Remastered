@@ -589,7 +589,9 @@ pub fn apply(f: &Filter, px: &mut [u32], w: usize, h: usize) {
                 BLUR.with_borrow_mut(|(l, r)| {
                     l.resize(w, 0);
                     r.resize(w, 0);
-                    let any = g.row(y as isize, ox, oy, l) | g.row(y as isize, -ox, -oy, r);
+                    // as in Flash: light from the angle's side, so the highlight
+                    // samples the blur at p + offset and the shade at p - offset
+                    let any = g.row(y as isize, -ox, -oy, l) | g.row(y as isize, ox, oy, r);
                     if !any && !knockout {
                         return;
                     }
@@ -789,7 +791,7 @@ mod tests {
                     let c = BevelColors { hc: pcolor(hi), sc: pcolor(sh), ha: 192.0 / 255.0, sa: 128.0 / 255.0, st: 1.2 };
                     for y in 0..h {
                         for x in 0..w {
-                            let (l, r) = (at(&p, w, h, x as isize - 2, y as isize - 1), at(&p, w, h, x as isize + 2, y as isize + 1));
+                            let (l, r) = (at(&p, w, h, x as isize + 2, y as isize + 1), at(&p, w, h, x as isize - 2, y as isize - 1));
                             let want = bevel_px(px[y * w + x], l, r, &c, kind >= 1, kind != 1, knockout);
                             assert_eq!(a[y * w + x], want, "bevel {kind} {b} at {x},{y}");
                         }

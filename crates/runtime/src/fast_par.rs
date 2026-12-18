@@ -76,20 +76,6 @@ pub(super) trait Mem {
     unsafe fn note(&mut self, _p: *mut Val, _n: usize) {}
 }
 
-/// The objects themselves.
-struct Real;
-impl Mem for Real {
-    const REAL: bool = true;
-    #[inline(always)]
-    unsafe fn rd(&self, p: *const Val) -> Val {
-        *p
-    }
-    #[inline(always)]
-    unsafe fn wr(&mut self, p: *mut Val, v: Val) {
-        *p = v
-    }
-}
-
 /// The objects themselves, each old value logged first (to be put back
 /// if the run turns out not to be the serial one).
 struct Undo<'a> {
@@ -154,13 +140,6 @@ impl Dry {
     fn new() -> Dry {
         Dry { tab: Box::new([(0, Val::UNDEF); DRY_SLOTS]), used: Vec::with_capacity(96), full: false }
     }
-    fn clear(&mut self) {
-        for &k in &self.used {
-            self.tab[k as usize].0 = 0;
-        }
-        self.used.clear();
-        self.full = false;
-    }
     #[inline(always)]
     fn home(p: usize) -> usize {
         ((p >> 3) ^ (p >> 11)) & (DRY_SLOTS - 1)
@@ -202,14 +181,6 @@ impl Mem for Dry {
                 return;
             }
             k = (k + 1) & (DRY_SLOTS - 1);
-        }
-    }
-}
-impl Dry {
-    unsafe fn commit<M: Mem>(&self, mem: &mut M) {
-        for &k in &self.used {
-            let (a, v) = self.tab[k as usize];
-            mem.wr(a as *mut Val, v);
         }
     }
 }
@@ -435,15 +406,6 @@ unsafe fn en_wr<M: Mem, R: Rnd>(mem: &mut M, rng: &mut R, v: Val, x: f64) -> Res
     mem.wr(s.add(q), raw(w));
     mem.wr(s.add(e.a), raw(x - u + w));
     Ok(())
-}
-
-/// a[k] of an Array held by the monster, as a number
-#[inline(always)]
-unsafe fn el<M: Mem>(mem: &M, a: &mut Vec<Val>, k: usize) -> Result<f64, Stop> {
-    if k >= a.len() {
-        return Err(xl(line!()));
-    }
-    num(mem.rd(a.as_ptr().add(k))).ok_or_else(|| xl(line!()))
 }
 
 /// Number(a[k]) as the translated code reads an untyped element (missing
@@ -1273,11 +1235,11 @@ unsafe fn context(first: &Obj, n: i32) -> Option<Ctx> {
         return None;
     }
     // the classes of target nodes seen so far (a MonsterNode, the Orb)
-    let mut learn = |c: *mut ClassRt| {
-        if c.is_null() || NODES.iter().any(|x| x.is_some_and(|n| (*n).class == c)) {
+    let learn = |c: *mut ClassRt| {
+        if c.is_null() || (*&raw const NODES).iter().any(|x| x.is_some_and(|n| (*n).class == c)) {
             return;
         }
-        let Some(k) = NODES.iter().position(|x| x.is_none()) else { return };
+        let Some(k) = (*&raw const NODES).iter().position(|x| x.is_none()) else { return };
         let mut sup = c;
         let mut ok = false;
         while !sup.is_null() {

@@ -404,8 +404,8 @@ float blurred(ivec2 p) {
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
     vec4 dest = texelFetch(tex, p, 0);
-    float left = blurred(p - off);
-    float right = blurred(p + off);
+    float left = blurred(p + off);
+    float right = blurred(p - off);
     float hl = clamp((left - right) * st, 0.0, 1.0);
     float sd = clamp((right - left) * st, 0.0, 1.0);
     vec4 glow = vec4(hc.rgb * hc.a * hl + sc.rgb * sc.a * sd, hc.a * hl + sc.a * sd);

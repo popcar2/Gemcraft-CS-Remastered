@@ -213,6 +213,7 @@ fn slot_of(t: &crate::object::Traits, name: &str, kind: u8) -> Option<usize> {
 macro_rules! layout {
     ($ty:ident { $($f:ident: $name:expr, $kind:expr;)* } statics { $($s:ident: $sname:expr, $skind:expr;)* }) => {
         struct $ty {
+            #[allow(dead_code)]
             class: *mut ClassRt,
             $($f: usize,)*
             $($s: usize,)*
@@ -681,7 +682,7 @@ mod anim {
         if !PENDING.swap(false, Ordering::Relaxed) {
             return;
         }
-        let lists = crate::render::pool::SharedMut(unsafe { std::ptr::addr_of_mut!(JOBS) as *mut Vec<Job> });
+        let lists = crate::render::pool::SharedMut(&raw mut JOBS as *mut Vec<Job>);
         let total: usize = unsafe { lists.slice(0, LISTS) }.iter().map(|l| l.len()).sum();
         // (the jobs of one monster are in one list, in order)
         let work = |r: std::ops::Range<usize>| {
@@ -3408,16 +3409,6 @@ fn m_can(o: &Obj) -> bool {
     rm::layout(&RM, o.class, MONSTER_NAME, Rm::resolve).is_some_and(|l| o.slots[l.can_render].0 == abi::TRUE)
 }
 
-fn rm_list(l: Val) -> Option<Vec<&'static mut Obj>> {
-    let a = rm::items(l)?;
-    let mut out = Vec::with_capacity(a.len());
-    for &v in a {
-        let (o, _) = rm::of(v, &RM, MONSTER_NAME, Rm::resolve)?;
-        out.push(o);
-    }
-    Some(out)
-}
-
 /// A class object by its short name (None unless exactly one class has it).
 fn class_named(n: &str) -> Option<Val> {
     let vm = crate::vm::vm();
@@ -4328,7 +4319,7 @@ unsafe fn render_monsters_fast(this: Val) -> Option<RF<Val>> {
         if crate::log::env_flag!("GCCS_RM_TIME") {
             let t = crate::clock::now_ms();
             eprintln!("[rm] visible {:.2} ms, rest {:.2} ms, {} draws + {} r9", t_vis_end - t_vis, t - t_vis_end, RM_DRAWS.swap(0, Ordering::Relaxed), n_r9);
-            eprintln!("[rm] gather {:.2} ms", RM_COPY_MS);
+            eprintln!("[rm] gather {:.2} ms", { RM_COPY_MS });
             for (k, b) in [("r7", r7), ("r8", r8), ("r9", r9)] {
                 if let Ok(d) = crate::flash::bitmapdata::bmp_q(b) {
                     eprintln!("[rm] {k} {:?}", d.dbg_state());
