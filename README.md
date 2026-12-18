@@ -20,7 +20,7 @@ https://github.com/user-attachments/assets/a27da68b-4be5-4092-b0f5-2de88cf33488
 
 ## Installation
 
-1. Download the EXE from [releases](/releases)
+1. Download the EXE from [releases](https://github.com/popcar2/Gemcraft-CS-Remastered/releases/latest)
 2. Put it inside the game folder, next to the old EXE. You can find it on Steam by Right Click --> Manage --> Browse Local Files.
 3. Run it. The first launch might take a minute as it recompiles the game's old code.
 
