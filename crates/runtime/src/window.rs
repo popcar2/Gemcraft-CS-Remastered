@@ -64,6 +64,31 @@ void main() {
 }
 "#;
 
+/// The shaders above in the GLSL version the context offers. They are
+/// written in GLSL ES 1.00, which a desktop core-profile context accepts only
+/// through ARB_ES2_compatibility (NVIDIA always does; other drivers need
+/// not), so a desktop context gets them as GLSL 1.30 or later.
+fn glsl_for(ctx: &dyn RenderingBackend, vertex: &str, fragment: &str) -> (String, String) {
+    let g = ctx.info().glsl_support;
+    let version = if g.v330 {
+        "330"
+    } else if g.v150 {
+        "150"
+    } else if g.v130 {
+        "130"
+    } else {
+        return (vertex.to_string(), fragment.to_string());
+    };
+    let head = format!("#version {version}");
+    let vs = vertex.replacen("#version 100", &head, 1).replace("attribute ", "in ").replace("varying ", "out ");
+    let fs = fragment
+        .replacen("#version 100", &format!("{head}\nout vec4 frag_color;"), 1)
+        .replace("varying ", "in ")
+        .replace("texture2D(", "texture(")
+        .replace("gl_FragColor", "frag_color");
+    (vs, fs)
+}
+
 #[repr(C)]
 struct CursorRect {
     rect: [f32; 4],
@@ -611,9 +636,10 @@ impl App {
         let ib = ctx.new_buffer(BufferType::IndexBuffer, BufferUsage::Immutable, BufferSource::slice(&indices));
         let tex = ctx.new_texture_from_rgba8(1, 1, &[0, 0, 0, 255]);
         ctx.texture_set_filter(tex, FilterMode::Nearest, MipmapFilterMode::None);
+        let (vs, fs) = glsl_for(&*ctx, VERTEX, FRAGMENT);
         let shader = ctx
             .new_shader(
-                ShaderSource::Glsl { vertex: VERTEX, fragment: FRAGMENT },
+                ShaderSource::Glsl { vertex: &vs, fragment: &fs },
                 ShaderMeta { images: vec!["tex".to_string()], uniforms: UniformBlockLayout { uniforms: vec![] } },
             )
             .expect("could not compile the display shader");
@@ -626,9 +652,10 @@ impl App {
         let bindings = Bindings { vertex_buffers: vec![vb], index_buffer: ib, images: vec![tex] };
         let ctex = ctx.new_texture_from_rgba8(1, 1, &[0, 0, 0, 0]);
         ctx.texture_set_filter(ctex, FilterMode::Nearest, MipmapFilterMode::None);
+        let (cvs, cfs) = glsl_for(&*ctx, CURSOR_VERTEX, CURSOR_FRAGMENT);
         let cshader = ctx
             .new_shader(
-                ShaderSource::Glsl { vertex: CURSOR_VERTEX, fragment: CURSOR_FRAGMENT },
+                ShaderSource::Glsl { vertex: &cvs, fragment: &cfs },
                 ShaderMeta {
                     images: vec!["tex".to_string()],
                     uniforms: UniformBlockLayout { uniforms: vec![UniformDesc::new("rect", UniformType::Float4)] },

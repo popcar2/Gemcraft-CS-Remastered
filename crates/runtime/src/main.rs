@@ -3,6 +3,9 @@
 //! Put this executable in the game's folder and run it. It translates the
 //! game's ActionScript into native code on first launch (cached afterwards)
 //! and runs the game without Flash or AIR.
+// On Windows a GUI program: no console window opens on double click (see
+// console.rs for how terminal runs still get their output).
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 /// The game keeps tens of thousands of monsters, each made of dozens of
 /// small blocks it reads every frame: mimalloc keeps small blocks of one
@@ -96,6 +99,7 @@ mod region;
 mod sampler;
 mod audio;
 mod clock;
+mod console;
 mod builtins;
 mod conv;
 mod errors;
@@ -699,13 +703,14 @@ fn disasm(abc_bytes: &[u8], pattern: &str) -> Result<(), String> {
 
 fn main() {
     region::init();
+    console::init();
     render::work::share_heaps();
     gpu::prefer_discrete();
     clock::anchor();
     let opts = match launch::parse_args() {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("error: {e}");
+            console::error(&e.to_string());
             std::process::exit(2);
         }
     };
@@ -713,7 +718,7 @@ fn main() {
     let game = match launch::prepare(&opts) {
         Ok(g) => g,
         Err(e) => {
-            eprintln!("error: {e}");
+            console::error(&e.to_string());
             std::process::exit(1);
         }
     };
