@@ -6,6 +6,8 @@
 
 <p align="center">A fan-made remaster of <i>GemCraft: Chasing Shadows</i> for Windows and Linux.</p>
 
+https://github.com/user-attachments/assets/a27da68b-4be5-4092-b0f5-2de88cf33488
+
 ---
 
 ## Improvements Included
@@ -31,8 +33,6 @@ With 3000 monsters onscreen for 5 minutes:
 | Frame rate | ~14.3 fps average | ~456 fps average |
 | Game logic | ~14 steps/s (half speed) | ~30 steps/s (full speed) |
 | CPU time | ~67ms average | ~15.1 ms average |
-
-Bonus: Another benchmark scene with 50,000+ monsters running at normal speeds:
 
 ## How it works
 
