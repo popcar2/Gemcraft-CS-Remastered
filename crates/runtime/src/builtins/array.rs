@@ -109,12 +109,49 @@ pub fn qsort<T, E>(slice: &mut [T], cmp: &mut impl FnMut(&T, &T) -> Result<Order
     qsort(snd, cmp)
 }
 
+/// `slice[0]` as `qsort` leaves it, the rest in some order: the same steps,
+/// but only into the part that holds the first place (the parts are sorted
+/// apart, so the others do not change it).
+pub fn qsort_first<T, E>(mut slice: &mut [T], cmp: &mut impl FnMut(&T, &T) -> Result<Ordering, E>) -> Result<(), E> {
+    loop {
+        if slice.len() <= 3 {
+            return qsort(slice, cmp);
+        }
+        slice.swap(0, slice.len() / 2);
+        let mut left = 0;
+        let mut right = slice.len();
+        loop {
+            loop {
+                left += 1;
+                if left >= slice.len() || cmp(&slice[left], &slice[0])?.is_gt() {
+                    break;
+                }
+            }
+            loop {
+                right -= 1;
+                if right == 0 || cmp(&slice[right], &slice[0])?.is_lt() {
+                    break;
+                }
+            }
+            if right < left {
+                break;
+            }
+            slice.swap(left, right);
+        }
+        slice.swap(0, right);
+        if right == 0 {
+            return Ok(());
+        }
+        slice = &mut slice[..right];
+    }
+}
+
 // Each key as one integer ordered as the comparison below orders
 // them (equal integers: equal), so the sort makes the same
 // comparisons with the same results: undefined elements last (all
 // equal), then NaN after the numbers (before them, descending), -0
 // equal to 0.
-fn sort_key(x: f64, undef: bool, desc: bool) -> u64 {
+pub(crate) fn sort_key(x: f64, undef: bool, desc: bool) -> u64 {
     const NAN: u64 = u64::MAX - 1;
     if undef {
         return u64::MAX;
@@ -392,8 +429,32 @@ pub fn each(this: Val, a: &[Val], mut visit: impl FnMut(Val, Val) -> RF<bool>) -
 }
 
 fn index_of(this: Val, a: &[Val], last: bool) -> R {
-    let list = snapshot(this)?;
     let x = arg(a, 0);
+    // an object (not a bound method closure) is strictly equal only to
+    // itself: compare the bits, without reading (or copying) the elements.
+    // (Only when the start position converts without running code.)
+    let plain = x.as_obj().is_some_and(|o| !matches!(&o.kind, ObjKind::Function(f) if f.bound_this.is_some()));
+    if plain && (a.len() < 2 || a[1].is_number()) {
+        let list: &[Val] = items(this)?;
+        let len = list.len();
+        if last {
+            let from = if a.len() > 1 { conv::to_number(a[1])? } else { f64::INFINITY };
+            let from = if from < 0.0 { len as f64 + from } else { from };
+            if from < 0.0 || len == 0 {
+                return Ok(Val::int(-1));
+            }
+            let start = (from.min(len as f64 - 1.0)) as isize;
+            if start < 0 {
+                return Ok(Val::int(-1));
+            }
+            let i = list[..=start as usize].iter().rposition(|v| v.0 == x.0);
+            return Ok(Val::int(i.map_or(-1, |i| i as i32)));
+        }
+        let from = rel_index(arg(a, 1), len, 0.0)?;
+        let i = list[from..].iter().position(|v| v.0 == x.0);
+        return Ok(Val::int(i.map_or(-1, |i| (i + from) as i32)));
+    }
+    let list = snapshot(this)?;
     let len = list.len();
     if last {
         let from = if a.len() > 1 { conv::to_number(a[1])? } else { f64::INFINITY };
@@ -592,6 +653,25 @@ pub fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qsort_first_is_qsorts_first() {
+        let mut seed = 12345u64;
+        for n in 0..400usize {
+            for spread in [2u64, 5, 50, 1000] {
+                let v: Vec<(u64, usize)> = (0..n)
+                    .map(|i| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        ((seed >> 33) % spread, i)
+                    })
+                    .collect();
+                let (mut a, mut b) = (v.clone(), v.clone());
+                qsort::<_, ()>(&mut a, &mut |x, y| Ok(x.0.cmp(&y.0))).unwrap();
+                qsort_first::<_, ()>(&mut b, &mut |x, y| Ok(x.0.cmp(&y.0))).unwrap();
+                assert_eq!(a.first(), b.first(), "n {n} spread {spread}");
+            }
+        }
+    }
 
     #[test]
     fn qsort_orders_like_avmplus() {

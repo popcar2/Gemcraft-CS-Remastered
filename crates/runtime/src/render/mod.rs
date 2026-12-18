@@ -35,9 +35,15 @@ use shape::{BmpRef, CapK, FillSpec, Geom, Item, JoinK, Seg};
 
 /// A new version number, unique across all objects (caches key on an
 /// object's address and version, and addresses are reused).
+static V: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub fn next_version() -> u64 {
-    static V: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     V.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// next_version() `n` times (n > 0): the last.
+pub fn next_versions(n: u64) -> u64 {
+    V.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n - 1
 }
 
 // ------------------------------------------------------------------ timing (GCCS_RENDER_STATS)

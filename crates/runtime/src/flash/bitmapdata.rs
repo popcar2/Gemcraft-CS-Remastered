@@ -895,6 +895,11 @@ impl BmpData {
         known.then_some(c)
     }
 
+    /// (debugging) operations in the log, waiting, has a copy
+    pub fn dbg_state(&self) -> (Option<usize>, bool, bool) {
+        (self.log.as_ref().map(|l| l.ops.len()), self.lazy, self.hi.is_some())
+    }
+
     /// The pixels, decoding a library bitmap on first access.
     pub fn pixels(&mut self) -> &mut Vec<u32> {
         self.decode();
@@ -1621,7 +1626,44 @@ pub(super) fn point_arg(a: &[Val], i: usize, name: &str) -> RF<(f64, f64)> {
     geom::point_of(arg(a, i))?.ok_or_else(|| null_arg(name))
 }
 
+/// BitmapData.setPixel32(x, y, color).
+pub(crate) fn set_pixel32(t: Val, a: &[Val]) -> R {
+    let (x, y) = (arg_int(a, 0, 0)?, arg_int(a, 1, 0)?);
+    let mut c = color_arg(a, 2)?;
+    // a bitmap redrawn from its sprite log (GPU) logs the pixel as a
+    // 1x1 fill: what it does to the pixels and the copy alike, so the
+    // log (and pixels that wait) are kept
+    let q = bmp_q(t)?;
+    if q.log.is_some() && crate::render::gpu::active() {
+        if x < 0 || y < 0 || x >= q.w as i32 || y >= q.h as i32 {
+            return Ok(Val::UNDEF);
+        }
+        hi_order(q, None);
+        q.will_change();
+        if !q.transparent {
+            c |= 0xFF00_0000;
+        }
+        let c = premul(c);
+        q.end_old_log();
+        q.forget_turns((x, y, x + 1, y + 1));
+        q.log_op(LogOp::Fill { x0: x, y0: y, x1: x + 1, y1: y + 1, c });
+        fill_px(q, x, y, x + 1, y + 1, c);
+        q.touch_kept(x, y, x + 1, y + 1);
+        return Ok(Val::UNDEF);
+    }
+    let b = bmp(t)?;
+    if !b.transparent {
+        c |= 0xFF00_0000;
+    }
+    b.put(x, y, premul(c));
+    b.touch_rect(x, y, x + 1, y + 1);
+    Ok(Val::UNDEF)
+}
+
 pub(crate) fn copy_pixels(t: Val, a: &[Val]) -> R {
+    if skipped(t) {
+        return Ok(Val::UNDEF);
+    }
     let src_v = arg(a, 0);
     if src_v.is_nullish() {
         return Err(null_arg("sourceBitmapData"));
@@ -1664,6 +1706,197 @@ fn copy_pixels_core(t: Val, dst: &'static mut BmpData, src_v: Val, (sx, sy, sw, 
     let (w, h) = (dst.w as i32, dst.h as i32);
     dst.touch_kept(dx.max(0), dy.max(0), dx.saturating_add(sw).min(w), dy.saturating_add(sh).min(h));
     Ok(Val::UNDEF)
+}
+
+/// copyPixels(src, rect, point, alpha, alphaPoint, true) with its
+/// arguments read (`alpha` NULL: none), for `Batch`.
+#[derive(Clone, Copy)]
+pub(crate) struct Draw {
+    pub src: Val,
+    pub rect: (f64, f64, f64, f64),
+    pub at: (f64, f64),
+    pub alpha: Val,
+    pub apt: (f64, f64),
+}
+
+/// What a Draw does to a bitmap that only logs it (see `Batch::ok`).
+#[derive(Clone, Copy)]
+pub(crate) struct Prep {
+    op: Option<LogOp>,
+    src: *mut BmpData,
+    ab: *mut BmpData,
+    touch: (i32, i32, i32, i32),
+}
+/// The log entries of a run of Draws into one bitmap, made on any thread:
+/// `ok` if each could be made (else: one by one), with what `commit`
+/// needs of them.
+pub(crate) struct Prepped {
+    p: Vec<Prep>,
+    pub ok: bool,
+    /// entries that go in the log
+    pub logs: usize,
+    /// the bitmaps those read (each once)
+    feeds: Vec<*mut BmpData>,
+}
+impl Prepped {
+    /// The room it took, to be used again.
+    pub fn into_buf(self) -> Vec<Prep> {
+        self.p
+    }
+}
+unsafe impl Send for Prepped {}
+unsafe impl Sync for Prepped {}
+
+impl Prepped {
+    /// # Safety
+    /// as Batch::prep
+    /// (`buf`: room for the entries, kept from an earlier one: see `into_buf`)
+    pub unsafe fn make(dst: *const BmpData, t: Val, ds: &[Draw], mut buf: Vec<Prep>) -> Prepped {
+        buf.clear();
+        buf.reserve(ds.len());
+        let mut r = Prepped { p: buf, ok: true, logs: 0, feeds: Vec::new() };
+        for d in ds {
+            let Some(p) = Batch::prep(dst, t, d) else {
+                r.ok = false;
+                return r;
+            };
+            if p.op.is_some() {
+                r.logs += 1;
+                for f in [p.src, p.ab] {
+                    if !f.is_null() && !r.feeds.contains(&f) {
+                        r.feeds.push(f);
+                    }
+                }
+            }
+            r.p.push(p);
+        }
+        r
+    }
+}
+unsafe impl Send for Prep {}
+unsafe impl Sync for Prep {}
+
+/// Many copyPixels into one bitmap whose pixels wait (lazy) for its
+/// sprite log: there each copy only adds to the log and to the bitmap's
+/// bookkeeping, so the log entries can be made on any thread and added
+/// in order after, with the same result as the copies one by one.
+pub(crate) struct Batch;
+
+impl Batch {
+    /// Whether `n` copies into `dst` that add to its log (see Prep::logs) each only go into it as
+    /// copy_pixels would do them: the pixels wait, nothing makes them
+    /// (no log end, no copy read from it), no turned parts.
+    pub fn ok(dst: &BmpData, n: usize) -> bool {
+        dst.waits()
+            && !dst.disposed
+            && dst.turns.is_empty()
+            && dst.log.as_deref().is_some_and(|l| l.ops.len() + n < LOG_MAX && FRAME.with(|f| f.get()) <= l.born + LOG_FRAMES)
+            && !(dst.feeds_gen != 0 && dst.feeds_gen == LAZY_GEN.with(|g| g.get()))
+    }
+
+    /// The log entry of `d` into `dst` (the BitmapData of `t`), on any
+    /// thread (it only reads); None: not that simple (do it one by one).
+    pub unsafe fn prep(dst: *const BmpData, t: Val, d: &Draw) -> Option<Prep> {
+        let peek = |v: Val| -> Option<*mut BmpData> {
+            let b = v.as_obj()?.native_mut::<BmpData>()? as *mut BmpData;
+            (!(*b).disposed && !(*b).lazy && b as *const BmpData != dst).then_some(b)
+        };
+        if d.src == t || d.alpha == t {
+            return None;
+        }
+        let src = peek(d.src)?;
+        let ab = if d.alpha.is_nullish() { std::ptr::null_mut() } else { peek(d.alpha)? };
+        let s = &*src;
+        let (dw, dh) = ((*dst).w as i32, (*dst).h as i32);
+        // as copy_pixels_core and copy_px
+        let (sx, sy, dx, dy) = (d.rect.0 as i32, d.rect.1 as i32, d.at.0 as i32, d.at.1 as i32);
+        let (sw, sh) = (d.rect.2 as i32, d.rect.3 as i32);
+        let (ax, ay) = (d.apt.0 as i32, d.apt.1 as i32);
+        let blend = s.transparent || !d.alpha.is_nullish();
+        let (x0, y0) = (0.max(-sx).max(-dx), 0.max(-sy).max(-dy));
+        let x1 = sw.min(s.w as i32 - sx).min(dw - dx);
+        let y1 = sh.min(s.h as i32 - sy).min(dh - dy);
+        let op = (x0 < x1 && y0 < y1).then(|| {
+            let alpha = if d.alpha.is_nullish() { None } else { Some((d.alpha, ax + x0, ay + y0)) };
+            let vers = (s.version, if ab.is_null() { 0 } else { (*ab).version });
+            LogOp::Copy { src: d.src, sx: sx + x0, sy: sy + y0, w: x1 - x0, h: y1 - y0, dx: dx + x0, dy: dy + y0, blend, alpha, vers }
+        });
+        Some(Prep { op, src, ab, touch: (dx.max(0), dy.max(0), dx.saturating_add(sw).min(dw), dy.saturating_add(sh).min(dh)) })
+    }
+
+    /// Add what `parts` (made for `dst`, in order) do, in order.
+    pub fn commit(dst: &mut BmpData, parts: &[&Prepped]) {
+        let n: usize = parts.iter().map(|p| p.p.len()).sum();
+        if n == 0 {
+            return;
+        }
+        let g = LAZY_GEN.with(|g| g.get());
+        if HIQ_ANY.with(|a| a.get()) || dst.sent_ver != 0 {
+            // one by one: the copies' queue may run, changes are kept
+            let mut flushed = false;
+            for p in parts.iter().flat_map(|x| x.p.iter()) {
+                hi_order(dst, Some(p.src));
+                if !p.ab.is_null() && !flushed {
+                    // (as the first copy with an alpha bitmap does)
+                    flush_hi();
+                    flushed = true;
+                }
+                if let Some(op) = p.op {
+                    unsafe {
+                        (*p.src).feeds_gen = g;
+                        if !p.ab.is_null() {
+                            (*p.ab).feeds_gen = g;
+                        }
+                    }
+                    dst.log_op(op);
+                }
+                dst.changed(p.touch.0, p.touch.1, p.touch.2, p.touch.3);
+            }
+        } else {
+            // nothing queued (hi_order and flush_hi do nothing) and no
+            // change list kept (changed does nothing): the bitmaps read get
+            // the mark, the entries go in at their places
+            for p in parts {
+                for &f in &p.feeds {
+                    unsafe { (*f).feeds_gen = g };
+                }
+            }
+            let l = dst.log.as_deref_mut().expect("Batch::ok");
+            let total: usize = parts.iter().map(|p| p.logs).sum();
+            l.ops.reserve(total);
+            let base = l.ops.len();
+            let mut at = Vec::with_capacity(parts.len());
+            let mut k = base;
+            for p in parts {
+                at.push(k);
+                k += p.logs;
+            }
+            let out = crate::render::pool::SharedMut(l.ops.as_mut_ptr());
+            let (at, parts_r) = (&at, parts);
+            crate::render::pool::items(parts.len(), &|c| {
+                let mut w = at[c];
+                for p in &parts_r[c].p {
+                    if let Some(op) = p.op {
+                        // (each part writes its own places, within capacity)
+                        unsafe { out.ptr().add(w).write(op) };
+                        w += 1;
+                    }
+                }
+            });
+            unsafe { l.ops.set_len(base + total) };
+        }
+        dst.born = 0;
+        dst.version = crate::render::next_versions(n as u64);
+    }
+
+    /// One Draw as copy_pixels does it (when the batch cannot).
+    pub fn one(t: Val, d: &Draw) -> R {
+        if d.src.is_nullish() {
+            return Err(null_arg("sourceBitmapData"));
+        }
+        let dst = bmp_q(t)?;
+        copy_pixels_core(t, dst, d.src, d.rect, d.at, d.alpha, d.apt, true)
+    }
 }
 
 /// copyPixels' work on `dst` (`self_copy`: the source is `dst`): its
@@ -2191,7 +2424,20 @@ fn draw_async(dst: &mut Plane, size: (u32, u32), (d, reads): (crate::render::Dra
     }));
 }
 
+/// While set, draw() and copyPixels() into `SKIP_INTO` do nothing (see
+/// fast::render_mana_bar: drawings no one sees, made again once later).
+pub static SKIP_INTO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn skipped(t: Val) -> bool {
+    let k = SKIP_INTO.load(std::sync::atomic::Ordering::Relaxed);
+    k != 0 && k == t.0
+}
+
 fn draw(t: Val, a: &[Val]) -> R {
+    if skipped(t) {
+        return Ok(Val::UNDEF);
+    }
     MADE.with(|m| m.set((m.get().0 + 1, m.get().1)));
     let source = arg(a, 0);
     if source.is_nullish() {
@@ -2640,38 +2886,7 @@ pub fn install(c: &mut Classes) {
         }
         Ok(Val::UNDEF)
     });
-    method(b, "setPixel32", |t, a| {
-        let (x, y) = (arg_int(a, 0, 0)?, arg_int(a, 1, 0)?);
-        let mut c = color_arg(a, 2)?;
-        // a bitmap redrawn from its sprite log (GPU) logs the pixel as a
-        // 1x1 fill: what it does to the pixels and the copy alike, so the
-        // log (and pixels that wait) are kept
-        let q = bmp_q(t)?;
-        if q.log.is_some() && crate::render::gpu::active() {
-            if x < 0 || y < 0 || x >= q.w as i32 || y >= q.h as i32 {
-                return Ok(Val::UNDEF);
-            }
-            hi_order(q, None);
-            q.will_change();
-            if !q.transparent {
-                c |= 0xFF00_0000;
-            }
-            let c = premul(c);
-            q.end_old_log();
-            q.forget_turns((x, y, x + 1, y + 1));
-            q.log_op(LogOp::Fill { x0: x, y0: y, x1: x + 1, y1: y + 1, c });
-            fill_px(q, x, y, x + 1, y + 1, c);
-            q.touch_kept(x, y, x + 1, y + 1);
-            return Ok(Val::UNDEF);
-        }
-        let b = bmp(t)?;
-        if !b.transparent {
-            c |= 0xFF00_0000;
-        }
-        b.put(x, y, premul(c));
-        b.touch_rect(x, y, x + 1, y + 1);
-        Ok(Val::UNDEF)
-    });
+    method(b, "setPixel32", set_pixel32);
     method(b, "fillRect", |t, a| {
         let (x, y, w, h) = rect_arg(a, 0, "rect")?;
         let mut c = color_arg(a, 1)?;

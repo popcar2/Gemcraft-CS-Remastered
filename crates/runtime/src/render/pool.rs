@@ -2,17 +2,54 @@
 //! costs tens of microseconds per thread; these threads wait on a condition
 //! variable between frames instead.
 
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// A job borrowed for the duration of one `run` call.
 #[derive(Clone, Copy)]
 struct Job(*const (dyn Fn() + Sync));
 unsafe impl Send for Job {}
 
+/// A job of `items` (see `Pool::items`): the caller does not wait for the
+/// threads that come late, only for the items. A thread takes part only
+/// after it has counted itself in `active` and found the job still open,
+/// and the caller closes it and waits for `active` to drop to 0 before the
+/// borrowed closure goes away.
+struct Items {
+    f: *const (dyn Fn(usize) + Sync),
+    n: usize,
+    next: AtomicUsize,
+    done: AtomicUsize,
+    active: AtomicUsize,
+    closed: AtomicBool,
+}
+unsafe impl Send for Items {}
+unsafe impl Sync for Items {}
+
+impl Items {
+    /// Take items until none are left.
+    fn work(&self) {
+        loop {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            if i >= self.n {
+                break;
+            }
+            unsafe { (*self.f)(i) };
+            self.done.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Posted {
+    Run(Job),
+    Items(Arc<Items>),
+}
+
 struct State {
     /// bumped for every job, so a worker runs each job once
     generation: u64,
-    job: Option<Job>,
+    job: Option<Posted>,
     /// workers still running the current job
     running: usize,
 }
@@ -53,11 +90,23 @@ impl Pool {
                     s = self.wake.wait(s).unwrap();
                 }
                 seen = s.generation;
-                s.job
+                s.job.clone()
             };
-            if let Some(Job(f)) = job {
-                // `run` keeps the closure alive until every worker reports back
-                unsafe { (*f)() };
+            match job {
+                Some(Posted::Run(Job(f))) => {
+                    // `run` keeps the closure alive until every worker reports back
+                    unsafe { (*f)() };
+                }
+                Some(Posted::Items(it)) => {
+                    it.active.fetch_add(1, Ordering::SeqCst);
+                    if !it.closed.load(Ordering::SeqCst) {
+                        it.work();
+                    }
+                    it.active.fetch_sub(1, Ordering::SeqCst);
+                    // (`items` does not count the workers back)
+                    continue;
+                }
+                None => {}
             }
             let mut s = self.state.lock().unwrap();
             s.running -= 1;
@@ -86,7 +135,7 @@ impl Pool {
         let job: *const (dyn Fn() + Sync + 'static) = unsafe { std::mem::transmute(f as *const (dyn Fn() + Sync)) };
         {
             let mut s = self.state.lock().unwrap();
-            s.job = Some(Job(job));
+            s.job = Some(Posted::Run(Job(job)));
             s.running = self.workers;
             s.generation += 1;
             self.wake.notify_all();
@@ -98,6 +147,104 @@ impl Pool {
         }
         s.job = None;
     }
+}
+
+impl Pool {
+    /// Run `f(i)` for every i in 0..n on the pool threads and the caller;
+    /// return when every item is done. Unlike `run`, threads that wake up
+    /// late are not waited for (they find nothing left to do), which
+    /// matters when the machine is busy and the jobs are short.
+    pub fn items(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
+        if n == 0 {
+            return;
+        }
+        let Ok(_one) = (if self.workers == 0 || super::work::in_task() { Err(()) } else { self.busy.try_lock().map_err(|_| ()) }) else {
+            for i in 0..n {
+                f(i);
+            }
+            return;
+        };
+        // erase the lifetime: nothing uses `f` after the wait below
+        let fp: *const (dyn Fn(usize) + Sync + 'static) = unsafe { std::mem::transmute(f as *const (dyn Fn(usize) + Sync)) };
+        let it = Arc::new(Items {
+            f: fp,
+            n,
+            next: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+        });
+        {
+            let mut s = self.state.lock().unwrap();
+            s.job = Some(Posted::Items(it.clone()));
+            s.generation += 1;
+            self.wake.notify_all();
+        }
+        it.work();
+        let mut spins = 0u32;
+        while it.done.load(Ordering::Acquire) < n {
+            spins += 1;
+            if spins < 64 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        it.closed.store(true, Ordering::SeqCst);
+        while it.active.load(Ordering::SeqCst) != 0 {
+            std::thread::yield_now();
+        }
+        // (the job stays posted for late threads: they see it closed)
+    }
+}
+
+impl Pool {
+    /// Run `helper` on the pool threads (those that wake up in time) while
+    /// the caller runs `main`; `helper` must return once `stop` is set,
+    /// which happens when `main` returns. Returns `main`'s result. Without
+    /// threads to spare (no workers, or a job already running) only `main`
+    /// runs: it must be able to do all the work itself.
+    pub fn alongside<R>(&self, helper: &(dyn Fn() + Sync), stop: &AtomicBool, main: impl FnOnce() -> R) -> R {
+        let Ok(_one) = (if self.workers == 0 || super::work::in_task() { Err(()) } else { self.busy.try_lock().map_err(|_| ()) }) else {
+            return main();
+        };
+        let each = |_: usize| helper();
+        let f: &(dyn Fn(usize) + Sync) = &each;
+        // erase the lifetime: nothing uses `f` after the wait below
+        let fp: *const (dyn Fn(usize) + Sync + 'static) = unsafe { std::mem::transmute(f) };
+        let it = Arc::new(Items {
+            f: fp,
+            n: self.workers,
+            next: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+        });
+        {
+            let mut s = self.state.lock().unwrap();
+            s.job = Some(Posted::Items(it.clone()));
+            s.generation += 1;
+            self.wake.notify_all();
+        }
+        let r = main();
+        stop.store(true, Ordering::SeqCst);
+        it.closed.store(true, Ordering::SeqCst);
+        while it.active.load(Ordering::SeqCst) != 0 {
+            std::hint::spin_loop();
+        }
+        r
+    }
+}
+
+/// Run `f(i)` for i in 0..n on the render pool (see `Pool::items`).
+pub fn items(n: usize, f: &(dyn Fn(usize) + Sync)) {
+    if n <= 1 {
+        if n == 1 {
+            f(0);
+        }
+        return;
+    }
+    pool().items(n, f);
 }
 
 /// The render pool: GCCS_RENDER_THREADS threads, else one per CPU (max 16).
@@ -133,6 +280,11 @@ unsafe impl<T> Send for SharedMut<T> {}
 unsafe impl<T> Sync for SharedMut<T> {}
 
 impl<T> SharedMut<T> {
+    /// The pointer (a method, so that closures take the whole SharedMut).
+    #[inline(always)]
+    pub fn ptr(&self) -> *mut T {
+        self.0
+    }
     /// # Safety
     /// No two threads may use overlapping ranges at once.
     pub unsafe fn slice(&self, at: usize, len: usize) -> &mut [T] {

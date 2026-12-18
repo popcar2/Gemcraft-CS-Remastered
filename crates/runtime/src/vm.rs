@@ -429,6 +429,7 @@ impl Vm {
         // deferred work may still write into arrays the collection could free
         crate::fast::flush_anim();
         crate::fast::stop_warm();
+        crate::flash::display::before_collect();
         let before = self.heap.finish_sweep();
         let t0 = crate::window::hitch_clock();
         self.heap.marked = !self.heap.marked;

@@ -352,6 +352,7 @@ pub fn frame() -> bool {
     render::work::next_frame();
     flash::input::process();
     flash::display::run_frame();
+    fast::frame_end();
     fast::flush_anim();
     remaster::tick();
     flash::bitmapdata::flush_hi();
@@ -406,6 +407,11 @@ fn run_headless(frames: u32, script: &[(u32, Step)], k: f64) -> i32 {
         sampler::frame(i);
         let benching = bench.filter(|b| i >= b.0);
         if bench.is_some_and(|b| i == b.0) {
+            props::profile::reset();
+        }
+        // GCCS_PROFILE_FROM=N: the native profile from game frame N on
+        static PFROM: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if *PFROM.get_or_init(|| std::env::var("GCCS_PROFILE_FROM").ok().and_then(|v| v.parse().ok())) == Some(i) {
             props::profile::reset();
         }
         if benching.is_some() && render::interp::enabled() {

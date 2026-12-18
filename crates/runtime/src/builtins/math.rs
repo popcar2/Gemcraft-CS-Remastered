@@ -37,6 +37,29 @@ pub fn random() -> f64 {
     }
 }
 
+/// random() until `buf` holds `to` numbers (the same numbers, in order).
+pub fn fill_random(buf: &mut Vec<f64>, to: usize) {
+    let n = to.saturating_sub(buf.len());
+    if n == 0 {
+        return;
+    }
+    buf.reserve(n);
+    unsafe {
+        let [mut a, mut b] = RNG;
+        let p = buf.as_mut_ptr().add(buf.len());
+        for k in 0..n {
+            let mut s1 = a;
+            let s0 = b;
+            a = s0;
+            s1 ^= s1 << 23;
+            b = s1 ^ s0 ^ (s1 >> 17) ^ (s0 >> 26);
+            p.add(k).write((b.wrapping_add(s0) >> 11) as f64 / (1u64 << 53) as f64);
+        }
+        RNG = [a, b];
+        buf.set_len(to);
+    }
+}
+
 /// Flash computes Math.round as floor(x + 0.5), including its edge cases.
 pub fn round(x: f64) -> f64 {
     libm::floor(x + 0.5)
@@ -131,5 +154,22 @@ mod tests {
             let r = random();
             assert!((0.0..1.0).contains(&r));
         }
+    }
+}
+
+#[cfg(test)]
+mod fill_tests {
+    #[test]
+    fn fill_random_is_random() {
+        super::set_rng_state([0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321]);
+        let a: Vec<f64> = (0..1000).map(|_| super::random()).collect();
+        let after = super::rng_state();
+        super::set_rng_state([0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321]);
+        let mut b = vec![super::random()];
+        super::fill_random(&mut b, 600);
+        super::fill_random(&mut b, 600);
+        super::fill_random(&mut b, 1000);
+        assert_eq!(a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), b.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+        assert_eq!(after, super::rng_state());
     }
 }

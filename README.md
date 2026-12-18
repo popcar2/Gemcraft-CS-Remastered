@@ -11,7 +11,7 @@
 ## Improvements Included
 
 - **Uncapped FPS** - The game is no longer capped at 30fps, all movement is interpolated and the game runs smoothly at 60+ FPS.
-- **Significantly better performance** - Runs smoothly even with thousands of monsters onscreen. No longer a powerpoint presentation in your endless runs.
+- **Significantly better performance** - Runs smoothly even with tens of thousands of monsters onscreen. No longer a powerpoint presentation in your endless runs.
 - **Sharper Graphics** - Everything runs at your native resolution with sharper text and vector art. Bitmaps are smoothed with the Lanczos filter.
 - **Faster load times**
 - **Native Linux version**
@@ -32,15 +32,15 @@ With 3000 monsters onscreen for 5 minutes:
 | Game logic | ~14 steps/s (half speed) | ~30 steps/s (full speed) |
 | CPU time | ~67ms average | ~15.1 ms average |
 
-Bonus: Another benchmark scene showing a stable 60fps with over 5000 monsters on screen (the regular game would barely run during this)
-
-https://github.com/user-attachments/assets/dc05124b-5c63-4ce0-ab55-83330420028e
+Bonus: Another benchmark scene with 50,000+ monsters running at normal speeds:
 
 ## How it works
 
-Essentially, this is a Rust recompilation of Gemcraft, using Ruffle as a base. On first launch it translates the game's ActionScript 3 bytecode into native x86-64 code with Cranelift and caches the result. After that it runs the game directly with no Adobe Flash or AIR runtime, leading to much better performance.
+Essentially, this is a Rust recompilation of Gemcraft, using Ruffle as a base. On first launch it translates the game's ActionScript 3 bytecode into native x86-64 code with Cranelift and caches the result. After that it runs the game directly with no Adobe Flash or AIR runtime, leading to much better performance. Functions that bottlenecked the whole game are rewritten in Rust but still byte-exact, and parallelized so intensive parts of the game run off the main thread.
 
 Vector art is drawn at native resolution, while bitmap art is smoothed with the Lanczos filter. The base game logic still runs at 30 ticks per second, but all movement is interpolated to your screen's refresh rate for much smoother visuals.
+
+There are a few changes made to the renderer to optimize heavily. Anything offscreen is culled, and giant hordes of monsters (2500+) only render the monsters on top instead of rendering tens of thousands of them in the same spot. 
 
 ## Building
 

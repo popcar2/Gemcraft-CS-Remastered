@@ -849,7 +849,7 @@ fn init_symbol(this: Val) -> RF<()> {
         c.timeline = Some(tl);
         c.total = tl.total();
         c.cur = 1;
-        c.script_pending = true;
+        mark_pending(o as *const Obj as *mut Obj, c);
         if c.total > 1 {
             player().clips.push(o);
         }
@@ -863,6 +863,81 @@ fn clip_of(this: Val) -> RF<&'static mut Clip> {
         .as_deref_mut()
         .map(|c| unsafe { &mut *(c as *mut Clip) })
         .ok_or_else(|| throw_error(ErrKind::Type, "Error #1034: Type Coercion failed: not a MovieClip."))
+}
+
+/// Clips made to wait for their frame script, since the script phase of
+/// the frame started, whose script was there to run (or added while they
+/// waited); "unknown" after a collection (the list could hold freed clips).
+/// A goto's walk for waiting scripts (over the whole display list, for
+/// every button a goto changed) runs scripts only of those it reaches: when
+/// none of them is in reach it is not made (the clips it would find have
+/// no script; the phase visits every clip, so none waits after it).
+struct Waiting {
+    list: Vec<*mut Obj>,
+    unknown: bool,
+}
+static mut WAITING: Waiting = Waiting { list: Vec::new(), unknown: false };
+
+/// The phase that visits every clip starts.
+fn waiting_reset() {
+    unsafe {
+        let w = &mut *std::ptr::addr_of_mut!(WAITING);
+        w.list.clear();
+        w.unknown = false;
+    }
+}
+
+/// Before a collection (the clips listed may be freed).
+pub fn before_collect() {
+    unsafe {
+        let w = &mut *std::ptr::addr_of_mut!(WAITING);
+        if !w.list.is_empty() {
+            w.list.clear();
+            w.unknown = true;
+        }
+    }
+}
+
+fn waits(o: *mut Obj) -> bool {
+    let Some(c) = disp(unsafe { &*o }).clip.as_ref() else { return false };
+    c.script_pending && props::is_callable(c.scripts.get((c.cur as usize).wrapping_sub(1)).copied().unwrap_or(Val::UNDEF))
+}
+
+fn inside(mut p: *mut Obj, top: *mut Obj) -> bool {
+    while !p.is_null() {
+        if p == top {
+            return true;
+        }
+        p = disp(unsafe { &*p }).parent;
+    }
+    false
+}
+
+/// Whether a goto of `o` must walk for waiting scripts.
+fn scripts_waiting(o: *mut Obj) -> bool {
+    if crate::log::env_flag!("GCCS_GOTO_WALKS") {
+        return true;
+    }
+    let w = unsafe { &mut *std::ptr::addr_of_mut!(WAITING) };
+    if w.unknown {
+        return true;
+    }
+    w.list.retain(|&c| waits(c));
+    if w.list.len() > 64 {
+        return true;
+    }
+    let stage = player().stage;
+    let off = !is_on_stage(o);
+    w.list.iter().any(|&c| inside(c, stage) || (off && inside(c, o)))
+}
+
+/// The clip waits for the script of its frame.
+fn mark_pending(o: *mut Obj, c: &mut Clip) {
+    c.script_pending = true;
+    let f = c.scripts.get((c.cur as usize).wrapping_sub(1)).copied().unwrap_or(Val::UNDEF);
+    if props::is_callable(f) {
+        unsafe { (*std::ptr::addr_of_mut!(WAITING)).list.push(o) };
+    }
 }
 
 /// Run the pending frame script of one clip.
@@ -901,11 +976,18 @@ fn goto(this: Val, frame: u16, play: bool) -> RF<()> {
     apply_frame(o, target, step)?;
     let c = clip_of(this)?;
     c.cur = target;
-    c.script_pending = true;
-    // a goto runs a nested frame: scripts, then exitFrame
-    run_scripts_tree(player().stage);
-    if !is_on_stage(o) {
-        run_scripts_tree(o);
+    mark_pending(o, c);
+    let walk = scripts_waiting(o);
+    // a goto runs a nested frame: scripts, then exitFrame (the walk for
+    // them only if one may be waiting: see SCRIPTS_WAITING)
+    if walk {
+        run_scripts_tree(player().stage);
+        if !is_on_stage(o) {
+            run_scripts_tree(o);
+        }
+    } else {
+        // (what the walk does to the clips it finds with no script)
+        c.script_pending = false;
     }
     broadcast("exitFrame");
     Ok(())
@@ -943,7 +1025,7 @@ fn advance_clip(o: *mut Obj) -> RF<()> {
     apply_frame(o, next, !looped)?;
     let c = disp(unsafe { &*o }).clip.as_mut().unwrap();
     c.cur = next;
-    c.script_pending = true;
+    mark_pending(o, c);
     Ok(())
 }
 
@@ -983,7 +1065,8 @@ pub fn run_frame() {
     }
     broadcast("enterFrame");
     broadcast("frameConstructed");
-    // frame scripts
+    // frame scripts (every clip is visited: none waits after)
+    waiting_reset();
     run_scripts_tree(player().stage);
     for o in clips_off_stage(true) {
         report(run_own_script(o), "a frame script");
@@ -1741,6 +1824,9 @@ fn install_sprite_and_clip(c: &mut Classes) {
                     c.scripts.resize(f + 1, Val::UNDEF);
                 }
                 c.scripts[f] = if func.is_nullish() { Val::UNDEF } else { func };
+                if c.script_pending && f + 1 == c.cur as usize && props::is_callable(c.scripts[f]) {
+                    unsafe { (*std::ptr::addr_of_mut!(WAITING)).list.push(t.obj_ptr()) };
+                }
             }
             i += 2;
         }
