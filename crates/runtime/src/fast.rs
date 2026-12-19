@@ -54,12 +54,18 @@ entries! {
     12, "com.giab.games.gccs.steam.ingame:IngameRenderer2/renderManaBar", render_mana_bar, check_12;
     13, "com.giab.games.gccs.steam.vfx:VfxSmoke/doEnterFrame", vfx_smoke, check_13;
     14, "com.giab.games.gccs.steam.vfx:VfxAsh/doEnterFrame", vfx_ash, check_14;
+    15, "com.giab.games.gccs.steam.entity:Monster/getNextPatrolSector", next_patrol_sector, check_15;
+    16, "com.giab.games.gccs.steam.ingame:IngameInputHandler2/clickOnScene", click_on_scene, check_16;
+    17, "com.giab.games.gccs.steam.ingame:IngameCore/resetAllPNNMatrices", reset_all_pnn_matrices, check_17;
+    18, "com.giab.games.gccs.steam.ingame:IngameDestroyer/demolishOwnBuilding", demolish_own_building, check_18;
+    19, "com.giab.games.gccs.steam.ingame:IngameDestroyer/destroyWizLock", destroy_wiz_lock, check_19;
+    20, "com.giab.games.gccs.steam.ingame:IngameDestroyer/setManaShardDepleted", set_mana_shard_depleted, check_20;
 }
 
 /// entries not checked call by call
-const UNCHECKED: &[usize] = &[6, 7, 8, 9, 10, 11, 12];
+const UNCHECKED: &[usize] = &[6, 7, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20];
 
-const N: usize = 15;
+const N: usize = 21;
 /// the translated methods
 static mut ORIG: [Option<CompiledFn>; N] = [None; N];
 
@@ -371,8 +377,11 @@ fn monster(o: &Obj) -> Option<&'static Monster> {
             return None;
         }
         let c = o.class;
-        let ok = !c.is_null() && (*c).full_name == "com.giab.games.gccs.steam.entity::Monster";
-        MONSTER = match ok.then(|| Monster::resolve(c)).flatten() {
+        // (another class: not a Monster, nothing learnt)
+        if c.is_null() || (*c).full_name != "com.giab.games.gccs.steam.entity::Monster" {
+            return None;
+        }
+        MONSTER = match Monster::resolve(c) {
             Some(m) => Box::into_raw(Box::new(m)) as usize,
             None => {
                 eprintln!("[fast] Monster is not laid out as expected (class {}): using the translated methods", if c.is_null() { "?".into() } else { (*c).full_name.clone() });
@@ -1302,10 +1311,10 @@ unsafe fn restore(this: u64, s: &Snap) {
     crate::builtins::math::set_rng_state(s.rng);
 }
 
-fn differences(a: &Snap, b: &Snap) -> Vec<String> {
+fn differences(a: &Snap, b: &Snap, same_array: &[usize]) -> Vec<String> {
     let mut d = vec![];
     for (i, (x, y)) in a.slots.iter().zip(&b.slots).enumerate() {
-        if x.0 != y.0 {
+        if x.0 != y.0 && !same_array.contains(&i) {
             d.push(format!("slot {i}: {:#x} vs {:#x}", x.0, y.0));
         }
     }
@@ -1332,6 +1341,10 @@ fn differences(a: &Snap, b: &Snap) -> Vec<String> {
 
 unsafe fn verify(k: usize, fast: Imp, env: u64, this: u64, argc: u64, argv: *const u64) -> u64 {
     let Some(before) = snap(this) else { return orig(k)(env, this, argc, argv) };
+    // (a killed monster is destroyed: once)
+    if k == 15 && obj(this).and_then(|o| monster(o).map(|m| o.slots[m.is_killed].0 != abi::FALSE)).unwrap_or(true) {
+        return orig(k)(env, this, argc, argv);
+    }
     let args: Vec<u64> = (0..argc as usize).map(|i| *argv.add(i)).collect();
     let r1 = orig(k)(env, this, argc, args.as_ptr());
     let after1 = snap(this).unwrap();
@@ -1344,7 +1357,14 @@ unsafe fn verify(k: usize, fast: Imp, env: u64, this: u64, argc: u64, argv: *con
             GIANT[k].fetch_add(1, Ordering::Relaxed);
         }
     }
-    let mut d = differences(&after1, &after2);
+    // getNextPatrolSector: the translated method puts new legOptimalXs/Ys
+    // arrays in place of the old ones, the fast one fills the old ones
+    // (nothing else holds them); their contents are compared below
+    let same_array: Vec<usize> = match (k, obj(this).and_then(|o| monster(o))) {
+        (15, Some(m)) => vec![m.leg_optimal_xs, m.leg_optimal_ys],
+        _ => vec![],
+    };
+    let mut d = differences(&after1, &after2, &same_array);
     if r1 != r2 {
         d.insert(0, format!("result {r1:#x} vs {r2:#x}"));
     }
@@ -1581,6 +1601,56 @@ fn ret(r: RF<Val>) -> u64 {
         Ok(v) => v.0,
         Err(_) => abi::EXC,
     }
+}
+
+// ------------------------------------------------------------------ paths
+
+/// Monster.getNextPatrolSector(): the next path cell (see par::next_patrol).
+/// The game calls it on every monster after each building is placed.
+unsafe extern "C" fn next_patrol_sector(env: u64, this: u64, argc: u64, argv: *const u64) -> u64 {
+    if argc == 0 && par::next_patrol(this) {
+        return abi::UNDEFINED;
+    }
+    note_fallback(15);
+    orig(15)(env, this, argc, argv)
+}
+
+/// IngameInputHandler2.clickOnScene(): as it is; the placement loop
+/// inside it is noticed (see par::placed_loop).
+unsafe extern "C" fn click_on_scene(env: u64, this: u64, argc: u64, argv: *const u64) -> u64 {
+    par::click_enter();
+    let r = orig(16)(env, this, argc, argv);
+    par::click_leave();
+    r
+}
+
+/// The game's other callers of resetAllPNNMatrices (which go on with other
+/// things after it): as they are; a reset inside them is not the one
+/// before the placement loop (see par::placed_loop).
+unsafe fn other_reset(k: usize, env: u64, this: u64, argc: u64, argv: *const u64) -> u64 {
+    par::other_reset_enter();
+    let r = orig(k)(env, this, argc, argv);
+    par::other_reset_leave();
+    r
+}
+unsafe extern "C" fn demolish_own_building(env: u64, this: u64, argc: u64, argv: *const u64) -> u64 {
+    other_reset(18, env, this, argc, argv)
+}
+unsafe extern "C" fn destroy_wiz_lock(env: u64, this: u64, argc: u64, argv: *const u64) -> u64 {
+    other_reset(19, env, this, argc, argv)
+}
+unsafe extern "C" fn set_mana_shard_depleted(env: u64, this: u64, argc: u64, argv: *const u64) -> u64 {
+    other_reset(20, env, this, argc, argv)
+}
+
+/// IngameCore.resetAllPNNMatrices(): as it is (see par::placed_loop).
+unsafe extern "C" fn reset_all_pnn_matrices(env: u64, this: u64, argc: u64, argv: *const u64) -> u64 {
+    let r = orig(17)(env, this, argc, argv);
+    // (GCCS_FAST_VERIFY checks getNextPatrolSector call by call)
+    if r != abi::EXC && !VERIFYING.load(Ordering::Relaxed) {
+        par::after_reset();
+    }
+    r
 }
 
 // ------------------------------------------------------------------ ENumber

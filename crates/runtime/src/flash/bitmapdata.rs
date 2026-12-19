@@ -1097,12 +1097,18 @@ impl BmpData {
                 work::rows(&mut hi.px, (hi.w, hi.h), reads, cost, false, Box::new(op));
                 return;
             }
-            let mut tmp = Vec::new();
+            // rows on the render threads (a new panel's copy, made as it
+            // first shows, held up the game frame)
             let (px, hw) = (&self.px[..], hi.w as usize);
-            for j in j0..j1 {
-                let dst = &mut hi.px[j as usize * hw..][..hw];
-                plan.out_row(j, |y| &px[y as usize * lw..][..lw], &mut tmp, &mut dst[i0 as usize..i1 as usize]);
-            }
+            let rows = &mut hi.px[j0 as usize * hw..j1 as usize * hw];
+            let piece = (16384 / ((i1 - i0) as usize).max(1)).max(1);
+            crate::render::pool::par_chunks(rows, hw * piece, &|at, part| {
+                let mut tmp = Vec::new();
+                for (k, dst) in part.chunks_mut(hw).enumerate() {
+                    let j = j0 + (at / hw + k) as i32;
+                    plan.out_row(j, |y| &px[y as usize * lw..][..lw], &mut tmp, &mut dst[i0 as usize..i1 as usize]);
+                }
+            });
             return;
         }
         if work::enabled() && (hi.px.busy() || self.px.busy()) {

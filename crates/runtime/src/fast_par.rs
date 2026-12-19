@@ -806,6 +806,10 @@ unsafe fn patrol<M: Mem, R: Rnd>(mem: &mut M, rng: &mut R, p: *mut Obj, c: &Ctx)
         return Err(xl(line!()));
     }
     let cells: &'static [Val] = &*(l3.as_slice() as *const [Val]);
+    // everything the steps below check, checked here first (nothing they
+    // write is read by these checks): past this point the method gets
+    // through, so a plan that gets here knows it can run
+    patrol_checks(mem, p, c, at)?;
     if R::PROBE {
         // the cell, the target point, and the head frame (not a
         // swarmling's); the rest is only stored (the steps after this
@@ -887,6 +891,299 @@ unsafe fn patrol<M: Mem, R: Rnd>(mem: &mut M, rng: &mut R, p: *mut Obj, c: &Ctx)
     let hf = modulo(32.0 + s!(q.body_frame).as_i32() as f64 + libm::floor(rng.next() * 8.99) - 4.0, 32.0);
     w!(q.head_frame, Val::int(f64_to_i32(f64::from_bits(hf.0))));
     Ok(Some(cells))
+}
+
+/// The checks patrol() makes after its first number is drawn.
+#[inline(always)]
+unsafe fn patrol_checks<M: Mem>(mem: &M, p: *mut Obj, c: &Ctx, at: usize) -> Result<(), Stop> {
+    let (m, q) = (c.m, c.q);
+    let sl = (*p).slots.as_mut_ptr();
+    let s = |f: usize| mem.rd(sl.add(f));
+    num(*c.pdm.ok_or_else(|| xl(line!()))?.get(at).ok_or_else(|| xl(line!()))?).ok_or_else(|| xl(line!()))?;
+    if s(m.is_swarmling).0 == abi::TRUE {
+        return Ok(());
+    }
+    let giant = s(m.is_giant).0 == abi::TRUE;
+    let ln = if giant { 6 } else { 4 };
+    let oxs = arr(s(m.leg_optimal_xs)).ok_or_else(|| xl(line!()))?;
+    let oys = arr(s(m.leg_optimal_ys)).ok_or_else(|| xl(line!()))?;
+    if oxs.len() != ln || oys.len() != ln || std::ptr::eq(oxs, oys) {
+        return Err(xl(line!()));
+    }
+    let bx = arr(s(q.elbow_base_xs)).ok_or_else(|| xl(line!()))?;
+    let by = arr(s(q.elbow_base_ys)).ok_or_else(|| xl(line!()))?;
+    let rx = arr(s(m.elbow_rot_xs)).ok_or_else(|| xl(line!()))?;
+    let ry = arr(s(m.elbow_rot_ys)).ok_or_else(|| xl(line!()))?;
+    if !distinct(&[bx, by, rx, ry]) {
+        return Err(xl(line!()));
+    }
+    let arms = if giant { 4 } else { 2 };
+    for k in 0..arms {
+        el_num(mem, bx, k)?;
+        el_num(mem, by, k)?;
+    }
+    if rx.len() < arms || ry.len() < arms {
+        return Err(xl(line!()));
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ the placement loop
+
+/// After a building is placed, IngameInputHandler2.clickOnScene calls
+/// IngameCore.resetAllPNNMatrices itself and then, at once (the same lines
+/// in all four places), `for (i = 0; i < n; i++)
+/// Monster(core.monstersOnScene[i]).getNextPatrolSector()` with n the
+/// list's length: nothing between the calls reads or changes a monster or
+/// draws a random number. So when the call after that reset is on the
+/// list's first monster, the next calls are on the next monsters, in
+/// order, and a run of them can be done at once, on the pool threads: each
+/// changes only itself, and draws its numbers from where the serial run
+/// would have (how many each draws is known first). The calls that follow
+/// only return. A monster that cannot be done this way (killed, its path
+/// not computed yet, anything unexpected) ends the run: it runs on its own
+/// when its call comes, as before, and the next run starts after it.
+/// The game's only other callers of the reset (IngameDestroyer's
+/// demolishOwnBuilding, destroyWizLock, setManaShardDepleted, which
+/// clickOnScene may reach through other calls) go on with other things
+/// after it: a reset inside them starts nothing.
+/// GCCS_NO_PLACE_PAR=1: one monster at a time. GCCS_PAR_STATS=1: the runs
+/// of each loop.
+struct Placed {
+    /// clickOnScene calls running (it can be called from within itself),
+    /// and calls of the other callers of the reset running
+    clicks: u32,
+    others: u32,
+    /// a reset happened in clickOnScene: the next call may start the loop
+    armed: bool,
+    /// in the loop: the next call is expected on monstersOnScene[expect];
+    /// the monsters before `done` are already done
+    on: bool,
+    expect: usize,
+    done: usize,
+        /// draws of each monster of the run (NO_RUN: cannot be done), and the
+    /// numbers
+    cnt: Vec<u8>,
+    buf: Vec<f64>,
+    /// GCCS_PAR_STATS: runs, monsters done in them, ms (this loop)
+    runs: u32,
+    ran: u32,
+    ticks: u64,
+}
+static mut PLACED: Placed = Placed { clicks: 0, others: 0, armed: false, on: false, expect: 0, done: 0, cnt: Vec::new(), buf: Vec::new(), runs: 0, ran: 0, ticks: 0 };
+const NO_RUN: u8 = u8::MAX;
+/// shorter runs are not worth the threads
+const PLACED_MIN: usize = 512;
+const PLACED_PIECE: usize = 256;
+
+pub(super) unsafe fn click_enter() {
+    let p = &mut *&raw mut PLACED;
+    p.clicks += 1;
+    p.armed = false;
+}
+
+pub(super) unsafe fn click_leave() {
+    let p = &mut *&raw mut PLACED;
+    p.clicks = p.clicks.saturating_sub(1);
+    if p.on && p.expect < p.done {
+        bug("clickOnScene returned inside a run of getNextPatrolSector");
+    }
+    if p.runs > 0 && stats_on() {
+        eprintln!("[par] placement loop: {} monsters in {} runs, {:.2} ms", p.ran, p.runs, crate::clock::ticks_to_ms(p.ticks));
+    }
+    (p.runs, p.ran, p.ticks) = (0, 0, 0);
+    p.armed = false;
+    p.on = false;
+}
+
+pub(super) unsafe fn other_reset_enter() {
+    let p = &mut *&raw mut PLACED;
+    p.others += 1;
+    p.armed = false;
+}
+
+pub(super) unsafe fn other_reset_leave() {
+    let p = &mut *&raw mut PLACED;
+    p.others = p.others.saturating_sub(1);
+    p.armed = false;
+}
+
+/// IngameCore.resetAllPNNMatrices returned (an empty list: no loop call
+/// follows, nothing to start).
+pub(super) unsafe fn after_reset() {
+    let p = &mut *&raw mut PLACED;
+    p.armed = p.clicks > 0
+        && p.others == 0
+        && !crate::log::env_flag!("GCCS_NO_PLACE_PAR")
+        && monsters_on_scene().is_some_and(|l| !l.is_empty());
+    p.on = false;
+}
+
+/// IngameCore.monstersOnScene, as the loop reads it.
+unsafe fn monsters_on_scene() -> Option<&'static Vec<Val>> {
+    static mut CORE: Field = Field::new("core");
+    static mut MOS: Field = Field::new("monstersOnScene");
+    let calc = ingame_calculator()?;
+    let core = (*&raw mut CORE).get(calc)?;
+    (*&raw mut MOS).get(core).and_then(|v| items(v.0))
+}
+
+/// The placement loop's call on `this`: Some(true) when it is done (now,
+/// or by the run it is in), None to do it as usual.
+unsafe fn placed_loop(this: u64) -> Option<bool> {
+    let p = &mut *&raw mut PLACED;
+    if !p.armed && !p.on {
+        return None;
+    }
+    let list = monsters_on_scene();
+    if p.armed {
+        p.armed = false;
+        if list.and_then(|l| l.first()).is_some_and(|v| v.0 == this) {
+            p.on = true;
+            p.expect = 0;
+            p.done = 0;
+        } else {
+            return None;
+        }
+    }
+    let Some(list) = list.filter(|l| l.get(p.expect).is_some_and(|v| v.0 == this)) else {
+        if p.expect < p.done {
+            bug("getNextPatrolSector called out of the placement loop's order");
+        }
+        p.on = false;
+        return None;
+    };
+    let at = p.expect;
+    p.expect += 1;
+    if at < p.done {
+        return Some(true);
+    }
+    let t0 = stats_on().then(crate::clock::ticks);
+    // GCCS_PLACE_MIN=N: runs from N monsters on (tests)
+    static MIN_AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let min = *MIN_AT.get_or_init(|| std::env::var("GCCS_PLACE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(PLACED_MIN).max(1));
+    let end = if list.len() - at >= min && !IN_BATCH { placed_run(list, at) } else { at };
+    if let Some(t0) = t0 {
+        p.ticks += crate::clock::ticks().wrapping_sub(t0);
+    }
+    if end > at {
+        p.runs += 1;
+        p.ran += (end - at) as u32;
+        p.done = end;
+        return Some(true);
+    }
+    // (this one on its own: the next call starts a run)
+    p.done = at + 1;
+    None
+}
+
+/// Plan: whether monster `o` can be done in a run, and how many numbers
+/// it draws (NO_RUN: it cannot).
+unsafe fn placed_draws(o: Val, c: &Ctx) -> u8 {
+    let Some(ob) = o.as_obj() else { return NO_RUN };
+    if mon_of(ob).is_none() || ob.slots[c.m.is_killed].0 != abi::FALSE {
+        return NO_RUN;
+    }
+    let mut log = Vec::new();
+    let mut rng = Probe { n: 0, swarm: None };
+    let r = patrol(&mut Trial { log: &mut log }, &mut rng, ob as *const Obj as *mut Obj, c);
+    // (the plan writes nothing)
+    debug_assert!(log.is_empty());
+    match r {
+        Ok(_) if rng.swarm.is_none() && rng.n < NO_RUN as u32 => rng.n as u8,
+        _ => NO_RUN,
+    }
+}
+
+/// Monsters `list[at..]`, up to the first that cannot be done, done at
+/// once: where the run ends (`at`: none done).
+unsafe fn placed_run(list: &'static Vec<Val>, at: usize) -> usize {
+    use crate::builtins::math::fill_random;
+    let p = &mut *&raw mut PLACED;
+    let Some(first) = list[at].as_obj() else { return at };
+    let Some(m) = mon_of(first) else { return at };
+    // (without the orb's paths a monster on the field cannot be done:
+    // patrol() says so; the first that calls getNextSector makes them)
+    let Some(c) = patrol_ctx(first, m) else { return at };
+    let n = list.len() - at;
+    let ms = &list[at..];
+    // 1. plan (parallel, nothing written): how many numbers each draws,
+    // up to the first that cannot be done (pieces past it are skipped)
+    p.cnt.clear();
+    p.cnt.resize(n, NO_RUN);
+    let stop = AtomicUsize::new(n);
+    let cnt = crate::render::pool::SharedMut(p.cnt.as_mut_ptr());
+    let plan = |r: std::ops::Range<usize>| {
+        if r.start > stop.load(Relaxed) {
+            return;
+        }
+        for i in r {
+            let k = placed_draws(ms[i], &c);
+            *cnt.ptr().add(i) = k;
+            if k == NO_RUN {
+                stop.fetch_min(i, Relaxed);
+                break;
+            }
+        }
+    };
+    crate::render::pool::par_for_no_pixels(n, PLACED_PIECE, &plan);
+    let end = stop.load(Relaxed);
+    // a node class the pool threads did not know: learnt now (the next
+    // run knows it)
+    let seen = UNKNOWN_NODE.swap(0, Relaxed);
+    if seen != 0 {
+        learn_node(seen as *mut ClassRt);
+    }
+    if end == 0 {
+        return at;
+    }
+    // 2. the numbers, in the list's order
+    let mut off = Vec::with_capacity(end + 1);
+    let mut total = 0usize;
+    for &k in &p.cnt[..end] {
+        off.push(total as u32);
+        total += k as usize;
+    }
+    off.push(total as u32);
+    // (the generator ends where the serial run leaves it)
+    p.buf.clear();
+    fill_random(&mut p.buf, total);
+    // 3. run (parallel): every one gets through (patrol_checks)
+    let buf = &p.buf;
+    let run_one = |i: usize| -> bool {
+        let o = ms[i].as_obj().unwrap_unchecked() as *const Obj as *mut Obj;
+        let (a, b) = (off[i] as usize, off[i + 1] as usize);
+        let mut rng = Slice { p: buf.as_ptr().add(a), left: b - a, over: false };
+        let r = patrol(&mut Plain, &mut rng, o, &c);
+        r.is_ok() && rng.left == 0 && !rng.over
+    };
+    let ok = AtomicBool::new(true);
+    let run = |r: std::ops::Range<usize>| {
+        for i in r {
+            if !run_one(i) {
+                ok.store(false, Relaxed);
+            }
+        }
+    };
+    crate::render::pool::par_for_no_pixels(end, PLACED_PIECE, &run);
+    if !ok.load(Relaxed) {
+        bug("a monster of a placement run failed after its plan");
+    }
+    at + end
+}
+
+/// The objects themselves, as they are.
+struct Plain;
+impl Mem for Plain {
+    const REAL: bool = true;
+    #[inline(always)]
+    unsafe fn rd(&self, p: *const Val) -> Val {
+        *p
+    }
+    #[inline(always)]
+    unsafe fn wr(&mut self, p: *mut Val, v: Val) {
+        *p = v
+    }
 }
 
 // ------------------------------------------------------------------ batches
@@ -1219,59 +1516,182 @@ pub(super) unsafe fn call(env: u64, this: u64, n: i32) -> Option<RF<bool>> {
 
 /// The context of a batch (None: no batch).
 unsafe fn context(first: &Obj, n: i32) -> Option<Ctx> {
-    static mut Q: usize = 0;
     // the layouts the pool threads use are looked up here
     let m = monster(first).or_else(|| { why("par ctx 4"); None })?;
-    if Q == 0 {
-        Q = MonsterP::resolve(m.class).map_or(1, |q| Box::into_raw(Box::new(q)) as usize);
-    }
-    if Q == 1 {
-        why("par ctx Q");
-        return None;
-    }
-    let q = &*(Q as *const MonsterP);
+    let q = monster_p(m).or_else(|| { why("par ctx Q"); None })?;
     if enumber(first.slots[m.hp].as_obj()?).is_none() {
         why("par ctx enumber");
         return None;
     }
-    // the classes of target nodes seen so far (a MonsterNode, the Orb)
-    let learn = |c: *mut ClassRt| {
-        if c.is_null() || (*&raw const NODES).iter().any(|x| x.is_some_and(|n| (*n).class == c)) {
-            return;
-        }
-        let Some(k) = (*&raw const NODES).iter().position(|x| x.is_none()) else { return };
-        let mut sup = c;
-        let mut ok = false;
-        while !sup.is_null() {
-            if (*sup).full_name == "com.giab.games.gccs.steam.entity::MonsterNode" {
-                ok = true;
-                break;
-            }
-            sup = (*sup).sup;
-        }
-        match ok.then(|| Node::resolve(c)).flatten() {
-            Some(x) => NODES[k] = Some(Box::into_raw(Box::new(x))),
-            None => eprintln!("[par] a target node is not laid out as expected ({})", (*c).full_name),
-        }
-    };
     if let Some(node) = first.slots[m.target_node].as_obj() {
-        learn(node.class);
+        learn_node(node.class);
     }
     let seen = UNKNOWN_NODE.swap(0, std::sync::atomic::Ordering::Relaxed);
     if seen != 0 {
-        learn(seen as *mut ClassRt);
+        learn_node(seen as *mut ClassRt);
     }
     let calc = gv("ingameCalculator").ok().or_else(|| { why("par ctx 25"); None })?;
     let core = get_field(calc, "core").ok().or_else(|| { why("par ctx 26"); None })?;
     let orb = get_field(core, "orb").ok().or_else(|| { why("par ctx 27"); None })?;
     if let Some(o) = orb.as_obj() {
-        learn(o.class);
+        learn_node(o.class);
     }
     let orb_ok = orb.is_obj() && get_field(orb, "pathNextNodesMatrix").is_ok_and(|v| !v.is_nullish());
     let pdm = get_field(core, "pathDistanceFromOrbMatrix").ok().and_then(|v| arr(v).map(|a| &*(a as *const Vec<Val>)));
     let statics = &(*(*m.class).class_obj).slots;
     let ids = |i: usize| arr(statics[i]).map(|a| &*(a as *const Vec<Val>));
     Some(Ctx { m, q, orb_ok, pdm, leg_ids: [ids(m.reaver_leg_ids), ids(m.giant_leg_ids)], n })
+}
+
+/// The MonsterP layout (None: not laid out as expected).
+unsafe fn monster_p(m: &Monster) -> Option<&'static MonsterP> {
+    static mut Q: usize = 0;
+    if Q == 0 {
+        Q = MonsterP::resolve(m.class).map_or(1, |q| Box::into_raw(Box::new(q)) as usize);
+    }
+    (Q != 1).then(|| &*(Q as *const MonsterP))
+}
+
+/// Note the layout of a class of target nodes (a MonsterNode, the Orb).
+unsafe fn learn_node(c: *mut ClassRt) {
+    if c.is_null() || (*&raw const NODES).iter().any(|x| x.is_some_and(|n| (*n).class == c)) {
+        return;
+    }
+    let Some(k) = (*&raw const NODES).iter().position(|x| x.is_none()) else { return };
+    let mut sup = c;
+    let mut ok = false;
+    while !sup.is_null() {
+        if (*sup).full_name == "com.giab.games.gccs.steam.entity::MonsterNode" {
+            ok = true;
+            break;
+        }
+        sup = (*sup).sup;
+    }
+    match ok.then(|| Node::resolve(c)).flatten() {
+        Some(x) => NODES[k] = Some(Box::into_raw(Box::new(x))),
+        None => eprintln!("[par] a target node is not laid out as expected ({})", (*c).full_name),
+    }
+}
+
+// ------------------------------------------------------------------ one call
+
+/// A field read the way the runtime reads it, the slot remembered by class
+/// (a plain slot; anything else is read by name each time).
+struct Field {
+    name: &'static str,
+    class: *mut ClassRt,
+    idx: usize,
+}
+impl Field {
+    const fn new(name: &'static str) -> Field {
+        Field { name, class: std::ptr::null_mut(), idx: usize::MAX }
+    }
+    #[inline]
+    unsafe fn get(&mut self, o: Val) -> Option<Val> {
+        let p = o.as_obj()?;
+        if !self.class.is_null() && p.class == self.class {
+            return Some(p.slots[self.idx]);
+        }
+        match binding_of(o, self.name) {
+            Some((h, Binding::Slot { idx, .. })) => {
+                self.class = (*h).class;
+                self.idx = idx as usize;
+                Some((*h).slots[idx as usize])
+            }
+            _ => get_field(o, self.name).ok(),
+        }
+    }
+}
+
+/// GV.ingameCalculator: the static slot, once found (else by name).
+unsafe fn ingame_calculator() -> Option<Val> {
+    static mut AT: Option<(*mut Obj, usize)> = None;
+    static mut LOOKED: bool = false;
+    if !LOOKED {
+        LOOKED = true;
+        let v = crate::vm::vm();
+        let ns = v.ns_public_uri("com.giab.games.gccs.steam");
+        if let Ok(Some(g)) = props::get_global(v.intern("GV"), &NsSpec::One(ns)) {
+            if let Some(o) = g.as_obj() {
+                if let ObjKind::Class(rt) = o.kind {
+                    let n = v.intern("ingameCalculator");
+                    if let Some(list) = (*rt).ctraits.by_name.get(&n) {
+                        if let [(_, Binding::Slot { idx, .. })] = list[..] {
+                            let holder = (*rt).class_obj;
+                            if std::ptr::eq(holder, o) {
+                                AT = Some((holder, idx as usize));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match AT {
+        Some((h, i)) => Some((*h).slots[i]),
+        None => gv("ingameCalculator").ok(),
+    }
+}
+
+/// What patrol() reads from the rest of the game, for a call on its own.
+unsafe fn patrol_ctx(o: &Obj, m: &'static Monster) -> Option<Ctx> {
+    static mut CORE: Field = Field::new("core");
+    static mut ORB: Field = Field::new("orb");
+    static mut PNM: Field = Field::new("pathNextNodesMatrix");
+    static mut PDM: Field = Field::new("pathDistanceFromOrbMatrix");
+    let q = monster_p(m)?;
+    if let Some(node) = o.slots[m.target_node].as_obj() {
+        learn_node(node.class);
+    }
+    let calc = ingame_calculator()?;
+    let core = (*&raw mut CORE).get(calc)?;
+    let orb = (*&raw mut ORB).get(core)?;
+    let orb_ok = orb.is_obj() && (*&raw mut PNM).get(orb).is_some_and(|v| !v.is_nullish());
+    let pdm = (*&raw mut PDM).get(core).and_then(|v| arr(v).map(|a| &*(a as *const Vec<Val>)));
+    Some(Ctx { m, q, orb_ok, pdm, leg_ids: [None, None], n: 0 })
+}
+
+/// The generator itself.
+struct Direct;
+impl Rnd for Direct {
+    const PROBE: bool = false;
+    #[inline(always)]
+    fn next(&mut self) -> f64 {
+        crate::builtins::math::random()
+    }
+    #[inline(always)]
+    fn swarm(&mut self, t: f64) -> bool {
+        t > 1.0 + self.next() * 2.0
+    }
+}
+
+/// Monster.getNextPatrolSector() on `this`, called by the game (not by a
+/// batch): true when done here, false to run the translated method (an
+/// unusual monster or path: nothing is changed, the generator included).
+pub(super) unsafe fn next_patrol(this: u64) -> bool {
+    static mut LOG: Vec<(usize, u64)> = Vec::new();
+    if let Some(done) = placed_loop(this) {
+        return done;
+    }
+    let Some(o) = Val(this).as_obj() else { return false };
+    let Some(m) = mon_of(o) else { return false };
+    // (isKilled: the game destroys it)
+    if o.slots[m.is_killed].0 != abi::FALSE {
+        return false;
+    }
+    let Some(c) = patrol_ctx(o, m) else { return false };
+    let log = &mut *&raw mut LOG;
+    log.clear();
+    let rng = crate::builtins::math::rng_state();
+    let p = o as *const Obj as *mut Obj;
+    match patrol(&mut Undo { log: &mut *log }, &mut Direct, p, &c) {
+        Ok(_) => true,
+        Err(_) => {
+            undo(log);
+            crate::builtins::math::set_rng_state(rng);
+            false
+        }
+    }
 }
 
 /// Hints for the monsters a little further on in `ms` (up to `end`), as

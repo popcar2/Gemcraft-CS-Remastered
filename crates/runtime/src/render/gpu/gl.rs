@@ -449,6 +449,7 @@ impl Prog {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Tex {
     id: GLuint,
     /// its size (0 x 0: made elsewhere)
@@ -570,6 +571,12 @@ pub struct Gpu {
     /// uploads and their pixels (GCCS_HITCHES)
     pub vec_times: [f64; 4],
     pub up_stats: (u64, u64),
+    /// patches go through these textures (each with a framebuffer), used
+    /// in turn: the parts are written to one the GPU is done with and
+    /// copied into place by the GPU (written straight into a texture recent
+    /// drawings read, the driver waited for them: 10-17 ms per patch)
+    staging: Vec<Option<Rt>>,
+    staging_at: usize,
     textures: HashMap<TexId, Tex>,
     free_rts: Vec<Rt>,
     screen: Option<Rt>,
@@ -788,6 +795,8 @@ impl Gpu {
             vec_stats: (0, 0, 0),
             vec_times: [0.0; 4],
             up_stats: (0, 0),
+            staging: Vec::new(),
+            staging_at: 0,
             textures: HashMap::default(),
             free_rts: Vec::new(),
             screen: None,
@@ -885,23 +894,35 @@ impl Gpu {
                 TexOp::Upload { id, w, h, px } => {
                     let t0 = miniquad::date::now();
                     self.upload(id, w, h, &px);
-                    self.vec_times[3] += miniquad::date::now() - t0;
+                    let dt = miniquad::date::now() - t0;
+                    if dt > 0.001 && crate::log::env_flag!("GCCS_TRACE_UPLOADS") {
+                        eprintln!("[gl upload] {w}x{h} {:.1} ms", dt * 1000.0);
+                    }
+                    self.vec_times[3] += dt;
                     self.up_stats.0 += 1;
                     self.up_stats.1 += (w * h) as u64;
                 }
                 TexOp::Patch { id, parts } => {
-                    let Some(t) = self.textures.get(&id) else { return };
+                    let Some(&t) = self.textures.get(&id) else { return };
                     let t0 = miniquad::date::now();
-                    unsafe {
-                        glBindTexture(GL_TEXTURE_2D, t.id);
-                        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-                        for (x, y, w, h, px) in &parts {
-                            debug_assert!(x + w <= t.w && y + h <= t.h && px.len() == (w * h) as usize);
-                            glTexSubImage2D(GL_TEXTURE_2D, 0, *x as i32, *y as i32, *w as i32, *h as i32, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV_, px.as_ptr() as *const _);
-                            self.up_stats.1 += (w * h) as u64;
+                    for (_, _, w, h, _) in &parts {
+                        self.up_stats.1 += (w * h) as u64;
+                    }
+                    if !self.patch_staged(&t, &parts) {
+                        unsafe {
+                            glBindTexture(GL_TEXTURE_2D, t.id);
+                            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+                            for (x, y, w, h, px) in &parts {
+                                debug_assert!(x + w <= t.w && y + h <= t.h && px.len() == (w * h) as usize);
+                                glTexSubImage2D(GL_TEXTURE_2D, 0, *x as i32, *y as i32, *w as i32, *h as i32, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV_, px.as_ptr() as *const _);
+                            }
                         }
                     }
-                    self.vec_times[3] += miniquad::date::now() - t0;
+                    let dt = miniquad::date::now() - t0;
+                    if dt > 0.001 && crate::log::env_flag!("GCCS_TRACE_UPLOADS") {
+                        eprintln!("[gl patch] {}x{} texture, {} parts {:.1} ms", t.w, t.h, parts.len(), dt * 1000.0);
+                    }
+                    self.vec_times[3] += dt;
                     self.up_stats.0 += 1;
                 }
                 TexOp::Vector { id, origin, w, h, paths } => self.fill_vectors(&[VJob { id, origin, w: w as i32, h: h as i32, paths }]),
@@ -963,6 +984,63 @@ impl Gpu {
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w as i32, h as i32, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV_, px.as_ptr() as *const _);
             self.textures.insert(id, Tex { id: tid, w, h });
         }
+    }
+
+    /// Patch texture `t` through a staging texture (parts stacked in it
+    /// top to bottom), copied into place by the GPU. False: not done (no
+    /// glCopyTexSubImage2D, or the parts do not fit one).
+    fn patch_staged(&mut self, t: &Tex, parts: &[(u32, u32, u32, u32, Vec<u32>)]) -> bool {
+        /// staging textures used in turn
+        const RING: usize = 4;
+        let Some(copy) = super::glextra::copy_tex_sub_image_2d() else { return false };
+        if crate::log::env_flag!("GCCS_DIRECT_PATCH") {
+            return false;
+        }
+        let w = parts.iter().map(|p| p.2).max().unwrap_or(0) as i32;
+        let h = parts.iter().map(|p| p.3).sum::<u32>() as i32;
+        if w == 0 || h == 0 || h > self.max_tex || w > self.max_tex {
+            return false;
+        }
+        if self.staging.len() < RING {
+            self.staging.resize(RING, None);
+        }
+        let i = self.staging_at % RING;
+        self.staging_at += 1;
+        if let Some(r) = self.staging[i].filter(|r| r.tw < w || r.th < h) {
+            unsafe {
+                glDeleteFramebuffers(1, &r.fbo);
+                glDeleteTextures(1, &r.tex);
+            }
+            self.staging[i] = None;
+        }
+        // made a little large, so that it is seldom made again
+        let r = match self.staging[i] {
+            Some(r) => r,
+            None => {
+                let r = self.rt_(w.max(256), h.max(256));
+                self.staging[i] = Some(r);
+                r
+            }
+        };
+        unsafe {
+            glBindTexture(GL_TEXTURE_2D, r.tex);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            let mut sy = 0;
+            for (_, _, pw, ph, px) in parts {
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, sy, *pw as i32, *ph as i32, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV_, px.as_ptr() as *const _);
+                sy += *ph as i32;
+            }
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, r.fbo);
+            glBindTexture(GL_TEXTURE_2D, t.id);
+            let mut sy = 0;
+            for (x, y, pw, ph, _) in parts {
+                debug_assert!(x + pw <= t.w && y + ph <= t.h);
+                copy(GL_TEXTURE_2D, 0, *x as i32, *y as i32, 0, sy, *pw as i32, *ph as i32);
+                sy += *ph as i32;
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        }
+        true
     }
 
     /// Upload a texture of the window's own (the drawn cursor).

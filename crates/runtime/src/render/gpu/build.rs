@@ -45,7 +45,28 @@ struct BmpEntry {
     version: u64,
     size: (u32, u32),
     used: u64,
+    /// large bitmaps: a hash of each HASH_TILE texture tile as the GPU has
+    /// it, so a bitmap redrawn whole with few real changes (the game
+    /// clears and redraws its building layers whenever one is built) is
+    /// sent as the tiles that differ
+    hashes: Option<Box<[u64]>>,
+    /// full sends left before hashing is tried again, after it found most
+    /// of the bitmap changed
+    cool: u8,
 }
+
+impl BmpEntry {
+    fn new(version: u64, size: (u32, u32), used: u64) -> BmpEntry {
+        BmpEntry { version, size, used, hashes: None, cool: 0 }
+    }
+}
+
+/// Texture tiles hashed for BmpEntry::hashes (texels each way).
+const HASH_TILE: u32 = 64;
+/// Bitmaps with fewer texels are always sent whole when not patched.
+const HASH_MIN: u64 = 256 * 1024;
+/// Full sends without hashing after most of a bitmap was found changed.
+const HASH_COOL: u8 = 8;
 
 #[derive(Clone, Copy)]
 struct LogPos {
@@ -794,10 +815,28 @@ impl Builder {
         if w > max || h > max || w == 0 || h == 0 {
             return None;
         }
-        let have = self.bitmaps.get(&id).filter(|e| e.size == (w, h)).map(|e| e.version);
+        let entry = self.bitmaps.remove(&id).filter(|e| e.size == (w, h));
+        let have = entry.as_ref().map(|e| e.version);
+        let mut e = entry.unwrap_or_else(|| BmpEntry::new(0, (w, h), 0));
+        (e.version, e.used) = (b.version, self.frame);
         if have != Some(b.version) {
             // only the parts that changed, when they are known and few
-            let parts = b.take_changes(have).and_then(|c| changed_parts(b, &c, (w, h)));
+            let mut parts = b.take_changes(have).and_then(|c| changed_parts(b, &c, (w, h)));
+            let px = sent_px(b, k);
+            if px.len() < (w * h) as usize {
+                return None;
+            }
+            match (&parts, e.hashes.as_deref_mut()) {
+                // the GPU's tile hashes follow the patch
+                (Some(parts), Some(hs)) => {
+                    for &(x, y, pw, ph, _) in parts {
+                        rehash(px, (w, h), hs, (x, y, x + pw, y + ph));
+                    }
+                }
+                // sent whole: only the tiles that differ from the GPU's
+                (None, Some(_)) => parts = self.differing_tiles(&mut e, px),
+                _ => {}
+            }
             if let Some(parts) = parts {
                 if crate::log::env_flag!("GCCS_PATCH_VERIFY") {
                     self.verify_patch(id, b, &parts, (w, h));
@@ -805,26 +844,91 @@ impl Builder {
                 if !parts.is_empty() {
                     self.tex.push(TexOp::Patch { id, parts });
                 }
-                self.bitmaps.insert(id, BmpEntry { version: b.version, size: (w, h), used: self.frame });
+                self.bitmaps.insert(id, e);
                 return Some(SrcTex { tex: id, tw: w, th: h, k });
-            }
-            let px = match b.hi.as_deref() {
-                Some(hi) if k != (1.0, 1.0) => hi.px.clone(),
-                _ => b.px_ref().to_vec(),
-            };
-            if px.len() < (w * h) as usize {
-                return None;
             }
             if crate::log::env_flag!("GCCS_TRACE_UPLOADS") && w * h > 1_000_000 {
                 eprintln!("[upload] frame {} {}x{} (logical {}x{}) version {} log {}", self.frame, w, h, b.w, b.h, b.version, b.log.is_some());
             }
+            if e.hashes.is_none() && w as u64 * h as u64 >= HASH_MIN && !no_tile_hashes() {
+                if e.cool > 0 {
+                    e.cool -= 1;
+                } else {
+                    e.hashes = Some(tile_hashes(px, (w, h)));
+                }
+            }
+            let px = px.to_vec();
             if crate::log::env_flag!("GCCS_PATCH_VERIFY") {
                 self.shadow.insert(id, px.clone());
             }
             self.tex.push(TexOp::Upload { id, w, h, px });
         }
-        self.bitmaps.insert(id, BmpEntry { version: b.version, size: (w, h), used: self.frame });
+        self.bitmaps.insert(id, e);
         Some(SrcTex { tex: id, tw: w, th: h, k })
+    }
+
+    /// The tiles of `px` whose hashes differ from what the GPU has (None:
+    /// most of them, send it whole). The entry's hashes become px's.
+    fn differing_tiles(&mut self, e: &mut BmpEntry, px: &[u32]) -> Option<Vec<(u32, u32, u32, u32, Vec<u32>)>> {
+        let (w, h) = e.size;
+        let now = tile_hashes(px, (w, h));
+        let old = e.hashes.as_deref().unwrap();
+        let tw = w.div_ceil(HASH_TILE) as usize;
+        let changed = now.iter().zip(old).filter(|(a, b)| a != b).count();
+        if changed * 2 > now.len() {
+            e.hashes = None;
+            e.cool = HASH_COOL;
+            return None;
+        }
+        // runs of changed tiles along each tile row, joined with the same
+        // run in the row above
+        let mut rects: Vec<(u32, u32, u32, u32)> = Vec::new();
+        let mut open: Vec<usize> = Vec::new();
+        for (ty, row) in now.chunks(tw).enumerate() {
+            let was = &old[ty * tw..][..tw];
+            let mut next = Vec::new();
+            let mut tx = 0;
+            while tx < tw {
+                if row[tx] == was[tx] {
+                    tx += 1;
+                    continue;
+                }
+                let t0 = tx;
+                while tx < tw && row[tx] != was[tx] {
+                    tx += 1;
+                }
+                let (x0, x1) = (t0 as u32 * HASH_TILE, (tx as u32 * HASH_TILE).min(w));
+                let y1 = ((ty as u32 + 1) * HASH_TILE).min(h);
+                match open.iter().find(|&&i| rects[i].0 == x0 && rects[i].2 == x1) {
+                    Some(&i) => {
+                        rects[i].3 = y1;
+                        next.push(i);
+                    }
+                    None => {
+                        next.push(rects.len());
+                        rects.push((x0, ty as u32 * HASH_TILE, x1, y1));
+                    }
+                }
+            }
+            open = next;
+        }
+        if crate::log::env_flag!("GCCS_PATCH_VERIFY") {
+            eprintln!("[tiles] frame {} {w}x{h}: {changed} of {} tiles sent", self.frame, now.len());
+        }
+        e.hashes = Some(now);
+        Some(
+            rects
+                .into_iter()
+                .map(|(x0, y0, x1, y1)| {
+                    let mut v = Vec::with_capacity(((x1 - x0) * (y1 - y0)) as usize);
+                    for y in y0..y1 {
+                        let at = (y * w) as usize;
+                        v.extend_from_slice(&px[at + x0 as usize..at + x1 as usize]);
+                    }
+                    (x0, y0, x1 - x0, y1 - y0, v)
+                })
+                .collect(),
+        )
     }
 
     /// GCCS_PATCH_VERIFY: patch the copy kept here as the GPU will and
@@ -844,7 +948,7 @@ impl Builder {
         let bad = sh.iter().zip(now).filter(|(a, b)| a != b).count() as u64;
         self.checked.0 += 1;
         self.checked.1 += bad;
-        if bad > 0 || self.checked.0 % 500 == 0 {
+        if bad > 0 || self.checked.0 % 500 == 0 || crate::log::env_flag!("GCCS_TRACE_UPLOADS") {
             eprintln!("[patch] frame {} {w}x{h}: {bad} pixels wrong ({} patches checked, {} wrong in all)", self.frame, self.checked.0, self.checked.1);
             sh.copy_from_slice(now);
         }
@@ -1028,7 +1132,7 @@ impl Builder {
         if !self.bitmaps.contains_key(&tid) {
             self.tex.push(TexOp::Upload { id: tid, w, h, px: px.clone() });
         }
-        self.bitmaps.insert(tid, BmpEntry { version: 0, size: (w, h), used: self.frame });
+        self.bitmaps.insert(tid, BmpEntry::new(0, (w, h), self.frame));
         Some(SrcTex { tex: tid, tw: w, th: h, k: (1.0, 1.0) })
     }
 
@@ -1074,6 +1178,69 @@ impl Builder {
 
 /// The texels (of the copy, if it is what is sent: `size`) covering the
 /// changed logical rectangles of `b`; None when sending all of it is as good.
+/// The pixels the GPU is sent for `b`: its copy's when the texture is the
+/// copy (scale `k`), else the logical ones.
+fn sent_px(b: &BmpData, k: (f64, f64)) -> &[u32] {
+    match b.hi.as_deref() {
+        Some(hi) if k != (1.0, 1.0) => &hi.px[..],
+        _ => b.px_ref(),
+    }
+}
+
+/// GCCS_NO_TILE_HASHES: bitmaps redrawn whole are always sent whole.
+fn no_tile_hashes() -> bool {
+    crate::log::env_flag!("GCCS_NO_TILE_HASHES")
+}
+
+/// A hash of the texels (x0..x1, y0..y1) of `px` (rows of `w`). Each step
+/// is a bijection of the lane, so a tile differing in one 8-byte word
+/// always hashes differently.
+fn tile_hash(px: &[u32], w: u32, (x0, y0, x1, y1): (u32, u32, u32, u32)) -> u64 {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut l = [0x243F_6A88_85A3_08D3u64, 0x1319_8A2E_0370_7344, 0xA409_3822_299F_31D0, 0x082E_FA98_EC4E_6C89];
+    let mix = |l: u64, v: u64| (l ^ v).wrapping_mul(K).rotate_left(31);
+    for y in y0..y1 {
+        let row = &px[(y * w + x0) as usize..(y * w + x1) as usize];
+        let mut c = row.chunks_exact(8);
+        for p in &mut c {
+            let v = |i: usize| p[i] as u64 | (p[i + 1] as u64) << 32;
+            l[0] = mix(l[0], v(0));
+            l[1] = mix(l[1], v(2));
+            l[2] = mix(l[2], v(4));
+            l[3] = mix(l[3], v(6));
+        }
+        for &p in c.remainder() {
+            l[0] = mix(l[0], p as u64);
+        }
+    }
+    mix(mix(mix(l[0], l[1]), l[2]), l[3])
+}
+
+/// The hashes of all HASH_TILE tiles of `px` (`size`), row by row.
+fn tile_hashes(px: &[u32], (w, h): (u32, u32)) -> Box<[u64]> {
+    let (tw, th) = (w.div_ceil(HASH_TILE) as usize, h.div_ceil(HASH_TILE) as usize);
+    let mut out = vec![0u64; tw * th];
+    crate::render::pool::par_chunks(&mut out, tw, &|at, row| {
+        let y0 = (at / tw) as u32 * HASH_TILE;
+        for (i, o) in row.iter_mut().enumerate() {
+            let x0 = i as u32 * HASH_TILE;
+            *o = tile_hash(px, w, (x0, y0, (x0 + HASH_TILE).min(w), (y0 + HASH_TILE).min(h)));
+        }
+    });
+    out.into_boxed_slice()
+}
+
+/// Hash again the tiles of `hs` that texels (x0, y0, x1, y1) touch.
+fn rehash(px: &[u32], (w, h): (u32, u32), hs: &mut [u64], (x0, y0, x1, y1): (u32, u32, u32, u32)) {
+    let tw = w.div_ceil(HASH_TILE);
+    for ty in y0 / HASH_TILE..y1.div_ceil(HASH_TILE) {
+        for tx in x0 / HASH_TILE..x1.div_ceil(HASH_TILE) {
+            let (a, b) = (tx * HASH_TILE, ty * HASH_TILE);
+            hs[(ty * tw + tx) as usize] = tile_hash(px, w, (a, b, (a + HASH_TILE).min(w), (b + HASH_TILE).min(h)));
+        }
+    }
+}
+
 fn changed_parts(b: &BmpData, changes: &[[i32; 4]], size: (u32, u32)) -> Option<Vec<(u32, u32, u32, u32, Vec<u32>)>> {
     let hi = b.hi.as_deref().filter(|hi| (hi.w, hi.h) == size);
     let px = match hi {

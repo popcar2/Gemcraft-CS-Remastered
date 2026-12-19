@@ -120,12 +120,25 @@ impl Pool {
     /// of them have finished. `f` usually pulls work items from a shared
     /// counter until none are left.
     pub fn run(&self, f: &(dyn Fn() + Sync)) {
+        self.run_with(f, true)
+    }
+
+    /// As run, for a job that looks at no pixels: the open pixel tasks
+    /// stay open (starting them now would only put their work in the
+    /// job's way).
+    pub fn run_no_pixels(&self, f: &(dyn Fn() + Sync)) {
+        self.run_with(f, false)
+    }
+
+    fn run_with(&self, f: &(dyn Fn() + Sync), pixels: bool) {
         if self.workers == 0 || super::work::in_task() {
             f();
             return;
         }
         // (pool threads may look at pixels that tasks still write)
-        super::work::flush();
+        if pixels {
+            super::work::flush();
+        }
         let Ok(_one) = self.busy.try_lock() else {
             // a job started from inside a job: run it here
             f();
@@ -257,19 +270,33 @@ pub fn pool() -> &'static Pool {
 /// Each index is handled exactly once, so the result does not depend on the
 /// number of threads when `f` writes only to its own indices.
 pub fn par_for(n: usize, piece: usize, f: &(dyn Fn(std::ops::Range<usize>) + Sync)) {
+    par_for_with(n, piece, f, true)
+}
+
+/// As par_for, for work that looks at no pixels (see Pool::run_no_pixels).
+pub fn par_for_no_pixels(n: usize, piece: usize, f: &(dyn Fn(std::ops::Range<usize>) + Sync)) {
+    par_for_with(n, piece, f, false)
+}
+
+fn par_for_with(n: usize, piece: usize, f: &(dyn Fn(std::ops::Range<usize>) + Sync), pixels: bool) {
     let piece = piece.max(1);
     if n <= piece || super::work::in_task() {
         f(0..n);
         return;
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
-    pool().run(&|| loop {
+    let job = || loop {
         let a = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) * piece;
         if a >= n {
             break;
         }
         f(a..(a + piece).min(n));
-    });
+    };
+    if pixels {
+        pool().run(&job)
+    } else {
+        pool().run_no_pixels(&job)
+    }
 }
 
 /// A pointer that may be shared between pool threads that write to
