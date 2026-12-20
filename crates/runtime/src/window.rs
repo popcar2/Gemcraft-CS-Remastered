@@ -1060,14 +1060,14 @@ impl EventHandler for App {
             self.send(Msg::ToggleFullscreen);
             return;
         }
-        self.send_mods(m);
+        self.send_mods(mods_after(k, true, m));
         if let Some(code) = flash_key(k) {
             self.send(Msg::Input(Input::Key { down: true, code, char_code: char_code(k, m.shift) }));
         }
     }
 
     fn key_up_event(&mut self, k: KeyCode, m: KeyMods) {
-        self.send_mods(m);
+        self.send_mods(mods_after(k, false, m));
         if let Some(code) = flash_key(k) {
             self.send(Msg::Input(Input::Key { down: false, code, char_code: char_code(k, m.shift) }));
         }
@@ -1078,6 +1078,9 @@ impl EventHandler for App {
     }
 
     fn window_minimized_event(&mut self) {
+        // a modifier released while another window has the focus sends no
+        // event here: without this it would stay held
+        self.send_mods(KeyMods::default());
         self.send(Msg::Focus(false));
     }
 
@@ -1162,6 +1165,20 @@ fn button(b: MouseButton) -> u8 {
         MouseButton::Middle => 2,
         _ => 0,
     }
+}
+
+/// The modifiers as they are after key `k` went down or up. X11 reports
+/// them as they were before the event, so a press of Shift says "no Shift":
+/// a shift-click would reach the game as a plain click.
+fn mods_after(k: KeyCode, down: bool, mut m: KeyMods) -> KeyMods {
+    use KeyCode::*;
+    match k {
+        LeftShift | RightShift => m.shift = down,
+        LeftControl | RightControl => m.ctrl = down,
+        LeftAlt | RightAlt => m.alt = down,
+        _ => {}
+    }
+    m
 }
 
 /// Flash's keyCode for a key (Windows virtual-key codes).

@@ -17,6 +17,7 @@ https://github.com/user-attachments/assets/a27da68b-4be5-4092-b0f5-2de88cf33488
 - **Sharper Graphics** - Everything runs at your native resolution with sharper text and vector art. Bitmaps are smoothed with the Lanczos filter.
 - **Faster load times**
 - **Native Linux version**
+- **More minor improvements** - Press tab to quickly enrage a wave, enemies turn smoothly rather than snapping
 
 ## Installation
 

@@ -204,7 +204,10 @@ fn mouse_event(ty: &str, target: *mut Obj, bubbles: bool, related: *mut Obj, del
                 format!("{n}[{}]", unsafe { &*o }.class().full_name)
             })
             .collect();
-        eprintln!("[input] {ty} -> {}", path.join(" / "));
+        let s = state();
+        let mods = [(s.ctrl, " +ctrl"), (s.alt, " +alt"), (s.shift, " +shift")];
+        let mods: String = mods.iter().filter(|m| m.0).map(|m| m.1).collect();
+        eprintln!("[input] {ty}{mods} -> {}", path.join(" / "));
     }
     let s = state();
     let (x, y) = (player().mouse_x, player().mouse_y);

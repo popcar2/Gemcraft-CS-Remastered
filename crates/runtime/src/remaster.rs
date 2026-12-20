@@ -1,6 +1,6 @@
 //! "Remaster Options": a section of our own at the end of the game's Options
-//! screen, with a vsync switch, a frame rate limit, the Lanczos filter and
-//! sharper trees.
+//! screen, with a vsync switch, a frame rate limit, the Lanczos filter,
+//! sharper trees and a Tab key that enrages waves.
 //!
 //! It is made of the game's own pieces (its section title and option panel
 //! classes), added to the list the Options screen scrolls, so it looks and
@@ -9,8 +9,9 @@
 
 use crate::flash::display::{self, disp};
 use crate::flash::events;
+use crate::flash::input;
 use crate::gc::{Marker, Val};
-use crate::object::{NsSpec, NS_PUBLIC, R};
+use crate::object::{NsSpec, ObjKind, NS_PUBLIC, R};
 use crate::props;
 use crate::settings;
 use crate::vm::vm;
@@ -45,6 +46,8 @@ struct State {
     open: bool,
     /// where the limit's panel was when its list was opened
     open_y: f64,
+    /// Tab is held (its repeats do nothing)
+    tab_down: bool,
 }
 
 /// Objects made here (the game does not hold all of them).
@@ -57,6 +60,7 @@ struct Parts {
     fps: Val,
     lanczos: Val,
     trees: Val,
+    tab: Val,
     /// the limit's panel: the chosen value
     value: Val,
     /// the list of choices, and its option panels in order
@@ -64,7 +68,7 @@ struct Parts {
     rows: [Val; settings::FPS_CHOICES.len()],
 }
 
-static mut STATE: State = State { parts: None, failed: false, open: false, open_y: 0.0 };
+static mut STATE: State = State { parts: None, failed: false, open: false, open_y: 0.0, tab_down: false };
 
 /// Only the game's thread uses it.
 fn state() -> &'static mut State {
@@ -73,7 +77,7 @@ fn state() -> &'static mut State {
 
 fn trace(m: &mut Marker) {
     if let Some(p) = &state().parts {
-        for v in [p.mc, p.scr, p.vsync, p.fps, p.lanczos, p.trees, p.value, p.list].into_iter().chain(p.rows) {
+        for v in [p.mc, p.scr, p.vsync, p.fps, p.lanczos, p.trees, p.tab, p.value, p.list].into_iter().chain(p.rows) {
             m.val(v);
         }
     }
@@ -168,6 +172,7 @@ fn build() -> RF<Option<Parts>> {
     let fps = panel("Max FPS", RIGHT_X, y + LINE)?;
     let lanczos = panel("Apply Lanczos filter", LEFT_X, y + 2.0 * LINE)?;
     let trees = panel("Sharper trees", RIGHT_X, y + 2.0 * LINE)?;
+    let tab = panel("Tab to enrage wave", LEFT_X, y + 3.0 * LINE)?;
 
     // the chosen value: a panel's text (it brings the game's font), right
     // of the label, and an arrow in the panel's box
@@ -184,11 +189,11 @@ fn build() -> RF<Option<Parts>> {
     set(arrow, "y", Val::num(5.0))?;
     call(fps, "addChild", &[arrow])?;
 
-    for item in [title, vsync, fps, lanczos, trees] {
+    for item in [title, vsync, fps, lanczos, trees, tab] {
         call(items, "push", &[item])?;
         call(cnt, "addChild", &[item])?;
     }
-    set(scr, "vpYMax", Val::num((y + 2.0 * LINE - VIEW).max(0.0)))?;
+    set(scr, "vpYMax", Val::num((y + 3.0 * LINE - VIEW).max(0.0)))?;
     call(scr, "renderViewport", &[])?;
 
     // the list of choices, over a ground that hides what is below
@@ -213,12 +218,15 @@ fn build() -> RF<Option<Parts>> {
     on(get(fps, "plate")?, "click", false, "limit clicked", fps_clicked)?;
     on(get(lanczos, "plate")?, "click", false, "lanczos clicked", lanczos_clicked)?;
     on(get(trees, "plate")?, "click", false, "trees clicked", trees_clicked)?;
+    on(get(tab, "plate")?, "click", false, "tab clicked", tab_clicked)?;
     // a press anywhere else closes the list (on the stage itself there is
     // no capture phase)
     let stage = Val::obj(display::player().stage);
     on(stage, "mouseDown", true, "pressed", pressed)?;
     on(stage, "mouseDown", false, "pressed", pressed)?;
-    Ok(Some(Parts { mc, scr, vsync, fps, lanczos, trees, value, list, rows }))
+    on(stage, "keyDown", false, "key down", key_down)?;
+    on(stage, "keyUp", false, "key up", key_up)?;
+    Ok(Some(Parts { mc, scr, vsync, fps, lanczos, trees, tab, value, list, rows }))
 }
 
 /// Show the current settings.
@@ -227,6 +235,7 @@ fn show(p: &Parts) -> RF<()> {
     call(get(p.vsync, "btn")?, "gotoAndStop", &frame(settings::vsync()))?;
     call(get(p.lanczos, "btn")?, "gotoAndStop", &frame(settings::lanczos()))?;
     call(get(p.trees, "btn")?, "gotoAndStop", &frame(settings::sharp_trees()))?;
+    call(get(p.tab, "btn")?, "gotoAndStop", &frame(settings::tab_enrage()))?;
     set(p.value, "text", text(&settings::fps_label(settings::max_fps())))?;
     // text fields keep 2 pixels around their text
     let w = num(p.value, "textWidth")?;
@@ -280,6 +289,14 @@ fn trees_clicked(_: Val, _: &[Val]) -> R {
     Ok(Val::UNDEF)
 }
 
+fn tab_clicked(_: Val, _: &[Val]) -> R {
+    if let Some(p) = state().parts {
+        settings::set_tab_enrage(!settings::tab_enrage());
+        show(&p)?;
+    }
+    Ok(Val::UNDEF)
+}
+
 fn fps_clicked(_: Val, _: &[Val]) -> R {
     if let Some(p) = state().parts {
         toggle_list(&p, !state().open)?;
@@ -311,6 +328,141 @@ fn pressed(_: Val, args: &[Val]) -> R {
         toggle_list(&p, false)?;
     }
     Ok(Val::UNDEF)
+}
+
+// ------------------------------------------------------------------ Tab on a wave stone
+
+const TAB: u32 = 9;
+
+fn key_down(_: Val, args: &[Val]) -> R {
+    let Some(&e) = args.first() else { return Ok(Val::UNDEF) };
+    if num(e, "keyCode")? as u32 != TAB || std::mem::replace(&mut state().tab_down, true) {
+        return Ok(Val::UNDEF);
+    }
+    // Alt+Tab and the like belong to the system
+    let held = |name| -> RF<bool> { Ok(get(e, name)? == Val::bool(true)) };
+    if settings::tab_enrage() && !held("altKey")? && !held("ctrlKey")? {
+        check(enrage_hovered());
+    }
+    Ok(Val::UNDEF)
+}
+
+fn key_up(_: Val, args: &[Val]) -> R {
+    if let Some(&e) = args.first() {
+        if num(e, "keyCode")? as u32 == TAB {
+            state().tab_down = false;
+        }
+    }
+    Ok(Val::UNDEF)
+}
+
+fn index(array: Val, i: u32) -> R {
+    props::get_rt(array, &NsSpec::One(NS_PUBLIC), Val::uint(i))
+}
+
+/// The wave stone under the pointer (their place in the list on screen).
+fn hovered_stone(stones: Val) -> RF<Option<u32>> {
+    let p = display::player();
+    let mut o = input::pick(p.mouse_x, p.mouse_y);
+    let n = num(stones, "length")? as u32;
+    while !o.is_null() {
+        for i in 0..n {
+            if index(stones, i)?.obj_ptr() == o {
+                return Ok(Some(i));
+            }
+        }
+        o = disp(unsafe { &*o }).parent;
+    }
+    Ok(None)
+}
+
+/// Enrage the wave under the pointer as Shift-dropped grade 1 gem bombs
+/// would, as many as the gem bomb counter says, for their mana. No gem of
+/// the player's is used. The game's own code does the enraging.
+fn enrage_hovered() -> RF<()> {
+    let core = get(class(GAME, "GV")?, "ingameCore")?;
+    if core.is_nullish() || get(core, "isGuiLocked")? == Val::bool(true) || get(core, "isFirstStageTutorialRunning")? == Val::bool(true) {
+        return Ok(());
+    }
+    // the gem bomb is not available on every field
+    if index(get(core, "arrIsSpellBtnVisible")?, 12)? != Val::bool(true) {
+        return Ok(());
+    }
+    let Some(stone) = hovered_stone(get(core, "cnt.mcIngameFrame.warkStones")?)? else { return Ok(()) };
+    let wave = stone as f64 + call(get(core, "currentWark")?, "g", &[])?.numv() + 1.0;
+    // the stones also stand for sparks, which are not enraged
+    let target = index(get(core, "warks")?, wave as u32)?;
+    let wave_class = class(&format!("{GAME}.entity"), "Wave")?;
+    let Some(&ObjKind::Class(wave_class)) = wave_class.as_obj().map(|o| &o.kind) else { return Ok(()) };
+    if !props::is_type(target, wave_class) {
+        return Ok(());
+    }
+
+    // grade 1 is the game's grade 0
+    let price = index(get(core, "gemCreatingBaseManaCosts")?, 0)?.numv();
+    let count = num(core, "gemBombPrototypeModeAmount")?;
+    if call(core, "getMana", &[])?.numv() < price * count {
+        return not_enough_mana(count > 1.0);
+    }
+    // its colour only tints the flash
+    let kind = get(class(&format!("{GAME}.constants"), "GemComponentType")?, "CRITHIT")?;
+    let gem = call(get(class(GAME, "GV")?, "ingameCreator")?, "createGem", &[Val::num(0.0), kind, Val::bool(false)])?;
+
+    // a click with Shift held
+    let (yes, no, zero) = (Val::bool(true), Val::bool(false), Val::num(0.0));
+    let click = make("flash.events", "MouseEvent", &[text("click"), yes, no, zero, zero, Val::NULL, no, no, yes])?;
+    let button = get(core, "cnt.mcIngameFrame.btnCastThrow.frameSelected")?;
+    let look = get(button, "currentFrame")?;
+    let status = get(core, "actionStatus")?;
+    let slot = get(core, "selectedSlotNum")?;
+    let slots = get(core, "inventorySlots")?;
+    let public = NsSpec::One(NS_PUBLIC);
+    // the game bombs with the gem in the selected slot: ours stands there
+    // for the length of the call
+    let kept = index(slots, 0)?;
+    props::set_rt(slots, &public, Val::uint(0), gem, false)?;
+    let cast = (|| -> RF<()> {
+        set(core, "actionStatus", get(class(&format!("{GAME}.constants"), "ActionStatus")?, "CAST_GEMBOMB_INITIATED")?)?;
+        set(core, "selectedSlotNum", Val::num(0.0))?;
+        // frame 2: the gem is copied, not thrown away
+        call(button, "gotoAndStop", &[Val::int(2)])?;
+        call(get(core, "spellCaster")?, "castEnrageWave", &[Val::num(wave), click])?;
+        Ok(())
+    })();
+    props::set_rt(slots, &public, Val::uint(0), kept, false)?;
+    set(core, "actionStatus", status)?;
+    set(core, "selectedSlotNum", slot)?;
+    call(button, "gotoAndStop", &[look])?;
+    // our gem's picture must not stay on the screen
+    let mc = get(gem, "mc")?;
+    if !mc.is_nullish() {
+        let parent = get(mc, "parent")?;
+        if !parent.is_nullish() {
+            call(parent, "removeChild", &[mc])?;
+        }
+    }
+    // the wave's panel was drawn naming our gem as the selected one
+    set(core, "lastShownWarkId", Val::num(f64::NAN))?;
+    call(get(core, "infoPanelRenderer")?, "renderInfoPanel", &[])?;
+    cast
+}
+
+/// The game's own complaint, at the pointer.
+fn not_enough_mana(several: bool) -> RF<()> {
+    let gv = class(GAME, "GV")?;
+    call(class(GAME, "SB")?, "playSound", &[text("sndalert")])?;
+    let main = get(gv, "main")?;
+    let (x, y) = (num(main, "mouseX")?, num(main, "mouseY")?);
+    let y = if y < 60.0 { y + 30.0 } else { y - 20.0 };
+    let random = || -> RF<f64> { Ok(call(class("", "Math")?, "random", &[])?.numv() * 3.0) };
+    let words = if several { "Not enough mana for multidrop" } else { "Not enough mana" };
+    let n = Val::num;
+    call(
+        get(gv, "vfxEngine")?,
+        "createFloatingText",
+        &[n(x), n(y), text(words), Val::int(16768392), n(12.0), text("center"), n(random()? - 1.5), n(-4.0 - random()?), n(0.0), n(0.55), n(12.0), n(0.0), n(1000.0)],
+    )?;
+    Ok(())
 }
 
 // ------------------------------------------------------------------ every frame
@@ -383,6 +535,8 @@ fn update(p: &Parts, shown: bool) -> RF<()> {
         show_info(p, "Enlarges the game's low-resolution pictures (such as the battlefield ground) smoothly with a Lanczos filter, instead of as blocky squares.\n\nPictures already made keep their look until the game makes them again (for example, at the next battle)")?;
     } else if lit(p.trees)? {
         show_info(p, "Draws the battlefield's trees at the screen's full resolution.\n\nWhen off, trees are drawn at the game's own resolution and enlarged like the ground around them, so the whole battlefield has the same look.\n\nTakes effect at the next battle")?;
+    } else if lit(p.tab)? {
+        show_info(p, "Press tab to enrage a wave. The amount enraged is based on the gem bomb counter.")?;
     }
     Ok(())
 }
