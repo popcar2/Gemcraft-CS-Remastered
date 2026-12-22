@@ -511,40 +511,23 @@ unsafe extern "system" fn win32_wndproc(
                 return 1;
             }
         }
-        WM_LBUTTONDOWN => {
+        // At the message's own position: a simulated click may come without a
+        // WM_MOUSEMOVE to it.
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+            payload.mouse_x = GET_X_LPARAM(lparam) as f32 * payload.mouse_scale;
+            payload.mouse_y = GET_Y_LPARAM(lparam) as f32 * payload.mouse_scale;
             let mouse_x = payload.mouse_x;
             let mouse_y = payload.mouse_y;
-            event_handler.mouse_button_down_event(MouseButton::Left, mouse_x, mouse_y);
-        }
-        WM_RBUTTONDOWN => {
-            let mouse_x = payload.mouse_x;
-            let mouse_y = payload.mouse_y;
-
-            event_handler.mouse_button_down_event(MouseButton::Right, mouse_x, mouse_y);
-        }
-        WM_MBUTTONDOWN => {
-            let mouse_x = payload.mouse_x;
-            let mouse_y = payload.mouse_y;
-
-            event_handler.mouse_button_down_event(MouseButton::Middle, mouse_x, mouse_y);
-        }
-        WM_LBUTTONUP => {
-            let mouse_x = payload.mouse_x;
-            let mouse_y = payload.mouse_y;
-
-            event_handler.mouse_button_up_event(MouseButton::Left, mouse_x, mouse_y);
-        }
-        WM_RBUTTONUP => {
-            let mouse_x = payload.mouse_x;
-            let mouse_y = payload.mouse_y;
-
-            event_handler.mouse_button_up_event(MouseButton::Right, mouse_x, mouse_y);
-        }
-        WM_MBUTTONUP => {
-            let mouse_x = payload.mouse_x;
-            let mouse_y = payload.mouse_y;
-
-            event_handler.mouse_button_up_event(MouseButton::Middle, mouse_x, mouse_y);
+            let button = match umsg {
+                WM_LBUTTONDOWN | WM_LBUTTONUP => MouseButton::Left,
+                WM_RBUTTONDOWN | WM_RBUTTONUP => MouseButton::Right,
+                _ => MouseButton::Middle,
+            };
+            if matches!(umsg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+                event_handler.mouse_button_down_event(button, mouse_x, mouse_y);
+            } else {
+                event_handler.mouse_button_up_event(button, mouse_x, mouse_y);
+            }
         }
 
         WM_MOUSEMOVE => {
@@ -744,8 +727,8 @@ unsafe extern "system" fn win32_wndproc(
             return DefWindowProcW(hwnd, umsg, wparam, lparam);
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
-            let keycode_raw = HIWORD(lparam as _) as u32 & 0x1FF;
-            let keycode = keycodes::translate_keycode(keycode_raw);
+            let scancode = HIWORD(lparam as _) as u32 & 0x1FF;
+            let keycode = keycodes::translate_key(wparam as u32, scancode);
             let mods = key_mods();
             let repeat = !!(lparam & 0x40000000) != 0;
             event_handler.key_down_event(keycode, mods, repeat);
@@ -753,8 +736,8 @@ unsafe extern "system" fn win32_wndproc(
             return DefWindowProcW(hwnd, umsg, wparam, lparam);
         }
         WM_KEYUP | WM_SYSKEYUP => {
-            let keycode = HIWORD(lparam as _) as u32 & 0x1FF;
-            let keycode = keycodes::translate_keycode(keycode);
+            let scancode = HIWORD(lparam as _) as u32 & 0x1FF;
+            let keycode = keycodes::translate_key(wparam as u32, scancode);
             let mods = key_mods();
             event_handler.key_up_event(keycode, mods);
             // IMPORTANT: Pass to DefWindowProc for IME to work properly
@@ -946,6 +929,7 @@ unsafe fn set_icon(wnd: HWND, icon: &Icon) {
 
 unsafe fn create_window(
     window_title: &str,
+    window_class: &str,
     fullscreen: bool,
     resizable: bool,
     width: i32,
@@ -960,7 +944,7 @@ unsafe fn create_window(
     wndclassw.hCursor = LoadCursorW(NULL as _, IDC_ARROW);
     wndclassw.hIcon = LoadIconW(NULL as _, IDI_WINLOGO);
     wndclassw.hbrBackground = GetStockObject(BLACK_BRUSH as i32) as HBRUSH;
-    let class_name = "MINIQUADAPP\0".encode_utf16().collect::<Vec<u16>>();
+    let class_name = window_class.encode_utf16().chain([0]).collect::<Vec<u16>>();
     wndclassw.lpszClassName = class_name.as_ptr() as _;
     wndclassw.cbWndExtra = std::mem::size_of::<*mut std::ffi::c_void>() as i32;
     RegisterClassW(&wndclassw);
@@ -998,7 +982,7 @@ unsafe fn create_window(
     AdjustWindowRectEx(&rect as *const _ as _, win_style, false as _, win_ex_style);
     let win_width = rect.right - rect.left;
     let win_height = rect.bottom - rect.top;
-    let class_name = "MINIQUADAPP\0".encode_utf16().collect::<Vec<u16>>();
+    let class_name = window_class.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let mut window_name = window_title.encode_utf16().collect::<Vec<u16>>();
     window_name.push(0);
     let hwnd = CreateWindowExW(
@@ -1213,6 +1197,7 @@ where
         }
         let (wnd, dc) = create_window(
             &conf.window_title,
+            conf.platform.windows_class,
             conf.fullscreen,
             conf.window_resizable,
             conf.window_width as _,

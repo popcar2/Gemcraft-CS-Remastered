@@ -178,6 +178,9 @@ pub struct Platform {
     // https://unix.stackexchange.com/questions/494169/
     pub linux_wm_class: &'static str,
 
+    /// The window's class name on Windows. Other programs find a window by it.
+    pub windows_class: &'static str,
+
     /// Whether to automatically setup the panic hook for Android.
     /// Set this to false if your app does its own panic_hook setup to avoid conflicts.
     pub android_panic_hook: bool,
@@ -196,6 +199,7 @@ impl Default for Platform {
             framebuffer_alpha: false,
             wayland_decorations: WaylandDecorations::default(),
             linux_wm_class: "miniquad-application",
+            windows_class: "MINIQUADAPP",
             android_panic_hook: true,
         }
     }

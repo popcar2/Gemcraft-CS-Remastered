@@ -60,7 +60,7 @@ impl X11Display {
         match event.type_0 {
             2 => {
                 let keycode = event.xkey.keycode as libc::c_int;
-                let key = keycodes::translate_key(&mut self.libx11, self.display, keycode);
+                let key = keycodes::translate_key(&mut self.libx11, &event.xkey);
                 let repeat = self.repeated_keycodes[(keycode & 0xff) as usize];
                 self.repeated_keycodes[(keycode & 0xff) as usize] = true;
                 let mods = keycodes::translate_mod(event.xkey.state as libc::c_int);
@@ -82,7 +82,7 @@ impl X11Display {
             }
             3 => {
                 let keycode = event.xkey.keycode;
-                let key = keycodes::translate_key(&mut self.libx11, self.display, keycode as _);
+                let key = keycodes::translate_key(&mut self.libx11, &event.xkey);
                 self.repeated_keycodes[(keycode & 0xff) as usize] = false;
                 let mods = keycodes::translate_mod(event.xkey.state as libc::c_int);
                 event_handler.key_up_event(key, mods);
@@ -236,6 +236,11 @@ impl X11Display {
             }
             // SelectionClear
             29 => {}
+            // the keyboard layout changed (MappingNotify): XLookupString keeps
+            // a copy of it
+            34 => {
+                (self.libx11.XRefreshKeyboardMapping)(event);
+            }
             17 => {}
 
             // GenericEvent

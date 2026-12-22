@@ -3,18 +3,68 @@
 //!
 //! All the data entries in this file came from sokol_app.h
 
-use super::{Display, LibX11};
+use super::libx11::{KeySym, ShiftMask, XKeyEvent};
+use super::LibX11;
 use crate::event::{KeyCode, KeyMods, MouseButton};
 use crate::native::linux_x11::libx11::LibXkbCommon;
 
-pub unsafe fn translate_key(libx11: &mut LibX11, display: *mut Display, scancode: i32) -> KeyCode {
-    let mut dummy: libc::c_int = 0;
-    let keysyms =
-        (libx11.XGetKeyboardMapping)(display, scancode as _, 1 as libc::c_int, &mut dummy);
-    assert!(!keysyms.is_null());
+/// The key of a KeyPress or KeyRelease: what the active layout has there.
+///
+/// The game's keys are Latin letters, digits and a few more, and some layouts
+/// do not have them on a plain press. As on Windows, a key is then the digit
+/// it types with Shift (AZERTY), or what is there on a US keyboard, unless
+/// some other key of the layout is that one (Cyrillic, Greek and others).
+pub unsafe fn translate_key(libx11: &mut LibX11, event: &XKeyEvent) -> KeyCode {
+    // the keysym, with nothing held but the layout's group (bits 13 and 14)
+    let group = event.state & 0x6000;
+    let mut typed = |keycode: u32, held: u32| {
+        let mut e = *event;
+        e.keycode = keycode;
+        e.state = group | held;
+        let mut keysym: KeySym = 0;
+        (libx11.XLookupString)(&mut e, std::ptr::null_mut(), 0, &mut keysym, std::ptr::null_mut());
+        keysym
+    };
+    key_of(event.keycode, |k| typed(k, 0), |k| typed(k, ShiftMask as u32))
+}
 
-    let keysym = *keysyms.offset(0 as libc::c_int as isize);
-    (libx11.XFree)(keysyms as *mut libc::c_void);
+/// See `translate_key`. `plain` and `shifted`: the keysym a keycode types.
+fn key_of(keycode: u32, mut plain: impl FnMut(u32) -> KeySym, mut shifted: impl FnMut(u32) -> KeySym) -> KeyCode {
+    let digit = |c: KeySym| (48..=57).contains(&c);
+    let letter_or_digit = |c: KeySym| digit(c) || (97..=122).contains(&c);
+    let here = plain(keycode);
+    // (0xFF00 and up: the numpad, Enter, Shift, the arrows and so on)
+    if letter_or_digit(here) || here >= 0xFF00 && here <= 0xFFFF {
+        return keycode_of(here);
+    }
+    // (AZERTY's period is with Shift too)
+    let with_shift = shifted(keycode);
+    if digit(with_shift) || with_shift == '.' as KeySym {
+        return keycode_of(with_shift);
+    }
+    let us = us_keysym(keycode);
+    let mut only_there = |c: KeySym| {
+        let on_shift = digit(c) || c == '.' as KeySym;
+        !(8..=255).any(|k| plain(k) == c || on_shift && shifted(k) == c)
+    };
+    // a letter or digit goes before the punctuation some layouts have there
+    match us {
+        Some(us) if letter_or_digit(us) && only_there(us) => keycode_of(us),
+        _ => match (keycode_of(here), us) {
+            (KeyCode::Unknown, Some(us)) if only_there(us) => keycode_of(us),
+            (key, _) => key,
+        },
+    }
+}
+
+/// What a US keyboard types with a key, by its place (X11's keycodes are the
+/// kernel's, plus 8): letters, digits and what is between them.
+fn us_keysym(keycode: u32) -> Option<KeySym> {
+    let row = |first: u32, keys: &[u8]| keycode.checked_sub(first).and_then(|i| keys.get(i as usize)).map(|&c| c as KeySym);
+    row(10, b"1234567890-=").or_else(|| row(24, b"qwertyuiop[]")).or_else(|| row(38, b"asdfghjkl;'`")).or_else(|| row(51, b"\\zxcvbnm,./"))
+}
+
+fn keycode_of(keysym: KeySym) -> KeyCode {
     match keysym {
         65307 => KeyCode::Escape,
         65289 => KeyCode::Tab,

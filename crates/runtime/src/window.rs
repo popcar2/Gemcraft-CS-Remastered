@@ -1155,13 +1155,15 @@ pub fn run(o: WindowOptions, boot: Box<dyn FnOnce() -> Result<(), String> + Send
     // the game's code may recurse deeply
     std::thread::Builder::new().name("game".into()).stack_size(64 << 20).spawn(move || game.run(boot)).expect("could not start the game thread");
     let conf = conf::Conf {
-        window_title: "GemCraft: Chasing Shadows".to_string(),
+        // The title, and below the class of the original game's window (Adobe
+        // AIR's): tools for the game, such as WGemCombiner, find it by both
+        window_title: "GemCraft Chasing Shadows".to_string(),
         window_width: o.width,
         window_height: o.height,
         high_dpi: true,
         fullscreen: o.fullscreen,
         window_resizable: true,
-        platform: conf::Platform { swap_interval: Some(settings::vsync() as i32), linux_wm_class: WM_CLASS, ..Default::default() },
+        platform: conf::Platform { swap_interval: Some(settings::vsync() as i32), linux_wm_class: WM_CLASS, windows_class: "ApolloRuntimeContentWindow", ..Default::default() },
         icon: game_icon().or(conf::Conf::default().icon),
         ..Default::default()
     };

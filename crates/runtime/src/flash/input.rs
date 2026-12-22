@@ -7,7 +7,7 @@ use super::events::{dispatch, new_event};
 use super::*;
 use crate::gc::Marker;
 
-/// GCCS_TRACE_INPUT=1 prints every mouse event and its target.
+/// GCCS_TRACE_INPUT=1 prints every mouse event and its target, and every key.
 fn trace_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("GCCS_TRACE_INPUT").is_some())
@@ -361,6 +361,9 @@ fn handle(i: Input) {
             let p = player();
             let target = if alive(p.focus) { p.focus } else { p.stage };
             let ty = if down { "keyDown" } else { "keyUp" };
+            if trace_on() {
+                eprintln!("[input] {ty} {code}");
+            }
             let (e, d) = new_event(cls().keyboard_event, ty, true);
             d.key_code = code;
             d.char_code = char_code;

@@ -905,6 +905,7 @@ crate::declare_module!(
     pub fn XPending(*mut Display) -> c_int,
     pub fn XNextEvent(*mut Display, *mut XEvent) -> c_int,
     pub fn XGetKeyboardMapping(*mut Display, KeyCode, c_int, *mut c_int) -> *mut KeySym,
+    pub fn XRefreshKeyboardMapping(*mut XEvent) -> c_int,
     pub fn XGetWindowProperty(*mut Display, Window, Atom, c_long, c_long, c_int, Atom, *mut Atom, *mut c_int, *mut c_ulong, *mut c_ulong, *mut *mut c_uchar) -> c_int,
     pub fn XDeleteProperty(*mut Display, Window, Atom) -> c_int,
     pub fn XFree(*mut c_void) -> c_int,
