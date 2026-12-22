@@ -22,10 +22,13 @@ struct State {
     steam: Option<Steam>,
     /// unlocks waiting for the client
     pending: Vec<String>,
+    /// when to try them again (the client may refuse one for good, and
+    /// each try is a call into it)
+    retry_at: Option<std::time::Instant>,
     checked: bool,
 }
 
-static mut STATE: State = State { steam: None, pending: Vec::new(), checked: false };
+static mut STATE: State = State { steam: None, pending: Vec::new(), retry_at: None, checked: false };
 static mut ENABLED: bool = true;
 static mut GAME_DIR: Option<PathBuf> = None;
 
@@ -96,6 +99,9 @@ pub fn tick() {
             eprintln!("[steam] unlock {id}: {}", if ok { "accepted" } else { "refused" });
         }
     }
+    if s.pending.is_empty() || s.retry_at.is_some_and(|t| std::time::Instant::now() < t) {
+        return;
+    }
     s.pending.retain(|id| {
         let sent = st.set_achievement(id);
         if sent {
@@ -103,6 +109,7 @@ pub fn tick() {
         }
         !sent
     });
+    s.retry_at = (!s.pending.is_empty()).then(|| std::time::Instant::now() + std::time::Duration::from_secs(10));
 }
 
 fn set_achievement(id: String) -> bool {

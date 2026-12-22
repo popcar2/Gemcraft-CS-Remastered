@@ -101,14 +101,63 @@ impl Axis {
 
 #[inline(always)]
 fn unpack(p: u32) -> [f32; 4] {
-    [(p >> 24) as f32, ((p >> 16) & 255) as f32, ((p >> 8) & 255) as f32, (p & 255) as f32]
+    // (blue, green, red, alpha: the order of the bytes)
+    p.to_le_bytes().map(|b| b as f32)
 }
 
 #[inline(always)]
 fn pack(c: [f32; 4]) -> u32 {
-    let a = c[0].round().clamp(0.0, 255.0);
+    let a = c[3].round().clamp(0.0, 255.0);
     let ch = |v: f32| v.round().clamp(0.0, a) as u32;
-    ((a as u32) << 24) | (ch(c[1]) << 16) | (ch(c[2]) << 8) | ch(c[3])
+    ((a as u32) << 24) | (ch(c[2]) << 16) | (ch(c[1]) << 8) | ch(c[0])
+}
+
+crate::simd::wide! {
+    /// acc += wt * the channels of `px`. (An empty pixel adds a zero, which
+    /// changes no sum: none is ever -0.)
+    fn add_row(acc: &mut [[f32; 4]], px: &[u32], wt: f32) {
+        for (acc, p) in acc.iter_mut().zip(px) {
+            let b = p.to_le_bytes();
+            for ch in 0..4 {
+                acc[ch] += wt * b[ch] as i32 as f32;
+            }
+        }
+    }
+}
+
+/// The output pixels of `row` from the weighted source columns `tmp`
+/// (column `lo` first), two at a time: how many it made (all, or all but
+/// one). The same sums in the same order as one at a time.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn across_avx2(tmp: &[[f32; 4]], lo: usize, xs: &Axis, out: &mut [u32]) -> usize {
+    use std::arch::x86_64::*;
+    let (pairs, _) = out.as_chunks_mut::<2>();
+    let n = pairs.len() * 2;
+    let (zero, half, top) = (_mm256_setzero_ps(), _mm256_set1_ps(0.5), _mm256_set1_ps(255.0));
+    for (k, o) in pairs.iter_mut().enumerate() {
+        let ((ia, wa), (ib, wb)) = (xs.taps(2 * k), xs.taps(2 * k + 1));
+        let mut c = zero;
+        for t in 0..TAPS {
+            let col = |i: u32| _mm_loadu_ps(tmp[i as usize - lo].as_ptr());
+            let s = _mm256_insertf128_ps(_mm256_castps128_ps256(col(ia[t])), col(ib[t]), 1);
+            let w = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(wa[t])), _mm_set1_ps(wb[t]), 1);
+            c = _mm256_add_ps(c, _mm256_mul_ps(w, s));
+        }
+        // each channel within 0..=255, then rounded, halves up (as `round`
+        // does above 0): the part cut off tells
+        let c = _mm256_min_ps(_mm256_max_ps(c, zero), top);
+        let whole = _mm256_cvttps_epi32(c);
+        let up = _mm256_cmp_ps(_mm256_sub_ps(c, _mm256_cvtepi32_ps(whole)), half, _CMP_GE_OQ);
+        let v = _mm256_sub_epi32(whole, _mm256_castps_si256(up));
+        // no color above alpha
+        let v = _mm256_min_epi32(v, _mm256_shuffle_epi32(v, 0xFF));
+        let p = _mm256_packus_epi32(v, v);
+        let p = _mm256_packus_epi16(p, p);
+        o[0] = _mm_cvtsi128_si32(_mm256_castsi256_si128(p)) as u32;
+        o[1] = _mm_cvtsi128_si32(_mm256_extracti128_si256(p, 1)) as u32;
+    }
+    n
 }
 
 /// One output row: the source rows of its taps (`rows[t]` with weight
@@ -127,17 +176,20 @@ pub fn row(rows: [&[u32]; TAPS], wy: &[f32; TAPS], xs: &Axis, tmp: &mut Vec<[f32
             continue;
         }
         let wt: f32 = rows.iter().zip(wy).filter(|(p, _)| std::ptr::eq(p.as_ptr(), r.as_ptr())).map(|(_, w)| *w).sum();
-        for (acc, &p) in tmp.iter_mut().zip(&r[lo..=hi]) {
-            if p == 0 {
-                continue;
-            }
-            let c = unpack(p);
-            for ch in 0..4 {
-                acc[ch] += wt * c[ch];
-            }
-        }
+        add_row(tmp, &r[lo..=hi], wt);
     }
-    for (k, o) in out.iter_mut().enumerate() {
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::avx2() {
+        // SAFETY: the CPU has AVX2
+        done = unsafe { across_avx2(tmp, lo, xs, out) };
+    }
+    across(tmp, lo, xs, out, done);
+}
+
+/// The output pixels of `row` from the `from`th on, one at a time.
+fn across(tmp: &[[f32; 4]], lo: usize, xs: &Axis, out: &mut [u32], from: usize) {
+    for (k, o) in out.iter_mut().enumerate().skip(from) {
         let (ix, w) = xs.taps(k);
         let mut c = [0.0f32; 4];
         for t in 0..TAPS {
@@ -222,6 +274,49 @@ mod tests {
         assert!(out.iter().all(|&p| p == 0x8040_2010));
         assert_eq!(sample(&px, 16, 16, 3.3, 9.7, false), 0x8040_2010);
         assert_eq!(sample(&px, 16, 16, 0.1, 15.9, true), 0x8040_2010);
+    }
+
+    #[test]
+    fn two_at_a_time_match_one() {
+        let mut r = 0x1234_5679u32;
+        let mut next = || {
+            r ^= r << 13;
+            r ^= r >> 17;
+            r ^= r << 5;
+            r
+        };
+        for _ in 0..400 {
+            let w = 1 + next() % 50;
+            let s = 1.05 + (next() % 1000) as f64 / 300.0;
+            let n = (w as f64 * s) as i32;
+            let xs = Axis::new(0, n, s, w, false);
+            // sums as they come, and ones on and next to a half
+            let tmp: Vec<[f32; 4]> = (0..w).map(|_| std::array::from_fn(|_| match next() % 3 {
+                0 => (next() % 300) as f32 - 20.0,
+                1 => (next() % 256) as f32 + 0.5,
+                _ => next() as f32 / 1.6e7 - 5.0,
+            })).collect();
+            let lo = xs.lo as usize;
+            let tmp = &tmp[lo..];
+            let (mut a, mut b) = (vec![0u32; n as usize], vec![0u32; n as usize]);
+            across(tmp, lo, &xs, &mut b, 0);
+            #[cfg(target_arch = "x86_64")]
+            let done = if crate::simd::avx2() { unsafe { across_avx2(tmp, lo, &xs, &mut a) } } else { 0 };
+            #[cfg(not(target_arch = "x86_64"))]
+            let done = 0;
+            across(tmp, lo, &xs, &mut a, done);
+            assert_eq!(a, b);
+        }
+        for v in [0.49999997f32, 0.5, 1.5, 2.5, 254.49998, 254.5, 255.4, -0.3, 0.0] {
+            let xs = Axis { idx: vec![[0; TAPS]; 2], w: vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]; 2], lo: 0, hi: 0 };
+            let (mut a, mut b) = ([0u32; 2], [0u32; 2]);
+            across(&[[v, 1.0, 2.0, 255.0]], 0, &xs, &mut a, 0);
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd::avx2() {
+                unsafe { across_avx2(&[[v, 1.0, 2.0, 255.0]], 0, &xs, &mut b) };
+                assert_eq!(a, b, "{v}");
+            }
+        }
     }
 
     #[test]

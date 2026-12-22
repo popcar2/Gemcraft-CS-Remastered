@@ -961,7 +961,7 @@ struct Placed {
     on: bool,
     expect: usize,
     done: usize,
-        /// draws of each monster of the run (NO_RUN: cannot be done), and the
+    /// draws of each monster of the run (NO_RUN: cannot be done), and the
     /// numbers
     cnt: Vec<u8>,
     buf: Vec<f64>,
@@ -2605,6 +2605,10 @@ unsafe fn rollback(st: &mut State, run: &Run, k0: usize, f: usize, ck: ([u64; 2]
     }
     if let Some(&(_, s)) = st.dmark.iter().find(|&&(i, _)| i as usize > f) {
         undo(&st.dlog[s as usize..]);
+        // (put back: they run again, in the next batch)
+        for &(i, _) in st.dmark.iter().filter(|&&(i, _)| i as usize > f) {
+            st.plan[k0 + i as usize].kind = K_D;
+        }
     }
     crate::builtins::math::set_rng_state(ck.0);
     for _ in ck.1..st.plan[k0 + f].off as usize {

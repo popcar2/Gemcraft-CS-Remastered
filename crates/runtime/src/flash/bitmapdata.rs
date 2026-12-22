@@ -305,7 +305,7 @@ impl CopyRows {
             let srow = from.row(self.rows[(j - self.rj) as usize] as i32);
             let d = to.row(j, self.ci, self.ci + w);
             if self.run {
-                put_row(d, srow[self.cols[0] as usize..][..w as usize].iter().copied(), self.blend, self.transparent);
+                put_slice(d, &srow[self.cols[0] as usize..][..w as usize], self.blend, self.transparent);
             } else {
                 put_row(d, self.cols.iter().map(|&c| srow[c as usize]), self.blend, self.transparent);
             }
@@ -602,7 +602,7 @@ unsafe fn run_op(raw: &HiRaw, op: &HiOp, b0: i32, b1: i32) {
                 let srow = std::slice::from_raw_parts(src.add(rows[k] as usize * s_w), *s_w);
                 let d = raw.row(rj + k as i32, *ci, ci + w);
                 if *run {
-                    put_row(d, srow[cols[0] as usize..][..w as usize].iter().copied(), *blend, *transparent);
+                    put_slice(d, &srow[cols[0] as usize..][..w as usize], *blend, *transparent);
                 } else {
                     put_row(d, cols.iter().map(|&c| srow[c as usize]), *blend, *transparent);
                 }
@@ -2095,20 +2095,47 @@ fn sample_run(n0: i32, n1: i32, s: f64, off: f64, f: impl Fn(f64) -> Option<u32>
 /// One destination row of copyPixels: `src` gives the source pixel of
 /// each destination pixel.
 #[inline]
-fn put_row(d: &mut [u32], src: impl Iterator<Item = u32>, blend: bool, transparent: bool) {
+fn put_row(d: &mut [u32], mut src: impl Iterator<Item = u32>, blend: bool, transparent: bool) {
     let fill = if transparent { 0 } else { 0xFF00_0000 };
     if blend {
-        for (d, c) in d.iter_mut().zip(src) {
-            // exact shortcuts of blend_over: clear source keeps the
-            // destination, opaque source replaces it
-            if c == 0 {
-                continue;
+        let mut buf = [0u32; 256];
+        for d in d.chunks_mut(256) {
+            let mut n = 0;
+            for (o, c) in buf[..d.len()].iter_mut().zip(&mut src) {
+                *o = c;
+                n += 1;
             }
-            *d = if c >= 0xFF00_0000 { c } else { blend_over(*d, c) } | fill;
+            blend_over_row(&mut d[..n], &buf[..n], fill);
         }
     } else {
         for (d, c) in d.iter_mut().zip(src) {
             *d = c | fill;
+        }
+    }
+}
+
+/// put_row, blending, from a slice.
+#[inline]
+fn put_slice(d: &mut [u32], src: &[u32], blend: bool, transparent: bool) {
+    if blend {
+        blend_over_row(d, src, if transparent { 0 } else { 0xFF00_0000 });
+    } else {
+        put_row(d, src.iter().copied(), blend, transparent);
+    }
+}
+
+crate::simd::wide! {
+    /// blend_over for a row, `fill` set in every pixel changed (a clear
+    /// source pixel changes nothing). Two channels per word: d * 256 / 256
+    /// for a clear source and d / 256 = 0 for an opaque one are what the
+    /// shortcuts give.
+    fn blend_over_row(d: &mut [u32], src: &[u32], fill: u32) {
+        for (d, &c) in d.iter_mut().zip(src) {
+            let inv = 256 - (c >> 24);
+            let rb = ((*d & 0x00FF_00FF).wrapping_mul(inv) >> 8) & 0x00FF_00FF;
+            let ag = ((*d >> 8) & 0x00FF_00FF).wrapping_mul(inv) & 0xFF00_FF00;
+            let out = crate::render::paint::add_sat(rb | ag, c) | fill;
+            *d = if c == 0 { *d } else { out };
         }
     }
 }
@@ -2191,7 +2218,7 @@ fn copy_pixels_hi(dst: &'static mut BmpData, self_copy: bool, src_v: Val, alpha:
     let hw = hi.w as usize;
     for (k, row) in buf.chunks(w).enumerate() {
         let d = &mut hi.px[(rj as usize + k) * hw + ci as usize..][..w];
-        put_row(d, row.iter().copied(), blend, transparent);
+        put_slice(d, row, blend, transparent);
     }
     Ok(())
 }
@@ -3090,6 +3117,25 @@ mod tests {
 
     #[test]
     fn blend_over_opaque_source_replaces() {
+        let mut r = 0x2468_ACE1u32;
+        let mut next = || {
+            r ^= r << 13;
+            r ^= r >> 17;
+            r ^= r << 5;
+            match r % 5 { 0 => 0, 1 => r | 0xFF00_0000, 2 => r & 0x00FF_FFFF, _ => r }
+        };
+        for n in 0..700usize {
+            let (src, dst): (Vec<u32>, Vec<u32>) = (0..n).map(|_| (next(), next())).unzip();
+            for transparent in [true, false] {
+                let fill = if transparent { 0 } else { 0xFF00_0000 };
+                let want: Vec<u32> = dst.iter().zip(&src).map(|(&d, &c)| if c == 0 { d } else { blend_over(d, c) | fill }).collect();
+                let (mut a, mut b) = (dst.clone(), dst.clone());
+                put_slice(&mut a, &src, true, transparent);
+                put_row(&mut b, src.iter().copied(), true, transparent);
+                assert_eq!(a, want);
+                assert_eq!(b, want);
+            }
+        }
         assert_eq!(blend_over(0xFF00_00FF, 0xFFFF_0000), 0xFFFF_0000);
         assert_eq!(blend_over(0xFF00_00FF, 0x0000_0000), 0xFF00_00FF);
     }

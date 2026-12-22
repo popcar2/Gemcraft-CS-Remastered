@@ -80,7 +80,7 @@ fn import_old_folder(dst: &Path) -> bool {
         for e in std::fs::read_dir(&old)?.flatten() {
             let to = top.join(e.file_name());
             if e.file_type()?.is_file() && !to.exists() {
-                std::fs::copy(e.path(), &to)?;
+                copy_whole(&e.path(), &to)?;
                 n += 1;
             }
         }
@@ -88,7 +88,7 @@ fn import_old_folder(dst: &Path) -> bool {
     };
     match copy() {
         Ok(()) => eprintln!("[saves] copied {n} file(s) from {}", old.display()),
-        Err(e) => eprintln!("[saves] could not copy the saves from {}: {e}", old.display()),
+        Err(e) => eprintln!("[saves] could not copy all the saves from {}: {e}", old.display()),
     }
     true
 }
@@ -109,7 +109,7 @@ pub fn import_proton_saves() {
     match copy_missing(&src, &dst) {
         Ok(0) => {}
         Ok(n) => eprintln!("[saves] copied {n} file(s) from the Proton prefix ({})", src.display()),
-        Err(e) => eprintln!("[saves] could not copy the Proton saves from {}: {e}", src.display()),
+        Err(e) => eprintln!("[saves] could not copy all the Proton saves from {}: {e}", src.display()),
     }
 }
 
@@ -131,21 +131,34 @@ fn has_files(d: &Path) -> bool {
     std::fs::read_dir(d).map(|rd| rd.flatten().next().is_some()).unwrap_or(false)
 }
 
+/// A copy of the file `from` at `to`, never half of one.
+fn copy_whole(from: &Path, to: &Path) -> std::io::Result<()> {
+    crate::files::write_whole(to, &std::fs::read(from)?)
+}
+
 /// Copy the files of `src` (recursively) that `dst` lacks. Returns how many.
+/// One that cannot be copied does not keep the others back: the error is
+/// returned once the rest are done.
 fn copy_missing(src: &Path, dst: &Path) -> std::io::Result<usize> {
     let mut n = 0;
+    let mut failed = None;
     std::fs::create_dir_all(dst)?;
     for e in std::fs::read_dir(src)?.flatten() {
         let (from, to) = (e.path(), dst.join(e.file_name()));
         let ty = e.file_type()?;
         if ty.is_dir() {
-            n += copy_missing(&from, &to)?;
+            match copy_missing(&from, &to) {
+                Ok(k) => n += k,
+                Err(e) => failed = failed.or(Some(e)),
+            }
         } else if ty.is_file() && !to.exists() {
-            std::fs::copy(&from, &to)?;
-            n += 1;
+            match copy_whole(&from, &to) {
+                Ok(()) => n += 1,
+                Err(e) => failed = failed.or(Some(e)),
+            }
         }
     }
-    Ok(n)
+    failed.map_or(Ok(n), Err)
 }
 
 fn app_dir() -> PathBuf {
@@ -316,10 +329,8 @@ fn flush(b: &mut ByteArrayData) -> RF<()> {
             if let Some(dir) = f.path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            // write to a temporary file first so a crash never leaves a half-written save
-            let tmp = f.path.with_extension("gccs-tmp");
-            std::fs::write(&tmp, &b.data).map_err(|e| io_error(&format!("Error #3013: {e}")))?;
-            std::fs::rename(&tmp, &f.path).map_err(|e| io_error(&format!("Error #3013: {e}")))?;
+            // (a crash never leaves a half-written save)
+            crate::files::write_whole(&f.path, &b.data).map_err(|e| io_error(&format!("Error #3013: {e}")))?;
         }
     }
     Ok(())
@@ -352,15 +363,21 @@ fn install_file_stream(c: &mut Classes) {
         let mode = arg_string(a, 1)?;
         let b = stream(t)?;
         let existing = std::fs::read(&path);
+        // a file that is there but cannot be read now (another program has
+        // it open) must not be taken for an empty one and written back so
+        let or_new = |r: std::io::Result<Vec<u8>>| match r {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io_error(&format!("Error #3013: {e}"))),
+            r => Ok(r.unwrap_or_default()),
+        };
         let (data, pos, writable) = match mode.as_str() {
             "read" => (existing.map_err(|_| io_error("Error #3003: File or directory does not exist."))?, 0, false),
             "write" => (Vec::new(), 0, true),
             "append" => {
-                let d = existing.unwrap_or_default();
+                let d = or_new(existing)?;
                 let n = d.len();
                 (d, n, true)
             }
-            "update" => (existing.unwrap_or_default(), 0, true),
+            "update" => (or_new(existing)?, 0, true),
             _ => return Err(throw_error(ErrKind::Argument, "Error #2008: Parameter fileMode must be one of the accepted values.")),
         };
         b.data = data;

@@ -178,10 +178,116 @@ pub fn over(dst: u32, src: u32) -> u32 {
     add_sat(rb | ag, src)
 }
 
-#[inline]
-fn add_sat(a: u32, b: u32) -> u32 {
-    let ch = |s: u32| (((a >> s) & 0xFF) + ((b >> s) & 0xFF)).min(255) << s;
-    ch(24) | ch(16) | ch(8) | ch(0)
+/// The channels added, each at most 255 (two channels per word, a carry
+/// into bit 8 of one filling its low byte).
+#[inline(always)]
+pub fn add_sat(a: u32, b: u32) -> u32 {
+    let sum = |a: u32, b: u32| {
+        let s = (a & 0x00FF_00FF) + (b & 0x00FF_00FF);
+        let c = (s >> 8) & 0x0001_0001;
+        (s | ((c << 8) - c)) & 0x00FF_00FF
+    };
+    sum(a, b) | sum(a >> 8, b >> 8) << 8
+}
+
+/// `over` without its shortcuts, for loops the compiler vectorizes. The
+/// same results: with alpha 255 nothing of the destination is left, and an
+/// empty source leaves (d * 255 + 128) / 255 rounded = d.
+#[inline(always)]
+fn over_plain(dst: u32, src: u32) -> u32 {
+    let inv = 255 - (src >> 24);
+    let rb = (dst & 0x00FF_00FF) * inv + 0x0080_0080;
+    let rb = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let ag = ((dst >> 8) & 0x00FF_00FF) * inv + 0x0080_0080;
+    let ag = (ag + ((ag >> 8) & 0x00FF_00FF)) & 0xFF00_FF00;
+    add_sat(rb | ag, src)
+}
+
+crate::simd::wide! {
+    /// `over` for a row.
+    pub fn over_row(dst: &mut [u32], src: &[u32]) {
+        for (d, &s) in dst.iter_mut().zip(src) {
+            *d = over_plain(*d, s);
+        }
+    }
+
+    /// `over` for a row through coverage (`put_fast` where it is above 0):
+    /// whole coverage scales by 256/256, none makes the source empty.
+    fn over_cov_row(dst: &mut [u32], cov: &[f32], src: &[u32]) {
+        for ((d, &k), &c) in dst.iter_mut().zip(cov).zip(src) {
+            *d = over_plain(*d, scale_plain(c, cov_256(k)));
+        }
+    }
+
+    /// A row of source pixels through coverage, for a blend after it.
+    fn scale_cov_row(src: &mut [u32], cov: &[f32]) {
+        for (c, &k) in src.iter_mut().zip(cov) {
+            *c = scale_plain(*c, cov_256(k));
+        }
+    }
+}
+
+/// Coverage in 1/256 steps, as `put_fast` takes it.
+#[inline(always)]
+fn cov_256(k: f32) -> u32 {
+    (k.max(0.0).min(1.0) * 256.0) as i32 as u32
+}
+
+/// `scale` for k up to 256, without its shortcut.
+#[inline(always)]
+fn scale_plain(p: u32, k: u32) -> u32 {
+    let rb = ((p & 0x00FF_00FF).wrapping_mul(k) >> 8) & 0x00FF_00FF;
+    let ag = ((p >> 8) & 0x00FF_00FF).wrapping_mul(k) & 0xFF00_FF00;
+    rb | ag
+}
+
+/// `blend` for a row, in any mode.
+pub fn blend_row(mode: u8, dst: &mut [u32], src: &[u32]) {
+    match mode {
+        B_NORMAL | B_LAYER => over_row(dst, src),
+        B_MULTIPLY => multiply_row(dst, src),
+        B_SCREEN => blend_row_int::<B_SCREEN>(dst, src),
+        B_LIGHTEN => blend_row_int::<B_LIGHTEN>(dst, src),
+        B_DARKEN => blend_row_int::<B_DARKEN>(dst, src),
+        B_DIFFERENCE => blend_row_int::<B_DIFFERENCE>(dst, src),
+        B_SUBTRACT => blend_row_int::<B_SUBTRACT>(dst, src),
+        B_INVERT => blend_row_int::<B_INVERT>(dst, src),
+        B_OVERLAY => blend_row_int::<B_OVERLAY>(dst, src),
+        B_HARDLIGHT => blend_row_int::<B_HARDLIGHT>(dst, src),
+        B_ADD => add_row(dst, src),
+        _ => dst.iter_mut().zip(src).for_each(|(d, &s)| *d = blend(mode, *d, s)),
+    }
+}
+
+crate::simd::wide! {
+    fn add_row(dst: &mut [u32], src: &[u32]) {
+        for (d, &s) in dst.iter_mut().zip(src) {
+            *d = add_sat(*d, s);
+        }
+    }
+}
+
+/// `blend_row` for the modes `blend` works out in whole numbers.
+fn blend_row_int<const MODE: u8>(dst: &mut [u32], src: &[u32]) {
+    #[inline(always)]
+    fn body<const MODE: u8>(dst: &mut [u32], src: &[u32]) {
+        for (d, &s) in dst.iter_mut().zip(src) {
+            let out = blend_int(MODE, *d, s);
+            *d = if s >> 24 == 0 { *d } else { out };
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        unsafe fn avx2<const MODE: u8>(dst: &mut [u32], src: &[u32]) {
+            body::<MODE>(dst, src)
+        }
+        if crate::simd::avx2() {
+            // SAFETY: the CPU has AVX2
+            return unsafe { avx2::<MODE>(dst, src) };
+        }
+    }
+    body::<MODE>(dst, src)
 }
 
 // ------------------------------------------------------------------ blend modes
@@ -216,40 +322,47 @@ pub fn blend(mode: u8, d: u32, s: u32) -> u32 {
             if s >> 24 == 0 {
                 return d;
             }
-            let (sa, da) = ((s >> 24) as i32, (d >> 24) as i32);
-            let ch = |sh: u32| -> u32 {
-                let (sc, dc) = (((s >> sh) & 0xFF) as i32, ((d >> sh) & 0xFF) as i32);
-                let both = match mode {
-                    B_MULTIPLY => sc * dc,
-                    B_SCREEN => sc * da + dc * sa - sc * dc,
-                    B_LIGHTEN => (sc * da).max(dc * sa),
-                    B_DARKEN => (sc * da).min(dc * sa),
-                    B_DIFFERENCE => (sc * da - dc * sa).abs(),
-                    B_SUBTRACT => (dc * sa - sc * da).max(0),
-                    B_INVERT => (da - dc) * sa,
-                    B_OVERLAY => {
-                        if 2 * dc <= da {
-                            2 * sc * dc
-                        } else {
-                            sa * da - 2 * (da - dc) * (sa - sc)
-                        }
-                    }
-                    B_HARDLIGHT => {
-                        if 2 * sc <= sa {
-                            2 * sc * dc
-                        } else {
-                            sa * da - 2 * (da - dc) * (sa - sc)
-                        }
-                    }
-                    _ => sc * da,
-                };
-                let n = if mode == B_INVERT { both + dc * (255 - sa) } else { both + sc * (255 - da) + dc * (255 - sa) };
-                ((n.clamp(0, 255 * 255) + 127) / 255) as u32
-            };
-            let a = if mode == B_INVERT { da as u32 } else { ((sa * 255 + da * 255 - sa * da + 127) / 255) as u32 };
-            (a << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+            blend_int(mode, d, s)
         }
     }
+}
+
+/// `blend` in the modes it works out in whole numbers, for a source with
+/// any alpha above 0.
+#[inline(always)]
+fn blend_int(mode: u8, d: u32, s: u32) -> u32 {
+    let (sa, da) = ((s >> 24) as i32, (d >> 24) as i32);
+    let ch = |sh: u32| blend_channel(mode, ((s >> sh) & 0xFF) as i32, ((d >> sh) & 0xFF) as i32, sa, da);
+    let (r, g, b) = (ch(16), ch(8), ch(0));
+    let a = if mode == B_INVERT { da as u32 } else { div_255(sa * 255 + da * 255 - sa * da) };
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+/// (n + 127) / 255 for n up to 255 * 255 (see the test)
+#[inline(always)]
+fn div_255(n: i32) -> u32 {
+    let x = (n + 127) as u32;
+    (x + 1 + (x >> 8)) >> 8
+}
+
+/// One color channel of `blend_int`.
+#[inline(always)]
+fn blend_channel(mode: u8, sc: i32, dc: i32, sa: i32, da: i32) -> u32 {
+    let hard = |low: bool| if low { 2 * sc * dc } else { sa * da - 2 * (da - dc) * (sa - sc) };
+    let both = match mode {
+        B_MULTIPLY => sc * dc,
+        B_SCREEN => sc * da + dc * sa - sc * dc,
+        B_LIGHTEN => (sc * da).max(dc * sa),
+        B_DARKEN => (sc * da).min(dc * sa),
+        B_DIFFERENCE => (sc * da - dc * sa).abs(),
+        B_SUBTRACT => (dc * sa - sc * da).max(0),
+        B_INVERT => (da - dc) * sa,
+        B_OVERLAY => hard(2 * dc <= da),
+        B_HARDLIGHT => hard(2 * sc <= sa),
+        _ => sc * da,
+    };
+    let n = if mode == B_INVERT { both + dc * (255 - sa) } else { both + sc * (255 - da) + dc * (255 - sa) };
+    div_255(n.clamp(0, 255 * 255))
 }
 
 /// `blend` for multiply with the four channels in 32-bit lanes. Alpha
@@ -744,10 +857,29 @@ fn put_fast(d: &mut u32, c: u32, k: f32) {
 /// `ident`) and a blend, with the choices made once for the row.
 #[inline(always)]
 fn paint_row(dst: &mut [u32], cov: &[f32], src: &[u32], ident: bool, mode: u8, xf: &CxPrepared) {
+    if ident && mode == B_NORMAL {
+        over_cov_row(dst, cov, src);
+        return;
+    }
+    // (erase and alpha change the destination where the source is empty)
+    if mode != B_NORMAL && mode < B_ALPHA || mode >= B_OVERLAY {
+        let mut buf = [0u32; 256];
+        for ((dst, cov), src) in dst.chunks_mut(256).zip(cov.chunks(256)).zip(src.chunks(256)) {
+            let s = &mut buf[..src.len()];
+            if ident {
+                s.copy_from_slice(src);
+            } else {
+                s.iter_mut().zip(src).for_each(|(o, &c)| *o = xf.apply(c));
+            }
+            scale_cov_row(s, cov);
+            blend_row(mode, dst, s);
+        }
+        return;
+    }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
-    if mode == B_NORMAL && (ident || xf.alpha.is_none()) {
+    if mode == B_NORMAL && xf.alpha.is_none() {
         // SAFETY: the target has SSE4.1
-        unsafe { paint_row_sse(dst, cov, src, if ident { None } else { Some(xf) }) };
+        unsafe { paint_row_sse(dst, cov, src, Some(xf)) };
         return;
     }
     paint_row_scalar(dst, cov, src, ident, mode, xf);
@@ -932,6 +1064,14 @@ fn bilinear_row(b: &Bits, mut u: i64, mut v: i64, du: i64, dv: i64, repeat: bool
             }
             let row = unsafe { b.px.as_ptr().add((y0 * w) as usize) };
             let mut su = u + du * a - 0x8000;
+            let mut a = a;
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd::avx2() {
+                // in bounds: a..z holds only columns inside the bitmap
+                let k = unsafe { bilerp_run(row, w, (su, 0), (du, 0), ty, &mut out[a as usize..z as usize]) } as i64;
+                a += k;
+                su += du * k;
+            }
             for o in &mut out[a as usize..z as usize] {
                 let x0 = (su >> 16) as usize;
                 let tx = ((su >> 8) & 0xFF) as u32;
@@ -964,6 +1104,15 @@ fn bilinear_row(b: &Bits, mut u: i64, mut v: i64, du: i64, dv: i64, repeat: bool
             }
             let (mut su, mut sv) = (u + du * a - 0x8000, v + dv * a - 0x8000);
             let px = b.px.as_ptr();
+            let mut a = a;
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd::avx2() {
+                // in bounds: a..z holds only samples inside the bitmap
+                let k = unsafe { bilerp_run(px, w, (su, sv), (du, dv), 0, &mut out[a as usize..z as usize]) } as i64;
+                a += k;
+                su += du * k;
+                sv += dv * k;
+            }
             for o in &mut out[a as usize..z as usize] {
                 let (x0, y0) = (su >> 16, sv >> 16);
                 let (tx, ty) = (((su >> 8) & 0xFF) as u32, ((sv >> 8) & 0xFF) as u32);
@@ -990,6 +1139,39 @@ fn bilinear_row(b: &Bits, mut u: i64, mut v: i64, du: i64, dv: i64, repeat: bool
         u += du;
         v += dv;
     }
+}
+
+/// `bilerp` along a run of samples, two at a time: how many it made (all,
+/// or all but one). The sample k is at (u, v) + k * (du, dv) in 16.16 fixed
+/// point from the pixel `px`, `ty0` added to its place between two rows.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn bilerp_run(px: *const u32, w: i64, (mut u, mut v): (i64, i64), (du, dv): (i64, i64), ty0: u32, out: &mut [u32]) -> usize {
+    use std::arch::x86_64::*;
+    const ONES: u64 = 0x0001_0001_0001_0001;
+    let (pairs, _) = out.as_chunks_mut::<2>();
+    let n = pairs.len() * 2;
+    // [left x (256 - t) | right x t] weights of a sample
+    let weights = |t: u32| ((256 - t) as u64 * ONES, t as u64 * ONES);
+    for o in pairs {
+        let at = |u: i64, v: i64| (px.offset(((v >> 16) * w + (u >> 16)) as isize), ((u >> 8) & 0xFF) as u32, ((v >> 8) & 0xFF) as u32 + ty0);
+        let ((p, tx, ty), (q, sx, sy)) = (at(u, v), at(u + du, v + dv));
+        let two = |p: *const u32, q: *const u32| _mm256_cvtepu8_epi16(_mm_unpacklo_epi64(_mm_loadl_epi64(p as *const __m128i), _mm_loadl_epi64(q as *const __m128i)));
+        let (top, bot) = (two(p, q), two(p.offset(w as isize), q.offset(w as isize)));
+        let four = |a: (u64, u64), b: (u64, u64)| _mm256_set_epi64x(b.1 as i64, b.0 as i64, a.1 as i64, a.0 as i64);
+        let wx = four(weights(tx), weights(sx));
+        let (mt, mb) = (_mm256_mullo_epi16(top, wx), _mm256_mullo_epi16(bot, wx));
+        // per sample: [top | bottom] = left + right, each at most 255 * 256
+        let rows = _mm256_srli_epi16(_mm256_add_epi16(_mm256_unpacklo_epi64(mt, mb), _mm256_unpackhi_epi64(mt, mb)), 8);
+        let m = _mm256_mullo_epi16(rows, four(weights(ty), weights(sy)));
+        let r = _mm256_srli_epi16(_mm256_add_epi16(m, _mm256_unpackhi_epi64(m, m)), 8);
+        let r = _mm256_packus_epi16(r, r);
+        o[0] = _mm_cvtsi128_si32(_mm256_castsi256_si128(r)) as u32;
+        o[1] = _mm_cvtsi128_si32(_mm256_extracti128_si256(r, 1)) as u32;
+        u += 2 * du;
+        v += 2 * dv;
+    }
+    n
 }
 
 /// Bilinear blend of the 2x2 pixels at `p` (rows `w` apart): the same
@@ -1056,6 +1238,78 @@ mod tests {
                     assert_eq!(blend(mode, p, q), blend_float(mode, p, q), "mode {mode}");
                     assert_eq!(blend(mode, q, p), blend_float(mode, q, p), "mode {mode}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn rows_match_pixels() {
+        let mut rng = 0x1357_9BDFu32;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng
+        };
+        let over_ref = |d: u32, s: u32| {
+            // `over` as first written: rounded per channel, then added
+            let inv = 255 - (s >> 24);
+            let ch = |sh: u32| (((((d >> sh) & 255) * inv * 2 + 255) / 510) + ((s >> sh) & 255)).min(255) << sh;
+            ch(24) | ch(16) | ch(8) | ch(0)
+        };
+        for _ in 0..4000 {
+            let n = (next() % 600) as usize;
+            // premultiplied, plus some invalid pixels (color over alpha)
+            let px = |r: u32, q: u32| match q % 6 { 0 | 1 => 0, 2 => r & 0x00FF_FFFF, 3 => r | 0xFF00_0000, 4 => r, _ => premul(r) };
+            let src: Vec<u32> = (0..n).map(|_| px(next(), next())).collect();
+            let dst: Vec<u32> = (0..n).map(|_| px(next(), next())).collect();
+            let cov: Vec<f32> = (0..n).map(|_| match next() % 4 { 0 => 0.0, 1 => (next() % 100_000) as f32 / 99_000.0, _ => 1.0 }).collect();
+            let mut a = dst.clone();
+            over_row(&mut a, &src);
+            for i in 0..n {
+                assert_eq!(a[i], over(dst[i], src[i]), "{:08x} {:08x}", dst[i], src[i]);
+                assert_eq!(a[i], over_ref(dst[i], src[i]), "{:08x} {:08x}", dst[i], src[i]);
+            }
+            for mode in 0..=13u8 {
+                let mut a = dst.clone();
+                blend_row(mode, &mut a, &src);
+                let b: Vec<u32> = dst.iter().zip(&src).map(|(&d, &s)| blend(mode, d, s)).collect();
+                assert_eq!(a, b, "mode {mode}");
+            }
+            for cx in [Cx::IDENTITY, Cx { mul: [256, 256, 256, 90], add: [0; 4] }, Cx { mul: [200, 180, 150, 256], add: [10, 0, -5, 0] }] {
+                let xf = cx.prepare();
+                let mode = (next() % 14) as u8;
+                let (mut a, mut b) = (dst.clone(), dst.clone());
+                paint_row(&mut a, &cov, &src, cx.is_identity(), mode, &xf);
+                paint_row_scalar(&mut b, &cov, &src, cx.is_identity(), mode, &xf);
+                assert_eq!(a, b, "mode {mode} {cx:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn bilinear_rows_match_samples() {
+        let mut rng = 0x7654_3211u32;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng
+        };
+        for _ in 0..3000 {
+            let (w, h) = (2 + next() % 40, 2 + next() % 20);
+            let px: Vec<u32> = (0..w * h).map(|_| next()).collect();
+            let b = Bits { px: &px, w, h };
+            let n = (next() % 70) as usize;
+            let cov = vec![1.0f32; n];
+            let r = |m: u32, x: u32| (x % (2 * m)) as i64 - m as i64;
+            let (u, v) = (r(w << 16, next()), r(h << 16, next()));
+            let (du, dv) = (r(90_000, next()), if next() % 2 == 0 { 0 } else { r(60_000, next()) });
+            let repeat = next() % 2 == 0;
+            let mut out = vec![0u32; n];
+            bilinear_row(&b, u, v, du, dv, repeat, &cov, &mut out);
+            for (i, &o) in out.iter().enumerate() {
+                assert_eq!(o, sample_bilinear_fx(&b, u + du * i as i64, v + dv * i as i64, repeat), "{i}");
             }
         }
     }

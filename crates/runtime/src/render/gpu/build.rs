@@ -824,6 +824,9 @@ impl Builder {
             let mut parts = b.take_changes(have).and_then(|c| changed_parts(b, &c, (w, h)));
             let px = sent_px(b, k);
             if px.len() < (w * h) as usize {
+                if have.is_some() {
+                    self.tex.push(TexOp::Free(id));
+                }
                 return None;
             }
             match (&parts, e.hashes.as_deref_mut()) {
@@ -1176,8 +1179,6 @@ impl Builder {
     }
 }
 
-/// The texels (of the copy, if it is what is sent: `size`) covering the
-/// changed logical rectangles of `b`; None when sending all of it is as good.
 /// The pixels the GPU is sent for `b`: its copy's when the texture is the
 /// copy (scale `k`), else the logical ones.
 fn sent_px(b: &BmpData, k: (f64, f64)) -> &[u32] {
@@ -1241,6 +1242,8 @@ fn rehash(px: &[u32], (w, h): (u32, u32), hs: &mut [u64], (x0, y0, x1, y1): (u32
     }
 }
 
+/// The texels (of the copy, if it is what is sent: `size`) covering the
+/// changed logical rectangles of `b`; None when sending all of it is as good.
 fn changed_parts(b: &BmpData, changes: &[[i32; 4]], size: (u32, u32)) -> Option<Vec<(u32, u32, u32, u32, Vec<u32>)>> {
     let hi = b.hi.as_deref().filter(|hi| (hi.w, hi.h) == size);
     let px = match hi {

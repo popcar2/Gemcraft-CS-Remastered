@@ -382,8 +382,6 @@ impl Game {
                         s.3 += (now() - t0) * 1000.0;
                     }
                 }
-                moving = false;
-                let _ = moving;
             }
             let draw = !render::gpu::active() && w > 0 && h > 0 && if self.interp {
                 // draw when the window has taken the last drawing, or will
@@ -601,6 +599,12 @@ struct App {
     fullscreen: bool,
     /// keyboard modifiers last sent to the game
     mods: (bool, bool, bool),
+    /// keys that are down
+    held: Vec<KeyCode>,
+    /// when the window last got the focus, and whether the Tab that is down
+    /// was pressed before that (see key_down_event)
+    focused_at: f64,
+    old_tab: bool,
     /// GCCS_QUIT_AFTER=seconds: quit after that long (for tests)
     quit_at: Option<f64>,
     /// the GPU renderer, when the window draws with it
@@ -710,6 +714,9 @@ impl App {
             gpu_reported: false,
             fullscreen: o.fullscreen,
             mods: (false, false, false),
+            held: Vec::new(),
+            focused_at: now(),
+            old_tab: false,
             quit_at: std::env::var("GCCS_QUIT_AFTER").ok().and_then(|v| v.parse::<f64>().ok()).map(|s| now() + s),
             finished: false,
             gpu,
@@ -1055,19 +1062,38 @@ impl EventHandler for App {
         self.send(Msg::Input(Input::Leave));
     }
 
-    fn key_down_event(&mut self, k: KeyCode, m: KeyMods, _repeat: bool) {
+    fn key_down_event(&mut self, k: KeyCode, m: KeyMods, repeat: bool) {
+        let first = !self.held.contains(&k);
+        if first {
+            self.held.push(k);
+        }
+        if k == KeyCode::Tab {
+            // Alt+Tab to this window, with Alt let go first: Tab goes on
+            // repeating, now to the game, which must not take it for a press.
+            // Windows tells that it is a repeat; on X11 it comes at once
+            if first {
+                self.old_tab = (cfg!(windows) && repeat) || now() - self.focused_at < 0.25;
+            }
+            if self.old_tab {
+                return;
+            }
+        }
         if (k == KeyCode::Enter && m.alt) || k == KeyCode::F11 {
-            self.send(Msg::ToggleFullscreen);
+            // (once per press, not for every repeat while held)
+            if !repeat {
+                self.send(Msg::ToggleFullscreen);
+            }
             return;
         }
-        self.send_mods(mods_after(k, true, m));
+        self.send_mods(mods_after(k, &self.held, m));
         if let Some(code) = flash_key(k) {
             self.send(Msg::Input(Input::Key { down: true, code, char_code: char_code(k, m.shift) }));
         }
     }
 
     fn key_up_event(&mut self, k: KeyCode, m: KeyMods) {
-        self.send_mods(mods_after(k, false, m));
+        self.held.retain(|&h| h != k);
+        self.send_mods(mods_after(k, &self.held, m));
         if let Some(code) = flash_key(k) {
             self.send(Msg::Input(Input::Key { down: false, code, char_code: char_code(k, m.shift) }));
         }
@@ -1078,13 +1104,18 @@ impl EventHandler for App {
     }
 
     fn window_minimized_event(&mut self) {
-        // a modifier released while another window has the focus sends no
-        // event here: without this it would stay held
+        // a key released while another window has the focus sends no event
+        // here: without this a modifier, or Tab (which acts once per press,
+        // see remaster.rs), would stay held
         self.send_mods(KeyMods::default());
+        if std::mem::take(&mut self.held).contains(&KeyCode::Tab) {
+            self.send(Msg::Input(Input::Key { down: false, code: 9, char_code: 9 }));
+        }
         self.send(Msg::Focus(false));
     }
 
     fn window_restored_event(&mut self) {
+        self.focused_at = now();
         self.send(Msg::Focus(true));
     }
 }
@@ -1167,15 +1198,21 @@ fn button(b: MouseButton) -> u8 {
     }
 }
 
-/// The modifiers as they are after key `k` went down or up. X11 reports
-/// them as they were before the event, so a press of Shift says "no Shift":
-/// a shift-click would reach the game as a plain click.
-fn mods_after(k: KeyCode, down: bool, mut m: KeyMods) -> KeyMods {
+/// The modifiers as they are after key `k` went down or up (`held`: the
+/// keys down then). X11 reports them as they were before the event, so a
+/// press of Shift says "no Shift": a shift-click would reach the game as a
+/// plain click. Windows reports them as they are after it.
+fn mods_after(k: KeyCode, held: &[KeyCode], mut m: KeyMods) -> KeyMods {
     use KeyCode::*;
+    if cfg!(windows) {
+        return m;
+    }
+    // one of a pair may be released while the other stays down
+    let either = |l, r| held.contains(&l) || held.contains(&r);
     match k {
-        LeftShift | RightShift => m.shift = down,
-        LeftControl | RightControl => m.ctrl = down,
-        LeftAlt | RightAlt => m.alt = down,
+        LeftShift | RightShift => m.shift = either(LeftShift, RightShift),
+        LeftControl | RightControl => m.ctrl = either(LeftControl, RightControl),
+        LeftAlt | RightAlt => m.alt = either(LeftAlt, RightAlt),
         _ => {}
     }
     m

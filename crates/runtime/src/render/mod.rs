@@ -29,7 +29,7 @@ use crate::object::Obj;
 use crate::swfdata::{lib, Char};
 
 use filters::Filter;
-use paint::{blend, over, scale, Bits, Cx, Paint, B_LAYER, B_MULTIPLY, B_NORMAL};
+use paint::{blend, over, scale, Bits, Cx, Paint, B_LAYER, B_NORMAL};
 use raster::{rasterize, stroke, tp, Cap, IRect, Join, Line, Path, Rule, Scratch, StrokeStyle};
 use shape::{BmpRef, CapK, FillSpec, Geom, Item, JoinK, Seg};
 
@@ -1125,12 +1125,12 @@ fn composite(buf: &[u32], r: IRect, cx: &Cx, mode: u8, t: &mut Target) {
     let lw = r.w() as usize;
     let row = |y: i32, dst: &mut [u32]| {
         let src = &buf[(y - r.y0) as usize * lw + (c.x0 - r.x0) as usize..][..c.w() as usize];
-        if ident && mode == B_MULTIPLY {
-            paint::multiply_row(dst, src);
+        if ident {
+            paint::blend_row(mode, dst, src);
             return;
         }
         for (d, &s) in dst.iter_mut().zip(src) {
-            let s = if ident { s } else { xf.apply(s) };
+            let s = xf.apply(s);
             if s == 0 && mode <= B_LAYER {
                 continue;
             }
@@ -1181,13 +1181,15 @@ fn blit_part(b: &Bits, part: IRect, dx: i32, dy: i32, cx: &Cx, t: &mut Target, m
     let row = |y: i32, dst: &mut [u32]| {
         let src = &b.px[((y - dy) as u32 * b.w) as usize + (c.x0 - dx) as usize..][..c.w() as usize];
         if ident && mode == B_NORMAL {
-            for (d, &s) in dst.iter_mut().zip(src) {
-                *d = over(*d, s);
-            }
+            paint::over_row(dst, src);
+            return;
+        }
+        if ident {
+            paint::blend_row(mode, dst, src);
             return;
         }
         for (d, &s) in dst.iter_mut().zip(src) {
-            let s = if ident { s } else { xf.apply(s) };
+            let s = xf.apply(s);
             *d = if mode == B_NORMAL { over(*d, s) } else { blend(mode, *d, s) };
         }
     };
@@ -1356,11 +1358,10 @@ impl Shared {
     }
 }
 
-/// Draw the rows of `clip` in bands on the render pool. `draw` gets a fresh
+/// Draw `clip` of a surface in bands of rows on the render pool. `px` holds
+/// rows `w` wide whose first pixel is at `origin`. `draw` gets a fresh
 /// renderer per thread and a target holding one band; results are the same
 /// for any number of threads.
-/// Draw `clip` of a surface in bands of rows on the render pool. `px` holds
-/// rows `w` wide whose first pixel is at `origin`.
 #[allow(clippy::too_many_arguments)]
 fn in_bands(
     px: &mut [u32],
@@ -1628,12 +1629,12 @@ pub fn scale_nearest(src: &[u32], w: i32, h: i32, dw: i32, dh: i32) -> Vec<u32> 
     out
 }
 
-/// Threads for BitmapData.draw into large bitmaps (GCCS_DRAW_THREADS, else
-/// the render threads).
 /// Drawings into bitmaps covering at least this many pixels are split
 /// among the render threads.
 const BIG_DRAW: i64 = 1 << 14;
 
+/// Threads for BitmapData.draw into large bitmaps (GCCS_DRAW_THREADS, else
+/// the render threads).
 fn draw_threads() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("GCCS_DRAW_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(render_threads).max(1))

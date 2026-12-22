@@ -2,7 +2,7 @@
 //! ColorMatrix. Blur is Flash's fractional box blur, repeated per quality
 //! pass, with its rounding (from Ruffle's implementation).
 
-use crate::flash::bitmapdata::{premul, unmul};
+use crate::flash::bitmapdata::{premul, unmul, UNMUL};
 use crate::flash::filters::{kind_of, Kind};
 use crate::gc::Val;
 use crate::object::ObjKind;
@@ -159,6 +159,22 @@ impl Filter {
 // ------------------------------------------------------------------ blur
 
 use crate::simd::wide;
+
+/// unmul's factor for each alpha, 65536 (which changes nothing) for 255.
+static UNMUL_ANY: [u32; 256] = {
+    let mut t = UNMUL;
+    t[255] = 65536;
+    t
+};
+
+/// The channel of `p` at bit `sh`, unmultiplied (`k`: its factor) and
+/// premultiplied again by the alpha `a`.
+#[inline(always)]
+fn channel_to(p: u32, sh: u32, k: u32, a: u32) -> u32 {
+    let v = ((((p >> sh) & 0xFF) * k + 0x8000) >> 16).min(255);
+    let x = v * a + 127;
+    (x + 1 + (x >> 8)) >> 8
+}
 
 /// (window sum + frac * the two pixels just outside) / size, rounded down.
 /// Everything is positive, so dropping the fraction rounds down.
@@ -522,6 +538,34 @@ wide! {
         }
     }
 
+    /// A color matrix on any pixels: unmul (`k`: its factor for each, 65536
+    /// for an opaque one, which changes nothing), the matrix, premul.
+    fn matrix_any(px: &mut [u32], k: &[u32], m: &[f32; 20]) {
+        for (p, &k) in px.iter_mut().zip(k) {
+            let f = |s: u32| ((((*p >> s) & 0xFF) * k + 0x8000) >> 16).min(255) as i32 as f32;
+            let v = [f(16), f(8), f(0), (*p >> 24) as i32 as f32];
+            let row = |r: usize| {
+                let o = m[r * 5] * v[0] + m[r * 5 + 1] * v[1] + m[r * 5 + 2] * v[2] + m[r * 5 + 3] * v[3] + m[r * 5 + 4];
+                (o.max(0.0).min(255.0) + 0.5) as i32 as u32
+            };
+            let (r, g, b, a) = (row(0), row(1), row(2), row(3));
+            let k = |v: u32| {
+                let x = v * a + 127;
+                (x + 1 + (x >> 8)) >> 8
+            };
+            *p = (a << 24) | (k(r) << 16) | (k(g) << 8) | k(b);
+        }
+    }
+
+    /// New alphas `to` for a row, the colors kept: unmul (`k` as in
+    /// matrix_any), then premul.
+    fn alpha_any(px: &mut [u32], k: &[u32; 256], to: &[u32; 256]) {
+        for ((p, &k), &a) in px.iter_mut().zip(k).zip(to) {
+            let (r, g, b) = (channel_to(*p, 16, k, a), channel_to(*p, 8, k, a), channel_to(*p, 0, k, a));
+            *p = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
+
     fn all_clear(px: &[u32]) -> bool {
         px.iter().fold(0, |a, &p| a | p) == 0
     }
@@ -615,38 +659,32 @@ pub fn apply(f: &Filter, px: &mut [u32], w: usize, h: usize) {
                         if table[255] == 255 && all_opaque(part) || table[0] == 0 && all_clear(part) {
                             continue;
                         }
-                        for c in part.iter_mut() {
-                            let u = unmul(*c);
-                            *c = premul((table[(u >> 24) as usize] << 24) | (u & 0xFF_FFFF));
+                        let (mut k, mut to) = ([0u32; 256], [0u32; 256]);
+                        for ((k, to), p) in k.iter_mut().zip(&mut to).zip(part.iter()) {
+                            let a = (p >> 24) as usize;
+                            (*k, *to) = (UNMUL_ANY[a], table[a]);
                         }
+                        alpha_any(part, &k, &to);
                     }
                 });
                 return;
             }
             super::pool::par_chunks(px, 1 << 16, &|_, px| {
-                // neighbouring pixels are often equal
-                let (mut last_in, mut last_out) = (!px.first().copied().unwrap_or(0), 0);
+                // what an empty pixel becomes
+                let mut empty = [0u32];
+                matrix_any(&mut empty, &[UNMUL_ANY[0]], &m);
+                let mut k = [0u32; 256];
                 for part in px.chunks_mut(256) {
-                if all_opaque(part) {
-                    matrix_opaque(part, &m);
-                    continue;
-                }
-                for c in part.iter_mut() {
-                    if *c == last_in {
-                        *c = last_out;
-                        continue;
+                    if all_opaque(part) {
+                        matrix_opaque(part, &m);
+                    } else if all_clear(part) {
+                        part.fill(empty[0]);
+                    } else {
+                        for (k, p) in k.iter_mut().zip(part.iter()) {
+                            *k = UNMUL_ANY[(p >> 24) as usize];
+                        }
+                        matrix_any(part, &k[..part.len()], &m);
                     }
-                    last_in = *c;
-                    let u = unmul(*c);
-                    let v = [((u >> 16) & 0xFF) as f32, ((u >> 8) & 0xFF) as f32, (u & 0xFF) as f32, (u >> 24) as f32];
-                    let row = |r: usize| {
-                        let o = m[r * 5] * v[0] + m[r * 5 + 1] * v[1] + m[r * 5 + 2] * v[2] + m[r * 5 + 3] * v[3] + m[r * 5 + 4];
-                        (o.clamp(0.0, 255.0) + 0.5) as u32 & 0x1FF
-                    };
-                    let (r, g, b, a) = (row(0).min(255), row(1).min(255), row(2).min(255), row(3).min(255));
-                    *c = premul((a << 24) | (r << 16) | (g << 8) | b);
-                    last_out = *c;
-                }
                 }
             });
         }
@@ -682,6 +720,41 @@ mod tests {
             m[4] = 1e-9;
             apply(&Filter::Matrix(m), &mut slow, px.len(), 1);
             assert_eq!(fast, slow, "alpha {k}");
+        }
+    }
+
+    #[test]
+    fn color_matrices_match_pixel_by_pixel() {
+        let mut r = 77u32;
+        let mut next = || {
+            r = r.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (r >> 8) ^ (r << 16)
+        };
+        // empty, opaque and mixed stretches, some invalid (color over alpha)
+        let px: Vec<u32> = (0..40_000u32).map(|i| match i / 300 % 5 { 0 => 0, 1 => next() | 0xFF00_0000, 2 => next(), _ => premul(next()) }).collect();
+        for round in 0..12 {
+            let mut m = [0f32; 20];
+            if round < 4 {
+                (m[0], m[6], m[12]) = (1.0, 1.0, 1.0);
+                (m[18], m[19]) = [(0.5, 0.0), (1.0, 20.0), (-1.0, 255.0), (1.7, -9.0)][round];
+            } else {
+                m = std::array::from_fn(|i| if i % 5 == 4 { (next() % 120) as f32 - 60.0 } else { (next() % 400) as f32 / 200.0 - 0.7 });
+            }
+            let want: Vec<u32> = px
+                .iter()
+                .map(|&c| {
+                    let u = unmul(c);
+                    let v = [((u >> 16) & 0xFF) as f32, ((u >> 8) & 0xFF) as f32, (u & 0xFF) as f32, (u >> 24) as f32];
+                    let row = |r: usize| {
+                        let o = m[r * 5] * v[0] + m[r * 5 + 1] * v[1] + m[r * 5 + 2] * v[2] + m[r * 5 + 3] * v[3] + m[r * 5 + 4];
+                        ((o.clamp(0.0, 255.0) + 0.5) as u32).min(255)
+                    };
+                    premul((row(3) << 24) | (row(0) << 16) | (row(1) << 8) | row(2))
+                })
+                .collect();
+            let mut got = px.clone();
+            apply(&Filter::Matrix(m), &mut got, px.len(), 1);
+            assert!(got == want, "round {round}");
         }
     }
 

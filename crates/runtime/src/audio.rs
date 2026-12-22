@@ -177,17 +177,19 @@ struct Voice {
 
 impl Voice {
     fn pull(&mut self) -> [f32; 2] {
-        loop {
-            if let Some(f) = self.src.next() {
-                return [f[0] as f32 / 32768.0, f[1] as f32 / 32768.0];
+        let mut f = self.src.next();
+        if f.is_none() && self.loops_left > 1 {
+            self.loops_left -= 1;
+            self.src.rewind(self.offset);
+            // (nothing even now: it starts past its end, as every loop would)
+            f = self.src.next();
+        }
+        match f {
+            Some(f) => [f[0] as f32 / 32768.0, f[1] as f32 / 32768.0],
+            None => {
+                self.done = true;
+                [0.0, 0.0]
             }
-            if self.loops_left > 1 {
-                self.loops_left -= 1;
-                self.src.rewind(self.offset);
-                continue;
-            }
-            self.done = true;
-            return [0.0, 0.0];
         }
     }
 
@@ -251,48 +253,122 @@ fn mix(out: &mut [f32], channels: usize) {
 
 // ------------------------------------------------------------------ the game's side
 
-/// Start sound output on the default device. Without one the game runs
-/// silently.
-pub fn start() {
+/// The output stream on the default device, playing. `lost` is told when
+/// the device goes away.
+fn open(lost: std::sync::mpsc::Sender<()>) -> Result<cpal::Stream, String> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::SampleFormat as F;
+
+    /// Mixed as f32, given to the device as its own type.
+    fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
+        dev: &cpal::Device,
+        config: &cpal::StreamConfig,
+        err: impl FnMut(cpal::StreamError) + Send + 'static,
+    ) -> Result<cpal::Stream, cpal::BuildStreamError> {
+        let channels = config.channels as usize;
+        let mut tmp = Vec::new();
+        dev.build_output_stream(
+            config,
+            move |d: &mut [T], _| {
+                tmp.resize(d.len(), 0.0);
+                mix(&mut tmp, channels);
+                for (o, s) in d.iter_mut().zip(&tmp) {
+                    *o = T::from_sample(*s);
+                }
+            },
+            err,
+            None,
+        )
+    }
+
+    let host = cpal::default_host();
+    let dev = host.default_output_device().ok_or("no audio output device")?;
+    let cfg = dev.default_output_config().map_err(|e| e.to_string())?;
+    let mut said = 0;
+    let err = move |e: cpal::StreamError| {
+        // (a device in trouble may report on every buffer)
+        said += 1;
+        if said <= 5 {
+            eprintln!("audio: {e}");
+        }
+        if matches!(e, cpal::StreamError::DeviceNotAvailable) {
+            let _ = lost.send(());
+        }
+    };
+    let config: cpal::StreamConfig = cfg.clone().into();
+    let channels = config.channels as usize;
+    let stream = match cfg.sample_format() {
+        F::F32 => dev.build_output_stream(&config, move |d: &mut [f32], _| mix(d, channels), err, None),
+        F::I8 => build::<i8>(&dev, &config, err),
+        F::I16 => build::<i16>(&dev, &config, err),
+        F::I32 => build::<i32>(&dev, &config, err),
+        F::U8 => build::<u8>(&dev, &config, err),
+        F::U16 => build::<u16>(&dev, &config, err),
+        F::U32 => build::<u32>(&dev, &config, err),
+        F::F64 => build::<f64>(&dev, &config, err),
+        f => return Err(format!("unsupported sample format {f:?}")),
+    }
+    .map_err(|e| e.to_string())?;
+    // (before it plays: the first buffer is mixed at this rate)
+    MIXER.lock().unwrap().rate = config.sample_rate.0;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok(stream)
+}
+
+/// Start sound output on the default device. Without one the game runs
+/// silently. A thread keeps the stream: when its device goes away
+/// (unplugged headphones), sound goes on on the new default device.
+pub fn start() {
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
     if std::env::var_os("GCCS_NO_AUDIO").is_some() {
         return;
     }
-    let started = (|| -> Result<cpal::Stream, String> {
-        let host = cpal::default_host();
-        let dev = host.default_output_device().ok_or("no audio output device")?;
-        let cfg = dev.default_output_config().map_err(|e| e.to_string())?;
-        let channels = cfg.channels() as usize;
-        MIXER.lock().unwrap().rate = cfg.sample_rate().0;
-        let err = |e| eprintln!("audio: {e}");
-        let config: cpal::StreamConfig = cfg.clone().into();
-        let stream = match cfg.sample_format() {
-            cpal::SampleFormat::F32 => dev.build_output_stream(&config, move |d: &mut [f32], _| mix(d, channels), err, None),
-            cpal::SampleFormat::I16 => {
-                let mut tmp = Vec::new();
-                dev.build_output_stream(
-                    &config,
-                    move |d: &mut [i16], _| {
-                        tmp.resize(d.len(), 0.0);
-                        mix(&mut tmp, channels);
-                        for (o, s) in d.iter_mut().zip(&tmp) {
-                            *o = (s * 32767.0) as i16;
-                        }
-                    },
-                    err,
-                    None,
-                )
-            }
-            f => return Err(format!("unsupported sample format {f:?}")),
+    let (ready, started) = channel();
+    let keep = move || {
+        let (tx, lost) = channel();
+        // GCCS_AUDIO_LOSE=N: as if the device went away N seconds in (a test)
+        if let Some(n) = std::env::var("GCCS_AUDIO_LOSE").ok().and_then(|v| v.parse().ok()) {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(n));
+                let _ = tx.send(());
+            });
         }
-        .map_err(|e| e.to_string())?;
-        stream.play().map_err(|e| e.to_string())?;
-        Ok(stream)
-    })();
-    match started {
-        Ok(stream) => {
-            // the stream plays for the rest of the run
-            std::mem::forget(stream);
+        let mut stream = match open(tx.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = ready.send(Err(e));
+                return;
+            }
+        };
+        let _ = ready.send(Ok(()));
+        while lost.recv().is_ok() {
+            drop(stream);
+            // the sounds go on unheard meanwhile, so that they end in time
+            let (mut quiet, mut last, mut tried) = (Vec::new(), Instant::now(), Instant::now());
+            stream = loop {
+                std::thread::sleep(Duration::from_millis(50));
+                let dt = last.elapsed();
+                last = Instant::now();
+                let rate = MIXER.lock().unwrap().rate;
+                quiet.resize((dt.as_secs_f64().min(1.0) * rate as f64) as usize * 2, 0.0);
+                mix(&mut quiet, 2);
+                if tried.elapsed() >= Duration::from_secs(1) {
+                    if let Ok(s) = open(tx.clone()) {
+                        break s;
+                    }
+                    tried = Instant::now();
+                }
+            };
+            // (what the old stream said more than once)
+            while lost.try_recv().is_ok() {}
+            eprintln!("audio: playing on the new output device");
+        }
+    };
+    let up = std::thread::Builder::new().name("audio-out".into()).spawn(keep).map_err(|e| e.to_string());
+    match up.and_then(|_| started.recv().unwrap_or_else(|e| Err(e.to_string()))) {
+        Ok(()) => {
             ON.store(true, Ordering::Relaxed);
             if tracing() {
                 eprintln!("[sound] output at {} Hz", MIXER.lock().unwrap().rate);
@@ -404,6 +480,26 @@ mod tests {
             v.sample(0.5);
         }
         assert!(v.done);
+    }
+
+    #[test]
+    fn a_start_past_the_end_is_silent_and_over() {
+        // (once spun through every loop, holding the mixer)
+        let mut v = Voice {
+            id: 1,
+            src: Source::Memory { pcm: tone(4), at: 9 },
+            offset: 9,
+            loops_left: i32::MAX,
+            gain: [1.0, 0.0, 0.0, 1.0],
+            frac: 0.0,
+            a: [0.0; 2],
+            b: [0.0; 2],
+            started: false,
+            done: false,
+        };
+        assert_eq!(v.sample(0.5), [0.0, 0.0]);
+        assert!(v.done);
+        assert!(v.loops_left >= i32::MAX - 2);
     }
 }
 

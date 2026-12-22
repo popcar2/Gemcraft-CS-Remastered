@@ -224,6 +224,18 @@ fn cache_dirs() -> Vec<PathBuf> {
     v
 }
 
+/// Modules are named by platform: the Linux and the Windows build share
+/// the folder, and each keeps its own.
+const MODULE_PREFIX: &str = if cfg!(windows) { "module-windows-" } else { "module-linux-" };
+
+/// Whether `f` is a module of another version of the game or of this
+/// program, for this platform or from when names did not tell.
+fn old_module(f: &str, name: &str) -> bool {
+    let Some(rest) = f.strip_prefix("module-") else { return false };
+    let untagged = rest.strip_suffix(".bin").is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
+    f.ends_with(".bin") && f != name && (untagged || f.starts_with(MODULE_PREFIX))
+}
+
 /// The cache key covers the game data and the exact translator that produced the code.
 fn cache_name(swf_sha: &[u8]) -> String {
     let mut h = Sha256::new();
@@ -233,7 +245,7 @@ fn cache_name(swf_sha: &[u8]) -> String {
     if let Ok(exe) = std::env::current_exe().and_then(std::fs::read) {
         h.update(Sha256::digest(&exe));
     }
-    format!("module-{}.bin", &hex(&h.finalize())[..24])
+    format!("{MODULE_PREFIX}{}.bin", &hex(&h.finalize())[..24])
 }
 
 fn load_cached(name: &str, abc_hash: u64) -> Option<abi::Module> {
@@ -260,16 +272,18 @@ fn store_cached(name: &str, bytes: &[u8]) {
         if let Ok(rd) = std::fs::read_dir(&d) {
             for e in rd.flatten() {
                 let f = e.file_name().to_string_lossy().into_owned();
-                if f.starts_with("module-") && f != name {
+                // (and what a write cut short long ago left)
+                let left = f.starts_with("module-")
+                    && f.ends_with(".gccs-tmp")
+                    && e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > 3600));
+                if left || old_module(&f, name) {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
         }
-        let tmp = d.join(format!("{name}.tmp"));
-        if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, d.join(name)).is_ok() {
+        if crate::files::write_whole(&d.join(name), bytes).is_ok() {
             return;
         }
-        let _ = std::fs::remove_file(&tmp);
     }
     eprintln!("note: could not write the code cache; the game will be translated again next launch");
 }
@@ -338,4 +352,20 @@ pub fn prepare(o: &Options) -> Result<Game, String> {
     };
     crate::memstats::mark("module ready");
     Ok(Game { swf_path, swf, abc, doc_class, module })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_platform_evicts_only_its_own_modules() {
+        let name = format!("{MODULE_PREFIX}00ff.bin");
+        let other = if cfg!(windows) { "module-linux-1234.bin" } else { "module-windows-1234.bin" };
+        assert!(old_module(&format!("{MODULE_PREFIX}1234.bin"), &name));
+        assert!(old_module("module-64f38c7a944323f473231e31.bin", &name));
+        assert!(!old_module(&name, &name));
+        assert!(!old_module(other, &name));
+        assert!(!old_module("notes.bin", &name));
+    }
 }

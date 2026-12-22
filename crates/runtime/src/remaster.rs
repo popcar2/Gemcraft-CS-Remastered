@@ -7,6 +7,7 @@
 //! moves like the rest. The frame rate limit opens a list of choices over
 //! the panels above it, as it is the last line of the screen.
 
+use crate::conv;
 use crate::flash::display::{self, disp};
 use crate::flash::events;
 use crate::flash::input;
@@ -382,6 +383,12 @@ fn hovered_stone(stones: Val) -> RF<Option<u32>> {
 fn enrage_hovered() -> RF<()> {
     let core = get(class(GAME, "GV")?, "ingameCore")?;
     if core.is_nullish() || get(core, "isGuiLocked")? == Val::bool(true) || get(core, "isFirstStageTutorialRunning")? == Val::bool(true) {
+        return Ok(());
+    }
+    // the game takes no gem bombs outside a running battle, nor while a
+    // shrine is active or a scripted scene runs
+    let playing = get(class(&format!("{GAME}.constants"), "IngameStatus")?, "PLAYING")?;
+    if !conv::strict_equals(get(core, "ingameStatus")?, playing) {
         return Ok(());
     }
     // the gem bomb is not available on every field

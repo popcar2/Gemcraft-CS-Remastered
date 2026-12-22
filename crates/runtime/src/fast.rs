@@ -716,17 +716,6 @@ pub fn frame_end() {
     mana_bar::flush();
 }
 
-// ------------------------------------------------------------------ IngameRenderer2.renderManaBar
-
-/// IngameRenderer2.renderManaBar(): redraws the mana bar, moving its
-/// textures a step. The game calls it for every kill and mana change, many
-/// times a frame in a big battle, and each time draws six smoothed layers
-/// (in the high resolution copy too). Every call starts by copying the
-/// whole background over the bar, so only the last call's drawing is seen:
-/// the calls run as they are (texts, the textures' places) without
-/// drawing; after the game frame the last one is run again, drawing, from
-/// the places it started at, which it leaves as they were.
-/// GCCS_NO_LAZY_MANABAR=1: drawn by every call.
 // ------------------------------------------------------------------ vfx
 
 /// VfxSmoke.doEnterFrame(frames): drift, slow down, fade (step), and draw
@@ -937,6 +926,17 @@ mod vfx {
     }
 }
 
+// ------------------------------------------------------------------ IngameRenderer2.renderManaBar
+
+/// IngameRenderer2.renderManaBar(): redraws the mana bar, moving its
+/// textures a step. The game calls it for every kill and mana change, many
+/// times a frame in a big battle, and each time draws six smoothed layers
+/// (in the high resolution copy too). Every call starts by copying the
+/// whole background over the bar, so only the last call's drawing is seen:
+/// the calls run as they are (texts, the textures' places) without
+/// drawing; after the game frame the last one is run again, drawing, from
+/// the places it started at, which it leaves as they were.
+/// GCCS_NO_LAZY_MANABAR=1: drawn by every call.
 unsafe extern "C" fn render_mana_bar(env: u64, this: u64, argc: u64, argv: *const u64) -> u64 {
     if let Some(r) = mana_bar::call(env, this, argc, argv) {
         return r;
@@ -3226,7 +3226,6 @@ static SH: rm::Cell<Sh> = rm::Cell(std::sync::OnceLock::new());
 
 const MONSTER_NAME: &str = "com.giab.games.gccs.steam.entity::Monster";
 
-/// The monsters of a list, each of exactly the Monster class.
 /// How far out of the monster bitmaps a monster may stand and still show
 /// a part (its limbs, shield or buff reach about half this).
 const MARGIN: f64 = 64.0;

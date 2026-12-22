@@ -11,7 +11,9 @@ pub fn open_url(url: &str) {
     } else {
         std::process::Command::new("xdg-open").arg(url).spawn()
     };
-    if let Err(e) = r {
-        eprintln!("[runtime] could not open {url}: {e}");
+    match r {
+        // (waited for, so that it does not stay behind as a zombie)
+        Ok(mut c) => drop(std::thread::Builder::new().name("open-url".into()).spawn(move || c.wait())),
+        Err(e) => eprintln!("[runtime] could not open {url}: {e}"),
     }
 }

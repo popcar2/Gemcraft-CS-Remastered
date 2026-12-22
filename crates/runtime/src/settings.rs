@@ -115,7 +115,7 @@ fn save() {
         let _ = std::fs::create_dir_all(d);
     }
     let text = format!("vsync={}\nmax_fps={}\nlanczos={}\nsharp_trees={}\ntab_enrage={}\n", vsync() as u8, max_fps(), lanczos() as u8, sharp_trees() as u8, tab_enrage() as u8);
-    if let Err(e) = std::fs::write(&p, text) {
+    if let Err(e) = crate::files::write_whole(&p, text.as_bytes()) {
         eprintln!("could not save {}: {e}", p.display());
     }
 }

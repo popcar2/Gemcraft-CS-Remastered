@@ -78,15 +78,32 @@ fn base() -> &'static Base {
     })
 }
 
-/// Learn the offset of core `c`, whose counter reads `t` now.
+/// Learn the offset of the core this runs on; the ticks now. The system
+/// clock is read between two reads of the counter: a thread interrupted or
+/// moved to another core in between would learn a wrong offset for the whole
+/// frame, so that is seen and done again.
 #[cold]
-fn learn(c: usize, t: u64, g: u32) -> u64 {
+fn learn(g: u32) -> u64 {
     let b = base();
-    let us = b.at.elapsed().as_secs_f64() * 1e6;
-    let off = t.wrapping_sub((us * b.rate) as u64);
-    OFF[c].store(off, Ordering::Relaxed);
+    let mut best: Option<(u64, u64, usize, f64)> = None;
+    for _ in 0..8 {
+        let (t0, c0) = read();
+        let us = b.at.elapsed().as_secs_f64() * 1e6;
+        let (t1, c1) = read();
+        let took = t1.wrapping_sub(t0);
+        if c0 == c1 && best.is_none_or(|(k, ..)| took < k) {
+            best = Some((took, t0.wrapping_add(took / 2), c0, us));
+        }
+        // (a read of the slowest system clock takes a few microseconds)
+        if best.is_some_and(|(k, ..)| (k as f64) < 20.0 * b.rate) {
+            break;
+        }
+    }
+    let Some((_, t, c, us)) = best else { return (b.at.elapsed().as_secs_f64() * 1e6 * b.rate) as u64 };
+    let now = (us * b.rate) as u64;
+    OFF[c].store(t.wrapping_sub(now), Ordering::Relaxed);
     OFF_GEN[c].store(g, Ordering::Relaxed);
-    off
+    now
 }
 
 /// Ticks since the clock started (convert intervals with `ticks_to_ms`).
@@ -98,8 +115,10 @@ pub fn ticks() -> u64 {
     }
     let (t, c) = read();
     let g = GEN.load(Ordering::Relaxed);
-    let off = if OFF_GEN[c].load(Ordering::Relaxed) == g { OFF[c].load(Ordering::Relaxed) } else { learn(c, t, g) };
-    t.wrapping_sub(off)
+    if OFF_GEN[c].load(Ordering::Relaxed) != g {
+        return learn(g);
+    }
+    t.wrapping_sub(OFF[c].load(Ordering::Relaxed))
 }
 
 pub fn ticks_to_ms(t: u64) -> f64 {
@@ -134,16 +153,22 @@ mod tests {
             .map(|_| {
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(30));
+                    // (the clock read between two reads of the system's: the
+                    // thread may be interrupted anywhere on a busy machine)
+                    let before = i0.elapsed().as_secs_f64() * 1000.0;
                     let ms = super::now_ms() - t0;
-                    let real = i0.elapsed().as_secs_f64() * 1000.0;
-                    assert!((ms - real).abs() < 2.0, "clock {ms} ms vs system {real} ms");
+                    let after = i0.elapsed().as_secs_f64() * 1000.0;
+                    assert!(ms > before - 2.0 && ms < after + 2.0, "clock {ms} ms vs system {before}..{after} ms");
                     // a fresh frame, then many reads hopping between cores
                     super::anchor();
-                    let mut last = super::ticks();
+                    let mut last = (std::time::Instant::now(), super::ticks());
                     for _ in 0..200_000 {
+                        let at = std::time::Instant::now();
                         let t = super::ticks();
-                        assert!(super::ticks_to_ms(t.wrapping_sub(last)) < 5.0, "jump of {} ticks", t.wrapping_sub(last) as i64);
-                        last = t;
+                        let real = last.0.elapsed().as_secs_f64() * 1000.0;
+                        let jump = super::ticks_to_ms(t.wrapping_sub(last.1));
+                        assert!(jump < real + 1.0, "jump of {jump} ms in {real} ms");
+                        last = (at, t);
                     }
                 })
             })
