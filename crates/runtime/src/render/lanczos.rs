@@ -76,11 +76,16 @@ impl Axis {
     /// Output indices o0..o1 of a copy with `scale` output pixels per
     /// source pixel, over `n` source pixels.
     pub fn new(o0: i32, o1: i32, scale: f64, n: u32, wrap: bool) -> Axis {
-        let len = (o1 - o0).max(0) as usize;
+        Axis::at((o0..o1).map(|o| (o as f64 + 0.5) / scale - 0.5), n, wrap)
+    }
+
+    /// Outputs at the source positions `at` (pixel centers at whole numbers).
+    fn at(at: impl ExactSizeIterator<Item = f64>, n: u32, wrap: bool) -> Axis {
+        let len = at.len();
         let (mut idx, mut w) = (Vec::with_capacity(len), Vec::with_capacity(len));
         let (mut lo, mut hi) = (u32::MAX, 0);
-        for o in o0..o1 {
-            let (base, ws) = weights((o as f64 + 0.5) / scale - 0.5);
+        for c in at {
+            let (base, ws) = weights(c);
             let mut ix = [0u32; TAPS];
             for (t, ix) in ix.iter_mut().enumerate() {
                 *ix = place(base + t as i64, n, wrap);
@@ -123,6 +128,81 @@ crate::simd::wide! {
             }
         }
     }
+
+    /// acc += wt * row.
+    fn add_weighted(acc: &mut [[f32; 4]], row: &[[f32; 4]], wt: f32) {
+        for (acc, r) in acc.iter_mut().zip(row) {
+            for ch in 0..4 {
+                acc[ch] += wt * r[ch];
+            }
+        }
+    }
+
+    fn unpack_row(px: &[u32], out: &mut [[f32; 4]]) {
+        for (o, p) in out.iter_mut().zip(px) {
+            let b = p.to_le_bytes();
+            for ch in 0..4 {
+                o[ch] = b[ch] as i32 as f32;
+            }
+        }
+    }
+
+    /// The columns of `xs` from a source row's columns `tmp` (`lo` first).
+    fn across_wide(tmp: &[[f32; 4]], lo: usize, xs: &Axis, out: &mut [[f32; 4]]) {
+        for ((o, ix), w) in out.iter_mut().zip(&xs.idx).zip(&xs.w) {
+            let mut c = [0.0f32; 4];
+            for t in 0..TAPS {
+                let s = &tmp[ix[t] as usize - lo];
+                for ch in 0..4 {
+                    c[ch] += w[t] * s[ch];
+                }
+            }
+            *o = c;
+        }
+    }
+}
+
+/// `pack` for the two pixels of `c`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn pack2_avx2(c: std::arch::x86_64::__m256) -> [u32; 2] {
+    use std::arch::x86_64::*;
+    let (zero, half, top) = (_mm256_setzero_ps(), _mm256_set1_ps(0.5), _mm256_set1_ps(255.0));
+    // each channel within 0..=255, then rounded, halves up (as `round`
+    // does above 0): the part cut off tells
+    let c = _mm256_min_ps(_mm256_max_ps(c, zero), top);
+    let whole = _mm256_cvttps_epi32(c);
+    let up = _mm256_cmp_ps(_mm256_sub_ps(c, _mm256_cvtepi32_ps(whole)), half, _CMP_GE_OQ);
+    let v = _mm256_sub_epi32(whole, _mm256_castps_si256(up));
+    // no color above alpha
+    let v = _mm256_min_epi32(v, _mm256_shuffle_epi32(v, 0xFF));
+    let p = _mm256_packus_epi32(v, v);
+    let p = _mm256_packus_epi16(p, p);
+    [_mm_cvtsi128_si32(_mm256_castsi256_si128(p)) as u32, _mm_cvtsi128_si32(_mm256_extracti128_si256(p, 1)) as u32]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_row_avx2(c: &[[f32; 4]], out: &mut [u32]) {
+    let ((two, last), (o2, olast)) = (c.as_chunks::<2>(), out.as_chunks_mut::<2>());
+    for (o, c) in o2.iter_mut().zip(two) {
+        *o = pack2_avx2(std::arch::x86_64::_mm256_loadu_ps(c.as_ptr().cast()));
+    }
+    for (o, c) in olast.iter_mut().zip(last) {
+        *o = pack(*c);
+    }
+}
+
+/// `pack` for a row (as long as `out`).
+fn pack_row(c: &[[f32; 4]], out: &mut [u32]) {
+    assert_eq!(c.len(), out.len());
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::avx2() {
+        // SAFETY: the CPU has AVX2
+        return unsafe { pack_row_avx2(c, out) };
+    }
+    out.iter_mut().zip(c).for_each(|(o, c)| *o = pack(*c));
 }
 
 /// The output pixels of `row` from the weighted source columns `tmp`
@@ -134,28 +214,16 @@ unsafe fn across_avx2(tmp: &[[f32; 4]], lo: usize, xs: &Axis, out: &mut [u32]) -
     use std::arch::x86_64::*;
     let (pairs, _) = out.as_chunks_mut::<2>();
     let n = pairs.len() * 2;
-    let (zero, half, top) = (_mm256_setzero_ps(), _mm256_set1_ps(0.5), _mm256_set1_ps(255.0));
     for (k, o) in pairs.iter_mut().enumerate() {
         let ((ia, wa), (ib, wb)) = (xs.taps(2 * k), xs.taps(2 * k + 1));
-        let mut c = zero;
+        let mut c = _mm256_setzero_ps();
         for t in 0..TAPS {
             let col = |i: u32| _mm_loadu_ps(tmp[i as usize - lo].as_ptr());
             let s = _mm256_insertf128_ps(_mm256_castps128_ps256(col(ia[t])), col(ib[t]), 1);
             let w = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(wa[t])), _mm_set1_ps(wb[t]), 1);
             c = _mm256_add_ps(c, _mm256_mul_ps(w, s));
         }
-        // each channel within 0..=255, then rounded, halves up (as `round`
-        // does above 0): the part cut off tells
-        let c = _mm256_min_ps(_mm256_max_ps(c, zero), top);
-        let whole = _mm256_cvttps_epi32(c);
-        let up = _mm256_cmp_ps(_mm256_sub_ps(c, _mm256_cvtepi32_ps(whole)), half, _CMP_GE_OQ);
-        let v = _mm256_sub_epi32(whole, _mm256_castps_si256(up));
-        // no color above alpha
-        let v = _mm256_min_epi32(v, _mm256_shuffle_epi32(v, 0xFF));
-        let p = _mm256_packus_epi32(v, v);
-        let p = _mm256_packus_epi16(p, p);
-        o[0] = _mm_cvtsi128_si32(_mm256_castsi256_si128(p)) as u32;
-        o[1] = _mm_cvtsi128_si32(_mm256_extracti128_si256(p, 1)) as u32;
+        *o = pack2_avx2(c);
     }
     n
 }
@@ -253,9 +321,178 @@ pub fn sample(px: &[u32], w: u32, h: u32, u: f64, v: f64, wrap: bool) -> u32 {
     pack(c)
 }
 
+/// Source rows kept enlarged across (at least TAPS; a power of two).
+const KEPT: usize = 8;
+
+/// `sample` for a drawing whose rows and columns are the source's (not
+/// turned): the same sums in the same order, but the weights of a column
+/// are worked out once for the drawing, those of a row once for the row,
+/// and a source row is enlarged across once for all the rows it is in.
+/// (`sample` takes 24 sines a pixel: a battlefield layer enlarged so held
+/// the game up for a quarter of a second.)
+///
+/// For one drawing: what it keeps is of that source.
+pub struct Upright {
+    /// where the first column is in the source, and the step (bits)
+    key: Option<(u64, u64)>,
+    xs: Axis,
+    /// the source row each kept one is (u32::MAX: none), and whether it is
+    /// empty (its pixels are not there then)
+    y: [u32; KEPT],
+    empty: [bool; KEPT],
+    rows: [Vec<[f32; 4]>; KEPT],
+    tmp: Vec<[f32; 4]>,
+    sum: Vec<[f32; 4]>,
+}
+
+impl Upright {
+    fn new() -> Upright {
+        let xs = Axis { idx: Vec::new(), w: Vec::new(), lo: 0, hi: 0 };
+        Upright { key: None, xs, y: [u32::MAX; KEPT], empty: [false; KEPT], rows: Default::default(), tmp: Vec::new(), sum: Vec::new() }
+    }
+
+    /// Would `row` at these columns use what it has?
+    fn has(&self, u: f64, du: f64, n: usize) -> bool {
+        self.key == Some((u.to_bits(), du.to_bits())) && self.xs.idx.len() >= n
+    }
+
+    /// out[i] = sample(px, w, h, u + du * i, v, wrap)
+    #[allow(clippy::too_many_arguments)]
+    fn row(&mut self, px: &[u32], w: u32, h: u32, (u, du): (f64, f64), v: f64, wrap: bool, out: &mut [u32]) {
+        let n = out.len();
+        if n == 0 {
+            return;
+        }
+        if !self.has(u, du, n) {
+            self.xs = Axis::at((0..n).map(|i| u + du * i as f64 - 0.5), w, wrap);
+            self.key = Some((u.to_bits(), du.to_bits()));
+            self.y = [u32::MAX; KEPT];
+        }
+        let (lo, hi) = (self.xs.lo as usize, self.xs.hi as usize);
+        let (by, wy) = weights(v - 0.5);
+        self.sum.clear();
+        self.sum.resize(n, [0.0; 4]);
+        let mut any = false;
+        for (t, &wt) in wy.iter().enumerate() {
+            let y = place(by + t as i64, h, wrap);
+            let k = y as usize % KEPT;
+            if self.y[k] != y {
+                self.y[k] = y;
+                let from = &px[y as usize * w as usize..][lo..=hi];
+                self.empty[k] = from.iter().all(|&p| p == 0);
+                if !self.empty[k] {
+                    self.tmp.resize(from.len(), [0.0; 4]);
+                    unpack_row(from, &mut self.tmp);
+                    self.rows[k].resize(self.xs.idx.len(), [0.0; 4]);
+                    across_wide(&self.tmp, lo, &self.xs, &mut self.rows[k]);
+                }
+            }
+            // (an empty row adds zeros, which change no sum: none is ever -0)
+            if !self.empty[k] {
+                any = true;
+                add_weighted(&mut self.sum, &self.rows[k][..n], wt);
+            }
+        }
+        if any {
+            pack_row(&self.sum, out);
+        } else {
+            out.fill(0);
+        }
+    }
+}
+
+/// `sample` for the rows of one drawing.
+#[derive(Default)]
+pub struct Rows(Option<Box<Upright>>);
+
+thread_local! {
+    /// the last drawing's buffers, for the next one
+    static SPARE: std::cell::Cell<Option<Box<Upright>>> = const { std::cell::Cell::new(None) };
+}
+
+impl Rows {
+    /// out[i] = the color at (u, v) + i * (du, dv), where cov[i] > 0. Every
+    /// call on one `Rows` is for the same source.
+    #[allow(clippy::too_many_arguments)]
+    pub fn row(&mut self, px: &[u32], w: u32, h: u32, (u, v): (f64, f64), (du, dv): (f64, f64), wrap: bool, cov: &[f32], out: &mut [u32]) {
+        let turned = dv != 0.0;
+        if !turned {
+            let has = self.0.as_ref().is_some_and(|r| r.has(u, du, cov.len()));
+            // (columns of its own for a row with little in it: not worth it)
+            if has || cov.iter().filter(|&&k| k > 0.0).count() * 2 >= cov.len() {
+                let r = self.0.get_or_insert_with(|| {
+                    let mut r = SPARE.take().unwrap_or_else(|| Box::new(Upright::new()));
+                    r.key = None;
+                    r
+                });
+                r.row(px, w, h, (u, du), v, wrap, out);
+                return;
+            }
+        }
+        for (i, (o, &k)) in out.iter_mut().zip(cov).enumerate() {
+            if k > 0.0 {
+                *o = sample(px, w, h, u + du * i as f64, v + dv * i as f64, wrap);
+            }
+        }
+    }
+}
+
+impl Drop for Rows {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            SPARE.set(self.0.take());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_match_sample_exactly() {
+        let mut r = 0x9E37_79B9u32;
+        let mut next = move || {
+            r ^= r << 13;
+            r ^= r >> 17;
+            r ^= r << 5;
+            r
+        };
+        for round in 0..300 {
+            let (w, h) = (1 + next() % 40, 1 + next() % 40);
+            // empty rows, opaque and see-through pixels, invalid ones too
+            let px: Vec<u32> = (0..w * h).map(|i| match (i / w + round) % 4 {
+                0 => 0,
+                1 => next() | 0xFF00_0000,
+                2 => crate::flash::bitmapdata::premul(next()),
+                _ => if next() % 3 == 0 { next() } else { 0 },
+            }).collect();
+            let wrap = round % 3 == 0;
+            let real = |v: u32| v as f64 / u32::MAX as f64;
+            let du = (0.05 + real(next()) * 0.9) * if round % 7 == 0 { -1.0 } else { 1.0 };
+            let step_v = 0.05 + real(next()) * 0.9;
+            let dv = if round % 5 == 0 { real(next()) - 0.5 } else if round % 2 == 0 { 0.0 } else { -0.0 };
+            let (mut u, v0) = (real(next()) * 60.0 - 10.0, real(next()) * 60.0 - 10.0);
+            let mut rows = Rows::default();
+            for j in 0..60 {
+                // mostly the same columns, sometimes others, more or fewer
+                if next() % 8 == 0 {
+                    u += real(next()) - 0.5;
+                }
+                let n = 1 + next() as usize % 90;
+                let cov: Vec<f32> = (0..n).map(|_| if next() % 4 == 0 && round % 4 != 0 { 0.0 } else { 1.0 }).collect();
+                let v = v0 + step_v * j as f64;
+                let mut got = vec![0u32; n];
+                rows.row(&px, w, h, (u, v), (du, dv), wrap, &cov, &mut got);
+                for i in 0..n {
+                    if cov[i] > 0.0 {
+                        let want = sample(&px, w, h, u + du * i as f64, v + dv * i as f64, wrap);
+                        assert_eq!(got[i], want, "round {round} row {j} column {i}");
+                    }
+                }
+            }
+        }
+    }
 
     fn enlarged(px: &[u32], (w, h): (u32, u32), s: f64, (ow, oh): (i32, i32)) -> Vec<u32> {
         let plan = Plan::new((w, h), (s, s), (0, ow), (0, oh));

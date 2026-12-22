@@ -397,9 +397,10 @@ impl Renderer {
         let w = t.w as usize;
         let (ox, oy) = (t.ox, t.oy);
         let px = &mut *t.px;
+        let mut rows = lanczos::Rows::default();
         rasterize(lines, rule, t.clip, &mut self.scratch, |y, x0, cov| {
             let row = (y - oy) as usize * w + (x0 - ox) as usize;
-            paint.span(&mut px[row..row + cov.len()], x0, y, cov, mode);
+            paint.span(&mut px[row..row + cov.len()], x0, y, cov, mode, &mut rows);
         });
     }
 

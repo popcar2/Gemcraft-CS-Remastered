@@ -731,7 +731,8 @@ pub enum Paint<'a> {
 
 impl Paint<'_> {
     /// Fill `dst[x0..]` (one row at `y`) through the coverage values.
-    pub fn span(&self, dst: &mut [u32], x0: i32, y: i32, cov: &[f32], blend_mode: u8) {
+    /// `rows`: a new one for each drawing with this paint.
+    pub fn span(&self, dst: &mut [u32], x0: i32, y: i32, cov: &[f32], blend_mode: u8, rows: &mut super::lanczos::Rows) {
         match self {
             Paint::Solid(c) => {
                 let c = *c;
@@ -785,12 +786,7 @@ impl Paint<'_> {
                     ROW.with(|row| {
                         let mut row = row.borrow_mut();
                         row.resize(cov.len(), 0);
-                        for (i, (o, &k)) in row.iter_mut().zip(cov).enumerate() {
-                            if k > 0.0 {
-                                let (u, v) = (u0 + inv.a * i as f64, v0 + inv.b * i as f64);
-                                *o = super::lanczos::sample(bits.px, bits.w, bits.h, u, v, *repeat);
-                            }
-                        }
+                        rows.row(bits.px, bits.w, bits.h, (u0, v0), (inv.a, inv.b), *repeat, cov, &mut row);
                         paint_row(dst, cov, &row, ident, blend_mode, &xf);
                     });
                     return;
@@ -1496,7 +1492,7 @@ mod bench {
         let cov = vec![1.0f32; 1088];
         let t = std::time::Instant::now();
         for y in 0..612 {
-            p.span(&mut dst, 0, y, &cov, B_NORMAL);
+            p.span(&mut dst, 0, y, &cov, B_NORMAL, &mut Default::default());
         }
         eprintln!("bitmap span: {:.2} ns/px", t.elapsed().as_secs_f64() * 1e9 / (1088.0 * 612.0));
         let Paint::Bitmap { bits, .. } = &p else { return };
