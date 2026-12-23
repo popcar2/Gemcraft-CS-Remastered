@@ -1,6 +1,7 @@
 //! "Remaster Options": a section of our own at the end of the game's Options
 //! screen, with a vsync switch, a frame rate limit, the Lanczos filter,
-//! sharper trees, a Tab key that enrages waves and the kind of fullscreen.
+//! sharper trees, a Tab key that enrages waves, battles that load without
+//! waiting for their tip to be read and the kind of fullscreen.
 //!
 //! It is made of the game's own pieces (its section title and option panel
 //! classes), added to the list the Options screen scrolls, so it looks and
@@ -87,6 +88,7 @@ struct Parts {
     lanczos: Val,
     trees: Val,
     tab: Val,
+    hints: Val,
     fullscreen: Dropdown,
 }
 
@@ -99,7 +101,7 @@ fn state() -> &'static mut State {
 
 fn trace(m: &mut Marker) {
     if let Some(p) = &state().parts {
-        for v in [p.mc, p.scr, p.vsync, p.lanczos, p.trees, p.tab] {
+        for v in [p.mc, p.scr, p.vsync, p.lanczos, p.trees, p.tab, p.hints] {
             m.val(v);
         }
         for d in [p.fps, p.fullscreen] {
@@ -115,7 +117,14 @@ fn trace(m: &mut Marker) {
 /// A member of an object, whatever its namespace (private ones too).
 fn ns_of(v: Val, name: &str) -> NsSpec {
     let n = vm().intern(name);
-    let ns = v.as_obj().filter(|o| !o.class.is_null()).and_then(|o| o.class().itraits.by_name.get(&n)?.first().map(|e| e.0));
+    let ns = v.as_obj().filter(|o| !o.class.is_null()).and_then(|o| {
+        let traits = match o.kind {
+            // (a class: its statics)
+            ObjKind::Class(c) => unsafe { &(*c).ctraits },
+            _ => &o.class().itraits,
+        };
+        traits.by_name.get(&n)?.first().map(|e| e.0)
+    });
     NsSpec::One(ns.unwrap_or(NS_PUBLIC))
 }
 
@@ -240,18 +249,20 @@ fn build() -> RF<Option<Parts>> {
     let trees = panel("Sharper trees", RIGHT_X, y + 2.0 * LINE)?;
     let tab = panel("Tab to enrage wave", LEFT_X, y + 3.0 * LINE)?;
     let fullscreen = dropdown("Fullscreen Type", RIGHT_X, y + 3.0 * LINE, &FULLSCREENS.map(|f| f.1.to_string()))?;
+    let hints = panel("Skip loading hints", LEFT_X, y + 4.0 * LINE)?;
 
-    for item in [title, vsync, fps.panel, lanczos, trees, tab, fullscreen.panel] {
+    for item in [title, vsync, fps.panel, lanczos, trees, tab, fullscreen.panel, hints] {
         call(items, "push", &[item])?;
         call(cnt, "addChild", &[item])?;
     }
-    set(scr, "vpYMax", Val::num((y + 3.0 * LINE - VIEW).max(0.0)))?;
+    set(scr, "vpYMax", Val::num((y + 4.0 * LINE - VIEW).max(0.0)))?;
     call(scr, "renderViewport", &[])?;
 
     on(get(vsync, "plate")?, "click", false, "vsync clicked", vsync_clicked)?;
     on(get(lanczos, "plate")?, "click", false, "lanczos clicked", lanczos_clicked)?;
     on(get(trees, "plate")?, "click", false, "trees clicked", trees_clicked)?;
     on(get(tab, "plate")?, "click", false, "tab clicked", tab_clicked)?;
+    on(get(hints, "plate")?, "click", false, "hints clicked", hints_clicked)?;
     // a press anywhere else closes the list (on the stage itself there is
     // no capture phase)
     let stage = Val::obj(display::player().stage);
@@ -259,7 +270,7 @@ fn build() -> RF<Option<Parts>> {
     on(stage, "mouseDown", false, "pressed", pressed)?;
     on(stage, "keyDown", false, "key down", key_down)?;
     on(stage, "keyUp", false, "key up", key_up)?;
-    Ok(Some(Parts { mc, scr, vsync, fps, lanczos, trees, tab, fullscreen }))
+    Ok(Some(Parts { mc, scr, vsync, fps, lanczos, trees, tab, hints, fullscreen }))
 }
 
 /// Show the current settings.
@@ -269,6 +280,7 @@ fn show(p: &Parts) -> RF<()> {
     call(get(p.lanczos, "btn")?, "gotoAndStop", &frame(settings::lanczos()))?;
     call(get(p.trees, "btn")?, "gotoAndStop", &frame(settings::sharp_trees()))?;
     call(get(p.tab, "btn")?, "gotoAndStop", &frame(settings::tab_enrage()))?;
+    call(get(p.hints, "btn")?, "gotoAndStop", &frame(settings::skip_hints()))?;
     show_choice(&p.fps, settings::FPS_CHOICES.iter().position(|&f| f == settings::max_fps()))?;
     show_choice(&p.fullscreen, FULLSCREENS.iter().position(|f| f.0 == settings::exclusive_fullscreen()))
 }
@@ -341,6 +353,14 @@ fn tab_clicked(_: Val, _: &[Val]) -> R {
     Ok(Val::UNDEF)
 }
 
+fn hints_clicked(_: Val, _: &[Val]) -> R {
+    if let Some(p) = state().parts {
+        settings::set_skip_hints(!settings::skip_hints());
+        show(&p)?;
+    }
+    Ok(Val::UNDEF)
+}
+
 fn dropdown_clicked(_: Val, args: &[Val]) -> R {
     if let (Some(p), Some(&e)) = (state().parts, args.first()) {
         let target = events::ev(e)?.current_target;
@@ -379,6 +399,33 @@ fn pressed(_: Val, args: &[Val]) -> R {
         open_list(&p, None)?;
     }
     Ok(Val::UNDEF)
+}
+
+// ------------------------------------------------------------------ loading
+
+/// The game has just begun to load a battle (GroundTextureBuilder.
+/// startCreatingGroundTexture has run): its first `extraWaitingForHints`
+/// frames only give time to read the tip on the loading screen. Take them
+/// out, unless the screen shows the compass's gems: they are the clue to
+/// a puzzle, shown nowhere else (the game waits longer for them too).
+pub fn battle_loading() {
+    if settings::skip_hints() {
+        check(skip_wait());
+    }
+}
+
+fn skip_wait() -> RF<()> {
+    let gv = class(GAME, "GV")?;
+    if get(gv, "main.mcAsyncThreadProgressBar.compassMarker0.visible")? != Val::bool(false) {
+        return Ok(());
+    }
+    let builder = class(&format!("{GAME}.utils"), "GroundTextureBuilder")?;
+    let wait = num(builder, "extraWaitingForHints")?;
+    set(builder, "extraWaitingForHints", Val::int(0))?;
+    // the percentage shown counts them
+    let left = Val::num((num(gv, "progressWaiting")? - wait).max(0.0));
+    set(gv, "progressWaiting", left)?;
+    set(gv, "progressWaitingMax", left)
 }
 
 // ------------------------------------------------------------------ Tab on a wave stone
@@ -596,6 +643,8 @@ fn update(p: &Parts, shown: bool) -> RF<()> {
         show_info(p, "Draws the battlefield's trees at the screen's full resolution.\n\nWhen off, trees are drawn at the game's own resolution and enlarged like the ground around them, so the whole battlefield has the same look.\n\nTakes effect at the next battle")?;
     } else if lit(p.tab)? {
         show_info(p, "Press tab to enrage a wave. The amount enraged is based on the gem bomb counter.")?;
+    } else if lit(p.hints)? {
+        show_info(p, "Loads levels as fast as possible instead of waiting the obligatory 2 second timer for viewing a loading hint.\nStill waits for important loading hints and puzzles.")?;
     } else if lit(p.fullscreen.panel)? {
         show_info(p, "Change the default fullscreen type when turning on fullscreen.")?;
     }

@@ -61,12 +61,13 @@ entries! {
     19, "com.giab.games.gccs.steam.ingame:IngameDestroyer/destroyWizLock", destroy_wiz_lock, check_19;
     20, "com.giab.games.gccs.steam.ingame:IngameDestroyer/setManaShardDepleted", set_mana_shard_depleted, check_20;
     21, "com.giab.common.utils:StringToolbox/base64DecodeByteArray", base64_decode, check_21;
+    22, "com.giab.games.gccs.steam.utils:GroundTextureBuilder/startCreatingGroundTexture", battle_loading, check_22;
 }
 
 /// entries not checked call by call
-const UNCHECKED: &[usize] = &[6, 7, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20, 21];
+const UNCHECKED: &[usize] = &[6, 7, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22];
 
-const N: usize = 22;
+const N: usize = 23;
 /// the translated methods
 static mut ORIG: [Option<CompiledFn>; N] = [None; N];
 
@@ -715,6 +716,18 @@ mod anim {
 pub fn frame_end() {
     par::frame_end();
     mana_bar::flush();
+}
+
+// ------------------------------------------------------------------ loading
+
+/// GroundTextureBuilder.startCreatingGroundTexture(stageData), and what the
+/// remaster options change about it.
+unsafe extern "C" fn battle_loading(env: u64, this: u64, argc: u64, argv: *const u64) -> u64 {
+    let r = orig(22)(env, this, argc, argv);
+    if r != abi::EXC {
+        crate::remaster::battle_loading();
+    }
+    r
 }
 
 // ------------------------------------------------------------------ text
