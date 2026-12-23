@@ -1,11 +1,12 @@
 //! "Remaster Options": a section of our own at the end of the game's Options
 //! screen, with a vsync switch, a frame rate limit, the Lanczos filter,
-//! sharper trees and a Tab key that enrages waves.
+//! sharper trees, a Tab key that enrages waves and the kind of fullscreen.
 //!
 //! It is made of the game's own pieces (its section title and option panel
 //! classes), added to the list the Options screen scrolls, so it looks and
-//! moves like the rest. The frame rate limit opens a list of choices over
-//! the panels above it, as it is the last line of the screen.
+//! moves like the rest. The frame rate limit and the kind of fullscreen open
+//! a list of choices over the panels above them, as they are at the end of
+//! the screen.
 
 use crate::conv;
 use crate::flash::display::{self, disp};
@@ -44,12 +45,36 @@ struct State {
     parts: Option<Parts>,
     /// adding the section failed: not tried again
     failed: bool,
-    open: bool,
-    /// where the limit's panel was when its list was opened
+    /// the panel whose list of choices is open
+    open: Option<Dropdown>,
+    /// where that panel was when its list was opened
     open_y: f64,
     /// Tab is held (its repeats do nothing)
     tab_down: bool,
 }
+
+/// An option panel that opens a list of choices.
+#[derive(Clone, Copy)]
+struct Dropdown {
+    panel: Val,
+    /// on the panel: the chosen value
+    value: Val,
+    /// the list of choices, and its option panels in order (the first `n`)
+    list: Val,
+    rows: [Val; MOST_CHOICES],
+    n: usize,
+}
+
+const MOST_CHOICES: usize = settings::FPS_CHOICES.len();
+
+impl Dropdown {
+    fn rows(&self) -> &[Val] {
+        &self.rows[..self.n]
+    }
+}
+
+/// The kinds of fullscreen listed: is it the exclusive one, and its name.
+const FULLSCREENS: [(bool, &str); 2] = [(true, "Exclusive"), (false, "Borderless")];
 
 /// Objects made here (the game does not hold all of them).
 #[derive(Clone, Copy)]
@@ -58,18 +83,14 @@ struct Parts {
     mc: Val,
     scr: Val,
     vsync: Val,
-    fps: Val,
+    fps: Dropdown,
     lanczos: Val,
     trees: Val,
     tab: Val,
-    /// the limit's panel: the chosen value
-    value: Val,
-    /// the list of choices, and its option panels in order
-    list: Val,
-    rows: [Val; settings::FPS_CHOICES.len()],
+    fullscreen: Dropdown,
 }
 
-static mut STATE: State = State { parts: None, failed: false, open: false, open_y: 0.0, tab_down: false };
+static mut STATE: State = State { parts: None, failed: false, open: None, open_y: 0.0, tab_down: false };
 
 /// Only the game's thread uses it.
 fn state() -> &'static mut State {
@@ -78,8 +99,13 @@ fn state() -> &'static mut State {
 
 fn trace(m: &mut Marker) {
     if let Some(p) = &state().parts {
-        for v in [p.mc, p.scr, p.vsync, p.fps, p.lanczos, p.trees, p.tab, p.value, p.list].into_iter().chain(p.rows) {
+        for v in [p.mc, p.scr, p.vsync, p.lanczos, p.trees, p.tab] {
             m.val(v);
+        }
+        for d in [p.fps, p.fullscreen] {
+            for v in [d.panel, d.value, d.list].into_iter().chain(d.rows) {
+                m.val(v);
+            }
         }
     }
 }
@@ -146,6 +172,45 @@ fn check(r: RF<()>) -> bool {
 
 // ------------------------------------------------------------------ building
 
+/// An option panel that opens a list of `labels` when clicked.
+fn dropdown(label: &str, x: f64, y: f64, labels: &[String]) -> RF<Dropdown> {
+    let main = panel(label, x, y)?;
+    // the chosen value: a panel's text (it brings the game's font), right
+    // of the label, and an arrow in the panel's box
+    let value = get(panel("", 0.0, 0.0)?, "tf")?;
+    call(main, "addChild", &[value])?;
+    let arrow = make("flash.display", "Shape", &[])?;
+    let g = get(arrow, "graphics")?;
+    call(g, "beginFill", &[Val::int(GOLD), Val::num(1.0)])?;
+    call(g, "moveTo", &[Val::num(5.0), Val::num(8.0)])?;
+    call(g, "lineTo", &[Val::num(16.0), Val::num(8.0)])?;
+    call(g, "lineTo", &[Val::num(10.5), Val::num(14.5)])?;
+    call(g, "endFill", &[])?;
+    set(arrow, "x", Val::num(BOX_X))?;
+    set(arrow, "y", Val::num(5.0))?;
+    call(main, "addChild", &[arrow])?;
+
+    // the list of choices, over a ground that hides what is below
+    let list = make("flash.display", "Sprite", &[])?;
+    let ground = make("flash.display", "Shape", &[])?;
+    let g = get(ground, "graphics")?;
+    let h = CHOICE_H * (labels.len() - 1) as f64 + PANEL_H;
+    call(g, "beginFill", &[Val::int(0), Val::num(1.0)])?;
+    call(g, "drawRect", &[Val::num(0.0), Val::num(0.0), Val::num(PANEL_W), Val::num(h)])?;
+    call(g, "endFill", &[])?;
+    call(list, "addChild", &[ground])?;
+    let mut rows = [Val::NULL; MOST_CHOICES];
+    for (i, l) in labels.iter().enumerate() {
+        let row = panel(l, 0.0, 0.0)?;
+        set(row, "y", Val::num(i as f64 * CHOICE_H))?;
+        call(list, "addChild", &[row])?;
+        on(get(row, "plate")?, "click", false, "choice clicked", choice_clicked)?;
+        rows[i] = row;
+    }
+    on(get(main, "plate")?, "click", false, "dropdown clicked", dropdown_clicked)?;
+    Ok(Dropdown { panel: main, value, list, rows, n: labels.len() })
+}
+
 /// Add the section to the Options screen. None: the game has not made the
 /// screen yet.
 fn build() -> RF<Option<Parts>> {
@@ -170,53 +235,20 @@ fn build() -> RF<Option<Parts>> {
     let y = last + SECTION_GAP;
     let title = make(PIECES, "McOptTitle", &[text("Remaster Options"), Val::num(TITLE_X), Val::num(y)])?;
     let vsync = panel("Vertical sync", LEFT_X, y + LINE)?;
-    let fps = panel("Max FPS", RIGHT_X, y + LINE)?;
+    let fps = dropdown("Max FPS", RIGHT_X, y + LINE, &settings::FPS_CHOICES.map(settings::fps_label))?;
     let lanczos = panel("Apply Lanczos filter", LEFT_X, y + 2.0 * LINE)?;
     let trees = panel("Sharper trees", RIGHT_X, y + 2.0 * LINE)?;
     let tab = panel("Tab to enrage wave", LEFT_X, y + 3.0 * LINE)?;
+    let fullscreen = dropdown("Fullscreen Type", RIGHT_X, y + 3.0 * LINE, &FULLSCREENS.map(|f| f.1.to_string()))?;
 
-    // the chosen value: a panel's text (it brings the game's font), right
-    // of the label, and an arrow in the panel's box
-    let value = get(panel("", 0.0, 0.0)?, "tf")?;
-    call(fps, "addChild", &[value])?;
-    let arrow = make("flash.display", "Shape", &[])?;
-    let g = get(arrow, "graphics")?;
-    call(g, "beginFill", &[Val::int(GOLD), Val::num(1.0)])?;
-    call(g, "moveTo", &[Val::num(5.0), Val::num(8.0)])?;
-    call(g, "lineTo", &[Val::num(16.0), Val::num(8.0)])?;
-    call(g, "lineTo", &[Val::num(10.5), Val::num(14.5)])?;
-    call(g, "endFill", &[])?;
-    set(arrow, "x", Val::num(BOX_X))?;
-    set(arrow, "y", Val::num(5.0))?;
-    call(fps, "addChild", &[arrow])?;
-
-    for item in [title, vsync, fps, lanczos, trees, tab] {
+    for item in [title, vsync, fps.panel, lanczos, trees, tab, fullscreen.panel] {
         call(items, "push", &[item])?;
         call(cnt, "addChild", &[item])?;
     }
     set(scr, "vpYMax", Val::num((y + 3.0 * LINE - VIEW).max(0.0)))?;
     call(scr, "renderViewport", &[])?;
 
-    // the list of choices, over a ground that hides what is below
-    let list = make("flash.display", "Sprite", &[])?;
-    let ground = make("flash.display", "Shape", &[])?;
-    let g = get(ground, "graphics")?;
-    let h = CHOICE_H * (settings::FPS_CHOICES.len() - 1) as f64 + PANEL_H;
-    call(g, "beginFill", &[Val::int(0), Val::num(1.0)])?;
-    call(g, "drawRect", &[Val::num(0.0), Val::num(0.0), Val::num(PANEL_W), Val::num(h)])?;
-    call(g, "endFill", &[])?;
-    call(list, "addChild", &[ground])?;
-    let mut rows = [Val::NULL; settings::FPS_CHOICES.len()];
-    for (i, &f) in settings::FPS_CHOICES.iter().enumerate() {
-        let row = panel(&settings::fps_label(f), 0.0, 0.0)?;
-        set(row, "y", Val::num(i as f64 * CHOICE_H))?;
-        call(list, "addChild", &[row])?;
-        on(get(row, "plate")?, "click", false, "choice clicked", choice_clicked)?;
-        rows[i] = row;
-    }
-
     on(get(vsync, "plate")?, "click", false, "vsync clicked", vsync_clicked)?;
-    on(get(fps, "plate")?, "click", false, "limit clicked", fps_clicked)?;
     on(get(lanczos, "plate")?, "click", false, "lanczos clicked", lanczos_clicked)?;
     on(get(trees, "plate")?, "click", false, "trees clicked", trees_clicked)?;
     on(get(tab, "plate")?, "click", false, "tab clicked", tab_clicked)?;
@@ -227,7 +259,7 @@ fn build() -> RF<Option<Parts>> {
     on(stage, "mouseDown", false, "pressed", pressed)?;
     on(stage, "keyDown", false, "key down", key_down)?;
     on(stage, "keyUp", false, "key up", key_up)?;
-    Ok(Some(Parts { mc, scr, vsync, fps, lanczos, trees, tab, value, list, rows }))
+    Ok(Some(Parts { mc, scr, vsync, fps, lanczos, trees, tab, fullscreen }))
 }
 
 /// Show the current settings.
@@ -237,32 +269,43 @@ fn show(p: &Parts) -> RF<()> {
     call(get(p.lanczos, "btn")?, "gotoAndStop", &frame(settings::lanczos()))?;
     call(get(p.trees, "btn")?, "gotoAndStop", &frame(settings::sharp_trees()))?;
     call(get(p.tab, "btn")?, "gotoAndStop", &frame(settings::tab_enrage()))?;
-    set(p.value, "text", text(&settings::fps_label(settings::max_fps())))?;
-    // text fields keep 2 pixels around their text
-    let w = num(p.value, "textWidth")?;
-    set(p.value, "x", Val::num(BOX_X - 12.0 - w))?;
-    for (row, &f) in p.rows.iter().zip(&settings::FPS_CHOICES) {
-        let b = get(*row, "btn")?;
-        call(b, "gotoAndStop", &frame(true))?;
-        set(b, "visible", Val::bool(f == settings::max_fps()))?;
+    show_choice(&p.fps, settings::FPS_CHOICES.iter().position(|&f| f == settings::max_fps()))?;
+    show_choice(&p.fullscreen, FULLSCREENS.iter().position(|f| f.0 == settings::exclusive_fullscreen()))
+}
+
+/// Show choice number `chosen` on the panel and in its list.
+fn show_choice(d: &Dropdown, chosen: Option<usize>) -> RF<()> {
+    for (i, &row) in d.rows().iter().enumerate() {
+        let b = get(row, "btn")?;
+        call(b, "gotoAndStop", &[Val::int(2)])?;
+        set(b, "visible", Val::bool(chosen == Some(i)))?;
+        if chosen == Some(i) {
+            set(d.value, "text", get(row, "tf.text")?)?;
+        }
     }
-    Ok(())
+    // text fields keep 2 pixels around their text
+    let w = num(d.value, "textWidth")?;
+    set(d.value, "x", Val::num(BOX_X - 12.0 - w))
 }
 
 // ------------------------------------------------------------------ clicks
 
-fn toggle_list(p: &Parts, open: bool) -> RF<()> {
+/// Open the list of `d`, or none; one that is open closes.
+fn open_list(p: &Parts, d: Option<Dropdown>) -> RF<()> {
     let cnt = get(p.mc, "cnt")?;
-    if open {
-        let y = num(p.fps, "y")?;
-        set(p.list, "x", Val::num(RIGHT_X))?;
-        set(p.list, "y", Val::num(y - CHOICE_H * settings::FPS_CHOICES.len() as f64))?;
-        call(cnt, "addChild", &[p.list])?;
-        state().open_y = y;
-    } else if is_child(p.list, cnt) {
-        call(cnt, "removeChild", &[p.list])?;
+    if let Some(old) = state().open.take() {
+        if is_child(old.list, cnt) {
+            call(cnt, "removeChild", &[old.list])?;
+        }
     }
-    state().open = open;
+    if let Some(d) = d {
+        let y = num(d.panel, "y")?;
+        set(d.list, "x", Val::num(RIGHT_X))?;
+        set(d.list, "y", Val::num(y - CHOICE_H * d.n as f64))?;
+        call(cnt, "addChild", &[d.list])?;
+        state().open_y = y;
+    }
+    state().open = d;
     Ok(())
 }
 
@@ -298,9 +341,12 @@ fn tab_clicked(_: Val, _: &[Val]) -> R {
     Ok(Val::UNDEF)
 }
 
-fn fps_clicked(_: Val, _: &[Val]) -> R {
-    if let Some(p) = state().parts {
-        toggle_list(&p, !state().open)?;
+fn dropdown_clicked(_: Val, args: &[Val]) -> R {
+    if let (Some(p), Some(&e)) = (state().parts, args.first()) {
+        let target = events::ev(e)?.current_target;
+        let clicked = [p.fps, p.fullscreen].into_iter().find(|d| is_child(target, d.panel));
+        let was = state().open.map(|d| d.panel.obj_ptr());
+        open_list(&p, clicked.filter(|d| was != Some(d.panel.obj_ptr())))?;
     }
     Ok(Val::UNDEF)
 }
@@ -308,25 +354,29 @@ fn fps_clicked(_: Val, _: &[Val]) -> R {
 fn choice_clicked(_: Val, args: &[Val]) -> R {
     if let (Some(p), Some(&e)) = (state().parts, args.first()) {
         let target = events::ev(e)?.current_target;
-        if let Some(i) = p.rows.iter().position(|&r| is_child(target, r)) {
+        let choice = |d: &Dropdown| d.rows().iter().position(|&r| is_child(target, r));
+        if let Some(i) = choice(&p.fps) {
             settings::set_max_fps(settings::FPS_CHOICES[i]);
-            toggle_list(&p, false)?;
-            show(&p)?;
+        } else if let Some(i) = choice(&p.fullscreen) {
+            // (the window follows at its next drawing if it is fullscreen)
+            settings::set_exclusive_fullscreen(FULLSCREENS[i].0);
         }
+        open_list(&p, None)?;
+        show(&p)?;
     }
     Ok(Val::UNDEF)
 }
 
 fn pressed(_: Val, args: &[Val]) -> R {
-    if let (true, Some(p), Some(&e)) = (state().open, state().parts, args.first()) {
+    if let (Some(d), Some(p), Some(&e)) = (state().open, state().parts, args.first()) {
         let mut o = events::ev(e)?.target.obj_ptr();
         while !o.is_null() {
-            if o == p.list.obj_ptr() || o == p.fps.obj_ptr() {
+            if o == d.list.obj_ptr() || o == d.panel.obj_ptr() {
                 return Ok(Val::UNDEF);
             }
             o = disp(unsafe { &*o }).parent;
         }
-        toggle_list(&p, false)?;
+        open_list(&p, None)?;
     }
     Ok(Val::UNDEF)
 }
@@ -497,25 +547,27 @@ pub fn tick() {
         return;
     };
     let shown = p.mc.as_obj().is_some_and(|o| !disp(o).parent.is_null());
-    if shown || s.open {
+    if shown || s.open.is_some() {
         s.failed = !check(update(&p, shown));
     }
 }
 
 fn update(p: &Parts, shown: bool) -> RF<()> {
     // the list does not stay when the screen is closed or scrolled
-    if state().open && (!shown || num(p.fps, "y")? != state().open_y) {
-        toggle_list(p, false)?;
+    if let Some(d) = state().open {
+        if !shown || num(d.panel, "y")? != state().open_y {
+            open_list(p, None)?;
+        }
     }
     if !shown {
         return Ok(());
     }
-    if state().open {
-        let (x, y) = (num(p.list, "mouseX")?, num(p.list, "mouseY")?);
-        let h = CHOICE_H * p.rows.len() as f64;
+    if let Some(d) = state().open {
+        let (x, y) = (num(d.list, "mouseX")?, num(d.list, "mouseY")?);
+        let h = CHOICE_H * d.n as f64;
         let inside = (0.0..PANEL_W).contains(&x) && (0.0..h).contains(&y);
         let over = inside.then(|| (y / CHOICE_H) as usize);
-        for (i, &row) in p.rows.iter().enumerate() {
+        for (i, &row) in d.rows().iter().enumerate() {
             highlight(row, over == Some(i))?;
         }
         if inside {
@@ -530,13 +582,13 @@ fn update(p: &Parts, shown: bool) -> RF<()> {
             }
             hide_info(p)?;
         }
-        highlight(p.fps, true)?;
+        highlight(d.panel, true)?;
         return Ok(());
     }
     let lit = |panel: Val| -> RF<bool> { Ok(num(panel, "plate.currentFrame")? == 2.0) };
     if lit(p.vsync)? {
         show_info(p, "Draws in step with the screen's refresh.\nTurning it off lowers input delay, but the picture may tear")?;
-    } else if lit(p.fps)? {
+    } else if lit(p.fps.panel)? {
         show_info(p, "Most frames drawn per second. Movement is smoothed up to this rate; the game's speed does not change.\n\nWith vertical sync on, the screen's refresh rate is the upper limit")?;
     } else if lit(p.lanczos)? {
         show_info(p, "Enlarges the game's low-resolution pictures (such as the battlefield ground) smoothly with a Lanczos filter, instead of as blocky squares.\n\nPictures already made keep their look until the game makes them again (for example, at the next battle)")?;
@@ -544,6 +596,8 @@ fn update(p: &Parts, shown: bool) -> RF<()> {
         show_info(p, "Draws the battlefield's trees at the screen's full resolution.\n\nWhen off, trees are drawn at the game's own resolution and enlarged like the ground around them, so the whole battlefield has the same look.\n\nTakes effect at the next battle")?;
     } else if lit(p.tab)? {
         show_info(p, "Press tab to enrage a wave. The amount enraged is based on the gem bomb counter.")?;
+    } else if lit(p.fullscreen.panel)? {
+        show_info(p, "Change the default fullscreen type when turning on fullscreen.")?;
     }
     Ok(())
 }

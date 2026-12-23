@@ -342,6 +342,25 @@ pub mod window {
         }
     }
 
+    /// gccs-recomp patch: which kind of fullscreen `set_fullscreen` gives:
+    /// one that has the screen to itself, or (the default) a window without
+    /// borders over the whole screen. A window that is fullscreen changes
+    /// at once.
+    pub fn set_fullscreen_exclusive(exclusive: bool) {
+        let d = native_display().lock().unwrap();
+        #[cfg(target_os = "android")]
+        {
+            (d.native_requests)(native::Request::SetFullscreenExclusive(exclusive));
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
+            d.native_requests
+                .send(native::Request::SetFullscreenExclusive(exclusive))
+                .unwrap();
+        }
+    }
+
     /// Get current OS clipboard value
     pub fn clipboard_get() -> Option<String> {
         let mut d = native_display().lock().unwrap();

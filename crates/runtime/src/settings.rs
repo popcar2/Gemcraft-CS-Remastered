@@ -13,6 +13,7 @@ static MAX_FPS: AtomicU32 = AtomicU32::new(0);
 static LANCZOS: AtomicBool = AtomicBool::new(true);
 static SHARP_TREES: AtomicBool = AtomicBool::new(false);
 static TAB_ENRAGE: AtomicBool = AtomicBool::new(true);
+static EXCLUSIVE: AtomicBool = AtomicBool::new(false);
 /// Bumped whenever a setting that changes pictures changes, so cached
 /// drawings are made again.
 static LOOKS: AtomicU32 = AtomicU32::new(0);
@@ -46,6 +47,12 @@ pub fn tab_enrage() -> bool {
     TAB_ENRAGE.load(Relaxed)
 }
 
+/// Fullscreen has the screen to itself. Off (the default): it is a window
+/// without borders over the whole screen.
+pub fn exclusive_fullscreen() -> bool {
+    EXCLUSIVE.load(Relaxed)
+}
+
 /// Changes whenever a setting that changes pictures changes.
 pub fn looks() -> u32 {
     LOOKS.load(Relaxed)
@@ -64,6 +71,11 @@ pub fn set_sharp_trees(on: bool) {
 
 pub fn set_tab_enrage(on: bool) {
     TAB_ENRAGE.store(on, Relaxed);
+    save();
+}
+
+pub fn set_exclusive_fullscreen(on: bool) {
+    EXCLUSIVE.store(on, Relaxed);
     save();
 }
 
@@ -100,6 +112,7 @@ pub fn load() {
         LANCZOS.store(p.lanczos, Relaxed);
         SHARP_TREES.store(p.sharp_trees, Relaxed);
         TAB_ENRAGE.store(p.tab_enrage, Relaxed);
+        EXCLUSIVE.store(p.exclusive_fullscreen, Relaxed);
     }
     if let Some(v) = std::env::var_os("GCCS_LANCZOS") {
         LANCZOS.store(v != "0", Relaxed);
@@ -114,7 +127,15 @@ fn save() {
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let text = format!("vsync={}\nmax_fps={}\nlanczos={}\nsharp_trees={}\ntab_enrage={}\n", vsync() as u8, max_fps(), lanczos() as u8, sharp_trees() as u8, tab_enrage() as u8);
+    let text = format!(
+        "vsync={}\nmax_fps={}\nlanczos={}\nsharp_trees={}\ntab_enrage={}\nexclusive_fullscreen={}\n",
+        vsync() as u8,
+        max_fps(),
+        lanczos() as u8,
+        sharp_trees() as u8,
+        tab_enrage() as u8,
+        exclusive_fullscreen() as u8
+    );
     if let Err(e) = crate::files::write_whole(&p, text.as_bytes()) {
         eprintln!("could not save {}: {e}", p.display());
     }
@@ -128,11 +149,12 @@ struct Saved {
     lanczos: bool,
     sharp_trees: bool,
     tab_enrage: bool,
+    exclusive_fullscreen: bool,
 }
 
 impl Default for Saved {
     fn default() -> Saved {
-        Saved { vsync: true, max_fps: 0, lanczos: true, sharp_trees: false, tab_enrage: true }
+        Saved { vsync: true, max_fps: 0, lanczos: true, sharp_trees: false, tab_enrage: true, exclusive_fullscreen: false }
     }
 }
 
@@ -146,6 +168,7 @@ fn parse(s: &str) -> Saved {
             Some(("lanczos", v)) => o.lanczos = v != "0",
             Some(("sharp_trees", v)) => o.sharp_trees = v != "0",
             Some(("tab_enrage", v)) => o.tab_enrage = v != "0",
+            Some(("exclusive_fullscreen", v)) => o.exclusive_fullscreen = v != "0",
             _ => {}
         }
     }
@@ -161,6 +184,7 @@ mod tests {
         assert_eq!(parse("vsync=0\nmax_fps=144\n"), Saved { vsync: false, max_fps: 144, ..Saved::default() });
         assert_eq!(parse("vsync=1\nmax_fps=7\nlanczos=0\n"), Saved { lanczos: false, ..Saved::default() });
         assert_eq!(parse("sharp_trees=1\n"), Saved { sharp_trees: true, ..Saved::default() });
+        assert_eq!(parse("exclusive_fullscreen=1\n"), Saved { exclusive_fullscreen: true, ..Saved::default() });
         assert_eq!(parse("junk"), Saved::default());
     }
 }

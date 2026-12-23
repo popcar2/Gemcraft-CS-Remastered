@@ -616,8 +616,9 @@ struct App {
     limiter: crate::pacing::Limiter,
     began: f64,
     refreshes: crate::pacing::Refreshes,
-    /// vsync as it was last set on the window
+    /// vsync and the kind of fullscreen as they were last set on the window
     vsync: bool,
+    exclusive: bool,
     /// GCCS_GPU_SHOT=N:path: save the Nth GPU drawing (for tests)
     shot: Option<(u32, String)>,
     drawn: u32,
@@ -726,12 +727,14 @@ impl App {
             began: now(),
             refreshes: crate::pacing::Refreshes::new(),
             vsync: settings::vsync(),
+            exclusive: settings::exclusive_fullscreen(),
             shot: std::env::var("GCCS_GPU_SHOT").ok().and_then(|v| {
                 let (n, p) = v.split_once(':')?;
                 Some((n.parse().ok()?, p.to_string()))
             }),
             drawn: 0,
         };
+        window::set_fullscreen_exclusive(app.exclusive);
         app.shared.send(Msg::Size(app.size.0, app.size.1));
         app
     }
@@ -986,6 +989,11 @@ impl EventHandler for App {
                 eprintln!("[window] vsync cannot be changed here before a restart");
             }
         }
+        let exclusive = settings::exclusive_fullscreen();
+        if exclusive != self.exclusive {
+            self.exclusive = exclusive;
+            window::set_fullscreen_exclusive(exclusive);
+        }
         self.limiter.wait(settings::max_fps(), vsync);
         self.began = now();
         // timing for the game's interpolated drawings
@@ -1038,13 +1046,12 @@ impl EventHandler for App {
     }
 
     fn mouse_wheel_event(&mut self, _x: f32, y: f32) {
-        let Some((px, py)) = self.pointer else { return };
+        // (0: turned sideways)
+        let Some((px, py)) = self.pointer.filter(|_| y != 0.0) else { return };
         let (sx, sy) = self.to_stage(px, py);
         // Flash reports about 3 per notch
-        let d = (y.signum() * 3.0) as i32;
-        if d != 0 {
-            self.send(Msg::Input(Input::Wheel(sx, sy, d)));
-        }
+        let d = if y > 0.0 { 3 } else { -3 };
+        self.send(Msg::Input(Input::Wheel(sx, sy, d)));
     }
 
     fn mouse_button_down_event(&mut self, b: MouseButton, x: f32, y: f32) {

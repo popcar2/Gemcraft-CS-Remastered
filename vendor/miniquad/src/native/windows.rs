@@ -104,6 +104,14 @@ pub(crate) struct WindowsDisplay {
     /// the windowed client size asked for at the start (used when the
     /// window started fullscreen and so has no rectangle to go back to)
     start_size: (i32, i32),
+    /// gccs-recomp patch: fullscreen has the screen to itself (above all
+    /// other windows, minimized when another is switched to); if not, it is
+    /// a window without borders over the whole screen
+    exclusive: bool,
+    /// another window was switched to: minimize if fullscreen is exclusive
+    deactivated: bool,
+    /// how far the wheel was turned since the last whole notch
+    wheel: i32,
     dpi_aware: bool,
     window_resizable: bool,
     cursor_grabbed: bool,
@@ -305,10 +313,10 @@ impl WindowsDisplay {
                 });
                 SetWindowPos(
                     self.wnd,
-                    HWND_TOP,
+                    if self.exclusive { HWND_TOPMOST } else { HWND_NOTOPMOST },
                     m.left,
                     m.top,
-                    m.right - m.left,
+                    m.right - m.left + self.spare_column(),
                     m.bottom - m.top,
                     SWP_FRAMECHANGED,
                 );
@@ -319,12 +327,12 @@ impl WindowsDisplay {
                 // the frame first (new style), then the old placement
                 SetWindowPos(
                     self.wnd,
-                    std::ptr::null_mut(),
+                    HWND_NOTOPMOST,
                     0,
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
                 );
                 SetWindowPlacement(self.wnd, &wp);
             } else {
@@ -337,7 +345,7 @@ impl WindowsDisplay {
                 let m = monitor.unwrap_or(RECT { left: 0, top: 0, right: ww, bottom: wh });
                 SetWindowPos(
                     self.wnd,
-                    HWND_TOP,
+                    HWND_NOTOPMOST,
                     m.left + ((m.right - m.left) - ww).max(0) / 2,
                     m.top + ((m.bottom - m.top) - wh).max(0) / 2,
                     ww,
@@ -348,6 +356,52 @@ impl WindowsDisplay {
 
             ShowWindow(self.wnd, SW_SHOW);
         };
+    }
+
+    fn set_exclusive(&mut self, exclusive: bool) {
+        self.exclusive = exclusive;
+        if self.fullscreen {
+            self.set_fullscreen(true);
+        }
+    }
+
+    /// Graphics drivers give an OpenGL window that covers a screen exactly
+    /// the screen to itself. A borderless one is therefore one column wider,
+    /// past the screen's right edge; the program is not told of the column.
+    fn spare_column(&self) -> i32 {
+        (self.fullscreen && !self.exclusive) as i32
+    }
+
+    /// Show what was drawn. The spare column may be seen on a screen to the
+    /// right: it is black.
+    unsafe fn swap_buffers(&self) {
+        if self.spare_column() > 0 && !self.iconified {
+            use super::gl::*;
+            let (w, h) = {
+                let d = crate::native_display().lock().unwrap();
+                (d.screen_width, d.screen_height)
+            };
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(w, 0, 1, h);
+            glClearColor(0.0, 0.0, 0.0, 1.0);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glDisable(GL_SCISSOR_TEST);
+        }
+        SwapBuffers(self.dc);
+    }
+
+    /// Exclusive fullscreen makes room for a window that was switched to.
+    unsafe fn minimize_if_deactivated(&mut self) {
+        if std::mem::take(&mut self.deactivated)
+            && self.fullscreen
+            && self.exclusive
+            && GetForegroundWindow() != self.wnd
+            && IsIconic(self.wnd) == 0
+        {
+            // (the other window stays the active one)
+            ShowWindow(self.wnd, SW_SHOWMINNOACTIVE);
+        }
     }
 }
 
@@ -600,7 +654,18 @@ unsafe extern "system" fn win32_wndproc(
             // );
         }
         WM_MOUSEWHEEL => {
-            event_handler.mouse_wheel_event(0.0, (HIWORD(wparam as _) as i16) as f32);
+            // gccs-recomp patch: wheels finer than a notch send parts of one,
+            // which are added up
+            let turned = (HIWORD(wparam as _) as i16) as i32;
+            if payload.wheel.signum() != turned.signum() {
+                payload.wheel = 0;
+            }
+            payload.wheel += turned;
+            let notches = payload.wheel / WHEEL_DELTA as i32;
+            if notches != 0 {
+                payload.wheel %= WHEEL_DELTA as i32;
+                event_handler.mouse_wheel_event(0.0, (notches * WHEEL_DELTA as i32) as f32);
+            }
         }
 
         WM_MOUSEHWHEEL => {
@@ -768,7 +833,7 @@ unsafe extern "system" fn win32_wndproc(
                 payload.event_handler.as_mut().unwrap().update();
                 payload.event_handler.as_mut().unwrap().draw();
 
-                SwapBuffers(payload.dc);
+                payload.swap_buffers();
             }
         }
         WM_EXITSIZEMOVE | WM_EXITMENULOOP => {
@@ -797,6 +862,7 @@ unsafe extern "system" fn win32_wndproc(
             }
         }
         WM_ACTIVATE => {
+            payload.deactivated = LOWORD(wparam as _) == WA_INACTIVE;
             if LOWORD(wparam as _) == WA_ACTIVE || LOWORD(wparam as _) == WA_CLICKACTIVE {
                 event_handler.window_restored_event();
             } else {
@@ -1093,8 +1159,8 @@ impl WindowsDisplay {
             let mut client_rect: RECT = std::mem::zeroed();
             if GetClientRect(hwnd, &mut client_rect as *mut _ as _) != 0 {
                 // Calculate window width and height based on the client area
-                let window_width =
-                    ((client_rect.right - client_rect.left) as f32 / self.window_scale) as i32;
+                let client_width = client_rect.right - client_rect.left - self.spare_column();
+                let window_width = (client_width as f32 / self.window_scale) as i32;
                 let window_height =
                     ((client_rect.bottom - client_rect.top) as f32 / self.window_scale) as i32;
 
@@ -1169,6 +1235,7 @@ impl WindowsDisplay {
             } => self.set_window_size(new_width as _, new_height as _),
             SetWindowPosition { new_x, new_y } => self.set_window_position(new_x, new_y),
             SetFullscreen(fullscreen) => self.set_fullscreen(fullscreen),
+            SetFullscreenExclusive(exclusive) => self.set_exclusive(exclusive),
             ShowKeyboard(show) => {
                 // On Windows, ShowKeyboard controls IME state
                 if show {
@@ -1214,6 +1281,9 @@ where
             fullscreen: conf.fullscreen,
             windowed_placement: None,
             start_size: (conf.window_width as i32, conf.window_height as i32),
+            exclusive: false,
+            deactivated: false,
+            wheel: 0,
             dpi_aware: false,
             window_resizable: conf.window_resizable,
             cursor_grabbed: false,
@@ -1308,6 +1378,7 @@ where
                 }
             }
 
+            display.minimize_if_deactivated();
             if display.update_dimensions(wnd) {
                 let d = crate::native_display().lock().unwrap();
                 let width = d.screen_width as f32;
@@ -1324,7 +1395,7 @@ where
                 display.event_handler.as_mut().unwrap().update();
                 display.event_handler.as_mut().unwrap().draw();
 
-                SwapBuffers(display.dc);
+                display.swap_buffers();
             }
             if crate::native_display().lock().unwrap().quit_requested {
                 PostMessageW(display.wnd, WM_CLOSE, 0, 0);

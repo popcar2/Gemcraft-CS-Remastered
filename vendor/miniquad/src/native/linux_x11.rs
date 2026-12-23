@@ -53,6 +53,10 @@ pub struct X11Display {
     cursor_visible: bool,
     update_requested: bool,
     drag_n_drop: drag_n_drop::X11DnD,
+    fullscreen: bool,
+    exclusive: bool,
+    /// the last press of a wheel "button": which, and when
+    last_wheel: (libc::c_uint, Time),
 }
 
 impl X11Display {
@@ -95,6 +99,15 @@ impl X11Display {
                 if btn != crate::event::MouseButton::Unknown {
                     event_handler.mouse_button_down_event(btn, x, y);
                 } else {
+                    // gccs-recomp patch: one notch is one event. With a
+                    // scroll speed other than 1 in the desktop's settings,
+                    // Xwayland turns one notch into several presses (at 1.5:
+                    // one, two, one, two...), all at the same time.
+                    let wheel = (event.xbutton.button, event.xbutton.time);
+                    if wheel.1 != 0 && wheel == self.last_wheel {
+                        return;
+                    }
+                    self.last_wheel = wheel;
                     match event.xbutton.button {
                         4 => {
                             event_handler.mouse_wheel_event(0.0, 1.0);
@@ -264,77 +277,81 @@ impl X11Display {
         }
     }
 
-    // TODO: right now it just exits early if fullscreen is false.
-    // should be able to able to go back from fullscreen to windowed instead
-    unsafe fn set_fullscreen(&mut self, window: Window, fullscreen: bool) {
-        let wm_state = (self.libx11.XInternAtom)(
+    /// gccs-recomp patch: X11 has one kind of fullscreen. For an exclusive
+    /// one, the compositor is asked to stand aside (_NET_WM_BYPASS_COMPOSITOR),
+    /// so that the window's frames go to the screen directly.
+    unsafe fn update_bypass_compositor(&mut self, window: Window) {
+        let atom = |name: &[u8]| name.as_ptr() as *const _;
+        let bypass = (self.libx11.XInternAtom)(
             self.display,
-            b"_NET_WM_STATE\x00" as *const u8 as *const _,
+            atom(b"_NET_WM_BYPASS_COMPOSITOR\x00"),
             false as _,
         );
-        let wm_fullscreen = (self.libx11.XInternAtom)(
-            self.display,
-            if fullscreen {
-                b"_NET_WM_STATE_FULLSCREEN\x00" as *const u8 as *const _
-            } else {
-                b"\x00" as *const u8 as *const _
-            },
-            false as _,
-        );
-
-        // this is the first method to make window fullscreen
-        // hide it, change _NET_WM_STATE_FULLSCREEN property and than show it back
-        // someone on stackoverflow mentioned that this is not working on ubuntu/unity though
-        {
-            (self.libx11.XLowerWindow)(self.display, window);
-            (self.libx11.XUnmapWindow)(self.display, window);
-            (self.libx11.XSync)(self.display, false as _);
-
-            let mut atoms: [Atom; 2] = [wm_fullscreen, 0 as _];
+        if self.fullscreen && self.exclusive {
+            let cardinal =
+                (self.libx11.XInternAtom)(self.display, atom(b"CARDINAL\x00"), false as _);
+            let on: libc::c_long = 1;
             (self.libx11.XChangeProperty)(
                 self.display,
                 window,
-                wm_state,
-                4 as _,
+                bypass,
+                cardinal,
                 32,
                 PropModeReplace,
-                atoms.as_mut_ptr() as *mut _ as *mut _,
+                &on as *const _ as *const _,
                 1,
             );
-            (self.libx11.XMapWindow)(self.display, window);
-            (self.libx11.XRaiseWindow)(self.display, window);
-            (self.libx11.XFlush)(self.display);
+        } else {
+            (self.libx11.XDeleteProperty)(self.display, window, bypass);
         }
+        (self.libx11.XFlush)(self.display);
+    }
 
-        // however, this is X, so just in case - the second method
-        // send ClientMessage to the window with request to change property to fullscreen
-        {
-            let mut data = [0isize; 5];
+    /// gccs-recomp patch: ask the window manager to change the state of the
+    /// window, which stays shown. (miniquad hid the window and showed it
+    /// again: it lost the keyboard for a moment, so the release of the key
+    /// that asked for fullscreen could go missing, and the next press of it
+    /// passed for a repeat.)
+    unsafe fn set_fullscreen(&mut self, window: Window, fullscreen: bool) {
+        self.fullscreen = fullscreen;
+        self.update_bypass_compositor(window);
 
-            data[0] = 1;
-            data[1] = wm_fullscreen as isize;
-            data[2] = 0;
+        let atom = |name: &[u8]| name.as_ptr() as *const _;
+        let wm_state =
+            (self.libx11.XInternAtom)(self.display, atom(b"_NET_WM_STATE\x00"), false as _);
+        let wm_fullscreen = (self.libx11.XInternAtom)(
+            self.display,
+            atom(b"_NET_WM_STATE_FULLSCREEN\x00"),
+            false as _,
+        );
 
-            let mut ev = XClientMessageEvent {
-                type_0: 33,
-                serial: 0,
-                send_event: true as _,
-                message_type: wm_state,
-                window,
-                display: self.display,
-                format: 32,
-                data: ClientMessageData {
-                    l: std::mem::transmute(data),
-                },
-            };
-            (self.libx11.XSendEvent)(
-                self.display as _,
-                self.root,
-                false as _,
-                (1048576 | 131072) as _,
-                &mut ev as *mut XClientMessageEvent as *mut _,
-            );
-        }
+        let mut data = [0isize; 5];
+        // add the state or remove it
+        data[0] = fullscreen as isize;
+        data[1] = wm_fullscreen as isize;
+        // the request comes from a normal application
+        data[3] = 1;
+
+        let mut ev = XClientMessageEvent {
+            type_0: 33,
+            serial: 0,
+            send_event: true as _,
+            message_type: wm_state,
+            window,
+            display: self.display,
+            format: 32,
+            data: ClientMessageData {
+                l: std::mem::transmute(data),
+            },
+        };
+        (self.libx11.XSendEvent)(
+            self.display as _,
+            self.root,
+            false as _,
+            (1048576 | 131072) as _,
+            &mut ev as *mut XClientMessageEvent as *mut _,
+        );
+        (self.libx11.XFlush)(self.display);
     }
 
     unsafe fn set_window_size(&mut self, window: Window, new_width: i32, new_height: i32) {
@@ -431,6 +448,10 @@ impl X11Display {
                     self.set_window_position(self.window, new_x as _, new_y as _)
                 }
                 SetFullscreen(fullscreen) => self.set_fullscreen(self.window, fullscreen),
+                SetFullscreenExclusive(exclusive) => {
+                    self.exclusive = exclusive;
+                    self.update_bypass_compositor(self.window);
+                }
                 ShowKeyboard(..) => {
                     eprintln!("Not implemented for X11")
                 }
@@ -694,6 +715,9 @@ where
             cursor_cache: HashMap::new(),
             update_requested: true,
             drag_n_drop: Default::default(),
+            fullscreen: false,
+            exclusive: false,
+            last_wheel: (0, 0),
             cursor_icon: CursorIcon::Default,
             cursor_visible: true,
         };
