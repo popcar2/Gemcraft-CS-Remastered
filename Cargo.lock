@@ -984,6 +984,7 @@ dependencies = [
  "libm",
  "mimalloc",
  "miniquad",
+ "miniz_oxide",
  "nanomp3",
  "region",
  "rustc-hash",

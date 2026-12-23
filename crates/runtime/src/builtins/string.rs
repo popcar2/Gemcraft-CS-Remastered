@@ -33,7 +33,19 @@ pub fn find(h: &[u16], n: &[u16], from: usize) -> Option<usize> {
     if n.len() > h.len() {
         return None;
     }
-    (from..=h.len() - n.len()).find(|&i| &h[i..i + n.len()] == n)
+    // (most searches are for one character: the rest is only looked at
+    // where the first one is)
+    let (&first, rest) = n.split_first()?;
+    let last = h.len() - n.len();
+    let mut at = from;
+    while at <= last {
+        at += h[at..=last].iter().position(|&c| c == first)?;
+        if &h[at + 1..at + n.len()] == rest {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
 }
 
 fn rfind(h: &[u16], n: &[u16], from: usize) -> Option<usize> {
@@ -267,4 +279,29 @@ pub fn install() {
         }
         ok_str16(out)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_is_the_plain_search() {
+        let plain = |h: &[u16], n: &[u16], from: usize| (from..(h.len() + 1).saturating_sub(n.len())).find(|&i| &h[i..i + n.len()] == n);
+        let mut seed = 5u32;
+        let mut next = move |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 12) % n
+        };
+        for _ in 0..20_000 {
+            let mut word = |max: u32| (0..next(max)).map(|_| next(3) as u16).collect::<Vec<_>>();
+            let (h, n) = (word(12), word(5));
+            if n.is_empty() {
+                continue;
+            }
+            for from in 0..=h.len() {
+                assert_eq!(find(&h, &n, from), plain(&h, &n, from), "{h:?} {n:?} {from}");
+            }
+        }
+    }
 }

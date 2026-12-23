@@ -840,7 +840,18 @@ impl BmpData {
         let version = crate::render::next_version();
         // the pixels too are freed only by a collection
         PX_SINCE_GC.fetch_add(w as usize * h as usize * 4, std::sync::atomic::Ordering::Relaxed);
-        BmpData { w, h, transparent, px: vec![c; (w * h) as usize].into(), pending: None, disposed: false, locked: false, version, born: version, hi: None, content: None, content_ver: 0, clear_lo: None, log: None, lazy: false, in_lazy: false, feeds_gen: 0, turns: Turns::default(), sent_ver: 0, changes: Vec::new() }
+        let n = (w * h) as usize;
+        let px = if c != 0 && n > 1 << 21 && work::enabled() {
+            // (fresh pages are 0 for free; the color costs milliseconds.
+            // Not for pictures the size of the screen: those made in play
+            // are shown at once, and the frame would wait for the tasks)
+            let mut px = Plane::from(vec![0; n]);
+            work::rows(&mut px, (w, h), &mut [], n, true, Box::new(move |to: &mut Band, _: &[Source]| to.px.fill(c)));
+            px
+        } else {
+            vec![c; n].into()
+        };
+        BmpData { w, h, transparent, px, pending: None, disposed: false, locked: false, version, born: version, hi: None, content: None, content_ver: 0, clear_lo: None, log: None, lazy: false, in_lazy: false, feeds_gen: 0, turns: Turns::default(), sent_ver: 0, changes: Vec::new() }
     }
 
     /// Before an operation that would go in the log: when the log is at

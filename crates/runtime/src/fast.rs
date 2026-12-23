@@ -60,12 +60,13 @@ entries! {
     18, "com.giab.games.gccs.steam.ingame:IngameDestroyer/demolishOwnBuilding", demolish_own_building, check_18;
     19, "com.giab.games.gccs.steam.ingame:IngameDestroyer/destroyWizLock", destroy_wiz_lock, check_19;
     20, "com.giab.games.gccs.steam.ingame:IngameDestroyer/setManaShardDepleted", set_mana_shard_depleted, check_20;
+    21, "com.giab.common.utils:StringToolbox/base64DecodeByteArray", base64_decode, check_21;
 }
 
 /// entries not checked call by call
-const UNCHECKED: &[usize] = &[6, 7, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20];
+const UNCHECKED: &[usize] = &[6, 7, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20, 21];
 
-const N: usize = 21;
+const N: usize = 22;
 /// the translated methods
 static mut ORIG: [Option<CompiledFn>; N] = [None; N];
 
@@ -714,6 +715,54 @@ mod anim {
 pub fn frame_end() {
     par::frame_end();
     mana_bar::flush();
+}
+
+// ------------------------------------------------------------------ text
+
+/// StringToolbox.base64DecodeByteArray(text).
+unsafe extern "C" fn base64_decode(env: u64, this: u64, argc: u64, argv: *const u64) -> u64 {
+    let text = if argc == 1 { Val(*argv).as_str() } else { None };
+    // (shorter than one group: the values it lacks are undefined)
+    let Some(text) = text.filter(|t| t.chars.len() >= 4) else {
+        note_fallback(21);
+        return orig(21)(env, this, argc, argv);
+    };
+    let data = base64_bytes(&text.chars);
+    if VERIFYING.load(Ordering::Relaxed) {
+        let r = orig(21)(env, this, argc, argv);
+        let same = matches!(obj(r).map(|o| &o.kind), Some(ObjKind::ByteArray(b)) if b.data == data && b.pos == 0 && !b.little);
+        eprintln!("[fast] base64DecodeByteArray: {} characters, {}", text.chars.len(), if same { "same" } else { "differs" });
+        return r;
+    }
+    let bytes = crate::builtins::bytearray::ByteArrayData { data, ..Default::default() };
+    Val::obj(crate::vm::vm().alloc(crate::builtins::class_named("flash.utils::ByteArray"), ObjKind::ByteArray(bytes))).0
+}
+
+/// The bytes of `text` (4 characters or more) as the game decodes them:
+/// other characters count as -1, and a last group cut short takes what it
+/// lacks from the group before.
+fn base64_bytes(text: &[u16]) -> Vec<u8> {
+    const CHARS: &[u8; 65] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
+    const VALUE: [i8; 128] = {
+        let mut t = [-1; 128];
+        let mut i = 0;
+        while i < CHARS.len() {
+            t[CHARS[i] as usize] = i as i8;
+            i += 1;
+        }
+        t
+    };
+    let mut out = Vec::with_capacity(text.len() / 4 * 3 + 3);
+    let mut v = [0i32; 4];
+    for group in text.chunks(4) {
+        for (v, &c) in v.iter_mut().zip(group) {
+            *v = VALUE.get(c as usize).map_or(-1, |&x| x as i32);
+        }
+        let bytes = [(v[0] << 2) + ((v[1] & 48) >> 4), ((v[1] & 15) << 4) + ((v[2] & 60) >> 2), ((v[2] & 3) << 6) + v[3]];
+        // ("=" ends the group)
+        out.extend(bytes.iter().zip(&v[1..]).take_while(|(_, &v)| v != 64).map(|(&b, _)| b as u8));
+    }
+    out
 }
 
 // ------------------------------------------------------------------ vfx
@@ -4440,3 +4489,18 @@ unsafe fn rm_check(env: u64, this: u64, argc: u64, argv: *const u64) {
 
 #[path = "fast_par.rs"]
 mod par;
+
+#[cfg(test)]
+mod tests {
+    use super::base64_bytes;
+
+    #[test]
+    fn base64_as_the_game_reads_it() {
+        let of = |s: &str| base64_bytes(&s.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(of("TWFuTWE="), b"ManMa");
+        assert_eq!(of("TWFuTQ=="), b"ManM");
+        assert_eq!(of("+/+/"), [0xFB, 0xFF, 0xBF]);
+        // cut short: the rest comes from the group before
+        assert_eq!(of("TWFuTQ"), of("TWFuTQFu"));
+    }
+}

@@ -165,16 +165,55 @@ fn find_swf(given: Option<PathBuf>) -> Result<PathBuf, String> {
     })
 }
 
-/// The SWF's single ABC block and its document class name.
 /// Decompress and parse the game file. It is kept for the whole run: assets
 /// are read straight from it.
 pub fn load_swf(swf_bytes: &[u8]) -> Result<&'static swf::Swf<'static>, String> {
-    let buf: &'static swf::SwfBuf =
-        Box::leak(Box::new(swf::decompress_swf(swf_bytes).map_err(|e| format!("not a readable SWF: {e}"))?));
+    parse(swf::decompress_swf(swf_bytes).map_err(|e| format!("not a readable SWF: {e}"))?)
+}
+
+/// As load_swf, for a file that unpack.rs has unpacked to `body`.
+fn load_unpacked(swf_bytes: &[u8], mut body: Vec<u8>) -> Result<&'static swf::Swf<'static>, String> {
+    // the header, from the start of an unpacked file
+    let mut head = b"FWS".to_vec();
+    head.extend_from_slice(&swf_bytes[3..8]);
+    let n = body.len().min(1 << 16);
+    head.extend_from_slice(&body[..n]);
+    let mut buf = swf::decompress_swf(&head[..]).map_err(|e| format!("not a readable SWF: {e}"))?;
+    body.drain(..n - buf.data.len());
+    buf.data = body;
+    parse(buf)
+}
+
+fn parse(buf: swf::SwfBuf) -> Result<&'static swf::Swf<'static>, String> {
+    let buf: &'static swf::SwfBuf = Box::leak(Box::new(buf));
     let parsed = swf::parse_swf(buf).map_err(|e| format!("SWF parse error: {e}"))?;
     Ok(Box::leak(Box::new(parsed)))
 }
 
+/// Unpacks quickly (see unpack.rs); in `cache_dirs`, for both platforms.
+const INDEX_NAME: &str = "swf-index.bin";
+
+/// Unpack and parse the game file with the index of an earlier launch, else
+/// from start to end, leaving an index for the next. `sha` gives the file's
+/// `digest` when it is known.
+fn unpack_swf(swf_bytes: &[u8], sha: impl Fn() -> [u8; 32]) -> Result<&'static swf::Swf<'static>, String> {
+    for d in cache_dirs() {
+        let index = std::fs::read(d.join(INDEX_NAME)).ok().and_then(|b| crate::unpack::Index::from_bytes(&b));
+        if let Some(i) = index {
+            if let Some(body) = crate::unpack::pieces(swf_bytes, &i, threads()).filter(|_| i.is_for(&sha())) {
+                return load_unpacked(swf_bytes, body);
+            }
+        }
+    }
+    let Some((body, index)) = crate::unpack::whole(swf_bytes, sha()) else {
+        return load_swf(swf_bytes);
+    };
+    let bytes = index.to_bytes();
+    let _ = cache_dirs().iter().any(|d| std::fs::create_dir_all(d).is_ok() && crate::files::write_whole(&d.join(INDEX_NAME), &bytes).is_ok());
+    load_unpacked(swf_bytes, body)
+}
+
+/// The SWF's single ABC block and its document class name.
 pub fn extract_abc(parsed: &swf::Swf) -> Result<(Vec<u8>, String), String> {
     let mut blocks = vec![];
     let mut doc = None;
@@ -237,24 +276,49 @@ fn old_module(f: &str, name: &str) -> bool {
 }
 
 /// The cache key covers the game data and the exact translator that produced the code.
-fn cache_name(swf_sha: &[u8]) -> String {
+fn cache_name(swf_sha: &[u8], exe_sha: Option<[u8; 32]>) -> String {
     let mut h = Sha256::new();
     h.update(swf_sha);
     h.update(abi::MODULE_VERSION.to_le_bytes());
     h.update(env!("CARGO_PKG_VERSION").as_bytes());
-    if let Ok(exe) = std::env::current_exe().and_then(std::fs::read) {
-        h.update(Sha256::digest(&exe));
+    if let Some(exe) = exe_sha {
+        h.update(exe);
     }
     format!("{MODULE_PREFIX}{}.bin", &hex(&h.finalize())[..24])
 }
 
-fn load_cached(name: &str, abc_hash: u64) -> Option<abi::Module> {
+fn exe_sha() -> Option<[u8; 32]> {
+    Some(digest(&std::env::current_exe().and_then(std::fs::read).ok()?))
+}
+
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get()).min(16)
+}
+
+/// Names a file by its contents: the SHA-256 of the length and of the
+/// SHA-256 of each MiB, which several threads can work out.
+fn digest(data: &[u8]) -> [u8; 32] {
+    let parts: Vec<&[u8]> = data.chunks(1 << 20).collect();
+    let mut sums = vec![[0u8; 32]; parts.len()];
+    let each = parts.len().div_ceil(threads()).max(1);
+    std::thread::scope(|s| {
+        for (sums, parts) in sums.chunks_mut(each).zip(parts.chunks(each)) {
+            s.spawn(move || sums.iter_mut().zip(parts).for_each(|(s, p)| *s = Sha256::digest(p).into()));
+        }
+    });
+    let mut h = Sha256::new();
+    h.update((data.len() as u64).to_le_bytes());
+    sums.iter().for_each(|s| h.update(s));
+    h.finalize().into()
+}
+
+fn load_cached(name: &str) -> Option<abi::Module> {
     for d in cache_dirs() {
         let p = d.join(name);
         if let Ok(bytes) = std::fs::read(&p) {
             match abi::Module::deserialize(&bytes) {
-                Ok(m) if m.abc_hash == abc_hash => return Some(m),
-                _ => {
+                Ok(m) => return Some(m),
+                Err(_) => {
                     let _ = std::fs::remove_file(&p);
                 }
             }
@@ -314,29 +378,37 @@ fn compile(abc: &[u8], threads: usize) -> Result<abi::Module, String> {
 
 pub fn prepare(o: &Options) -> Result<Game, String> {
     let swf_path = find_swf(o.swf.clone())?;
-    let swf_bytes = std::fs::read(&swf_path).map_err(|e| format!("{}: {e}", swf_path.display()))?;
-    let (swf_sha, swf) = std::thread::scope(|t| {
-        let sha = t.spawn(|| Sha256::digest(&swf_bytes));
-        let swf = load_swf(&swf_bytes);
-        (sha.join().unwrap(), swf)
+    let mut swf_bytes = std::fs::read(&swf_path).map_err(|e| format!("{}: {e}", swf_path.display()))?;
+    // (all at once: the hashes and the module take about as long as the file)
+    let sha = std::sync::OnceLock::<[u8; 32]>::new();
+    let swf_sha = || *sha.get_or_init(|| digest(&swf_bytes));
+    let (name, cached, swf) = std::thread::scope(|t| {
+        let module = t.spawn(|| {
+            let exe = t.spawn(exe_sha);
+            let sha = swf_sha();
+            let name = cache_name(&sha, exe.join().unwrap());
+            let cached = if o.recompile || o.compile_only { None } else { load_cached(&name) };
+            (name, cached)
+        });
+        let swf = unpack_swf(&swf_bytes, swf_sha);
+        let (name, cached) = module.join().unwrap();
+        (name, cached, swf)
     });
     let swf = swf?;
-    drop(swf_bytes);
+    if !o.compile_only {
+        drop(std::mem::take(&mut swf_bytes));
+    }
     crate::memstats::mark("swf parsed");
     let (abc, doc_class) = extract_abc(swf)?;
     let abc_hash = codegen::swf_hash(&abc);
-    let name = cache_name(&swf_sha);
-
     crate::memstats::mark("abc extracted");
-    let cached = if o.recompile || o.compile_only { None } else { load_cached(&name, abc_hash) };
-    crate::memstats::mark("module read");
-    let module = match cached {
+    let module = match cached.filter(|m| m.abc_hash == abc_hash) {
         Some(m) => m,
         None => {
             let m = compile(&abc, o.threads)?;
             let bytes = m.serialize();
             if o.compile_only {
-                println!("swf    sha256 {}", hex(&swf_sha));
+                println!("swf    sha256 {}", hex(&Sha256::digest(&swf_bytes)));
                 println!("module sha256 {}", hex(&Sha256::digest(&bytes)));
             }
             if let Some(out) = &o.module_out {

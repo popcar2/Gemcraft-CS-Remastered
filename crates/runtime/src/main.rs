@@ -111,6 +111,7 @@ mod gpu;
 mod imports;
 mod launch;
 mod loader;
+mod unpack;
 mod log;
 mod memstats;
 mod object;
