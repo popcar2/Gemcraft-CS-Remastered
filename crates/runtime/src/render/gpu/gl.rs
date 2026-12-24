@@ -1276,14 +1276,16 @@ impl Gpu {
         }
         let (scene_serial, moving) = (scene.serial, scene.moving);
         self.scene = Some(scene);
-        // to the window, flipped (rows go down in surfaces)
+        // Drawn, not copied with glBlitFramebuffer: a driver may learn of the
+        // window's new size only from glViewport, and a copy then lands off by
+        // the change in height (the picture's top cut off in fullscreen).
         unsafe {
-            glDisable(GL_SCISSOR_TEST);
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, screen.fbo);
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-            glBlitFramebuffer(0, 0, w, h, 0, h, w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glDisable(GL_DEPTH_TEST);
+            glDisable(GL_CULL_FACE);
+            glDisable(GL_STENCIL_TEST);
+            glColorMask(1, 1, 1, 1);
         }
+        self.window_quad(screen.tex, screen.uv(), (w, h), (0.0, 0.0, w as f32, h as f32), Blend::Replace);
         let dt = miniquad::date::now() - t0;
         if dt > 0.008 && std::env::var_os("GCCS_HITCHES").is_some() {
             let d: Vec<u32> = (0..5).map(|i| self.n[i] - n0[i]).collect();
@@ -1341,12 +1343,17 @@ impl Gpu {
     /// Draw the cursor image `id` over the window at (x, y, w, h) pixels.
     pub fn draw_overlay(&mut self, id: TexId, win: (i32, i32), r: (f32, f32, f32, f32)) {
         let Some(tex) = self.textures.get(&id).map(|t| t.id) else { return };
+        self.window_quad(tex, UV, win, r, Blend::Over);
+    }
+
+    /// Draw a texture (its part `uv`) over the window at (x, y, w, h) pixels.
+    fn window_quad(&mut self, tex: GLuint, uv: [(f32, f32); 4], win: (i32, i32), r: (f32, f32, f32, f32), b: Blend) {
         // the window's framebuffer has rows going up: flip the quad
         let t = Tgt { fbo: 0, ox: 0, oy: 0, w: win.0, h: win.1, clip: IRect::wh(win.0, win.1) };
         let (x0, x1) = (r.0 as f64, (r.0 + r.2) as f64);
         let (y0, y1) = ((win.1 as f32 - r.1) as f64, (win.1 as f32 - r.1 - r.3) as f64);
-        let q = Quad { pos: [(x0, y0), (x1, y0), (x1, y1), (x0, y1)], uv: UV, uv2: UV };
-        self.quad(&t, &q, Some((tex, false)), 0, None, &CxForm::IDENTITY, Blend::Over);
+        let q = Quad { pos: [(x0, y0), (x1, y0), (x1, y1), (x0, y1)], uv, uv2: UV };
+        self.quad(&t, &q, Some((tex, false)), 0, None, &CxForm::IDENTITY, b);
         unsafe { glDisable(GL_SCISSOR_TEST) };
     }
 

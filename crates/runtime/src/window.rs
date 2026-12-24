@@ -579,7 +579,7 @@ struct App {
     shared: Arc<Shared>,
     cursor: Cursor,
     sys_cursors: SysCursors,
-    /// the window's size when not fullscreen, in screen points
+    /// the window's size when not fullscreen, in pixels (as it is opened with)
     windowed: (i32, i32),
     /// the pointer, in window pixels
     pointer: Option<(f32, f32)>,
@@ -1033,8 +1033,7 @@ impl EventHandler for App {
     fn resize_event(&mut self, w: f32, h: f32) {
         self.size = (w as i32, h as i32);
         if !self.fullscreen {
-            let k = window::dpi_scale().max(0.1);
-            self.windowed = ((w / k).round() as i32, (h / k).round() as i32);
+            self.windowed = self.size;
         }
         self.send(Msg::Size(self.size.0, self.size.1));
     }

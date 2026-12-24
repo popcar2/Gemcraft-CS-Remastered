@@ -98,9 +98,10 @@ use libopengl32::LibOpengl32;
 
 pub(crate) struct WindowsDisplay {
     fullscreen: bool,
-    /// gccs-recomp patch: the window's placement (monitor, size, maximized)
-    /// before it went fullscreen, given back when it leaves fullscreen
-    windowed_placement: Option<WINDOWPLACEMENT>,
+    /// gccs-recomp patch: where the window was (in screen coordinates) before
+    /// it went fullscreen, and whether it was maximized; given back when it
+    /// leaves fullscreen
+    windowed_rect: Option<(RECT, bool)>,
     /// the windowed client size asked for at the start (used when the
     /// window started fullscreen and so has no rectangle to go back to)
     start_size: (i32, i32),
@@ -290,11 +291,7 @@ impl WindowsDisplay {
 
         unsafe {
             if self.fullscreen && !was {
-                let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
-                wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as UINT;
-                if GetWindowPlacement(self.wnd, &mut wp) != 0 {
-                    self.windowed_placement = Some(wp);
-                }
+                self.windowed_rect = windowed_rect(self.wnd);
             }
             // the monitor the window is on now (before the style changes)
             let monitor = monitor_rect(self.wnd);
@@ -320,21 +317,20 @@ impl WindowsDisplay {
                     m.bottom - m.top,
                     SWP_FRAMECHANGED,
                 );
-            } else if let Some(mut wp) = self.windowed_placement.take() {
-                if wp.showCmd as i32 == SW_SHOWMINIMIZED || wp.showCmd as i32 == SW_MINIMIZE {
-                    wp.showCmd = SW_SHOWNORMAL as _;
-                }
-                // the frame first (new style), then the old placement
+            } else if let Some((r, maximized)) = self.windowed_rect.take() {
                 SetWindowPos(
                     self.wnd,
                     HWND_NOTOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_FRAMECHANGED,
                 );
-                SetWindowPlacement(self.wnd, &wp);
+                if maximized {
+                    // (on the monitor that the window is on now)
+                    ShowWindow(self.wnd, SW_SHOWMAXIMIZED);
+                }
             } else {
                 // never windowed yet: the starting size, centred on the
                 // window's monitor
@@ -405,15 +401,50 @@ impl WindowsDisplay {
     }
 }
 
+/// Where `wnd` is on the screen when not maximized, and whether it is
+/// maximized. SetWindowPlacement is not used to put a window back: under Wine
+/// it moves one from any other monitor to the primary one.
+unsafe fn windowed_rect(wnd: HWND) -> Option<(RECT, bool)> {
+    let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+    wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as UINT;
+    if GetWindowPlacement(wnd, &mut wp) == 0 {
+        return None;
+    }
+    let maximized = IsZoomed(wnd) != 0;
+    let mut r: RECT = std::mem::zeroed();
+    if !maximized && IsIconic(wnd) == 0 && GetWindowRect(wnd, &mut r) != 0 {
+        return Some((r, false));
+    }
+    // the rectangle to restore to, given relative to the monitor's work area
+    r = wp.rcNormalPosition;
+    if let Some(info) = monitor_info(wnd) {
+        let (m, work) = (info.rcMonitor, info.rcWork);
+        OffsetRect(&mut r, work.left - m.left, work.top - m.top);
+        let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        if x < m.left || x >= m.right || y < m.top || y >= m.bottom {
+            // on another monitor: centred on the window's own
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            let left = m.left + ((m.right - m.left) - w).max(0) / 2;
+            let top = m.top + ((m.bottom - m.top) - h).max(0) / 2;
+            r = RECT { left, top, right: left + w, bottom: top + h };
+        }
+    }
+    Some((r, maximized))
+}
+
 /// The whole area of the monitor that `wnd` is (mostly) on.
 unsafe fn monitor_rect(wnd: HWND) -> Option<RECT> {
+    monitor_info(wnd).map(|info| info.rcMonitor)
+}
+
+unsafe fn monitor_info(wnd: HWND) -> Option<MONITORINFO> {
     let hm = MonitorFromWindow(wnd, MONITOR_DEFAULTTONEAREST);
     if hm.is_null() {
         return None;
     }
     let mut info: MONITORINFO = std::mem::zeroed();
     info.cbSize = std::mem::size_of::<MONITORINFO>() as DWORD;
-    (GetMonitorInfoW(hm, &mut info) != 0).then_some(info.rcMonitor)
+    (GetMonitorInfoW(hm, &mut info) != 0).then_some(info)
 }
 
 fn get_win_style(is_fullscreen: bool, is_resizable: bool) -> DWORD {
@@ -1160,13 +1191,14 @@ impl WindowsDisplay {
             if GetClientRect(hwnd, &mut client_rect as *mut _ as _) != 0 {
                 // Calculate window width and height based on the client area
                 let client_width = client_rect.right - client_rect.left - self.spare_column();
-                let window_width = (client_width as f32 / self.window_scale) as i32;
-                let window_height =
-                    ((client_rect.bottom - client_rect.top) as f32 / self.window_scale) as i32;
+                let client_height = client_rect.bottom - client_rect.top;
 
+                // gccs-recomp patch: not cut to whole points on the way, which
+                // lost a pixel at scales such as 125%.
                 // Prevent a framebuffer size of 0 when the window is minimized
-                let fb_width = ((window_width as f32 * self.content_scale) as i32).max(1);
-                let fb_height = ((window_height as f32 * self.content_scale) as i32).max(1);
+                let scale = self.content_scale / self.window_scale;
+                let fb_width = ((client_width as f32 * scale).round() as i32).max(1);
+                let fb_height = ((client_height as f32 * scale).round() as i32).max(1);
 
                 // Check for size changes
                 if fb_width != d.screen_width || fb_height != d.screen_height {
@@ -1279,7 +1311,7 @@ where
         let (msg_wnd, msg_dc) = create_msg_window();
         let mut display = WindowsDisplay {
             fullscreen: conf.fullscreen,
-            windowed_placement: None,
+            windowed_rect: None,
             start_size: (conf.window_width as i32, conf.window_height as i32),
             exclusive: false,
             deactivated: false,
