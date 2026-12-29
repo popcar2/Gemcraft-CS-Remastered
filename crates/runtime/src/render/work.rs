@@ -30,6 +30,8 @@ pub struct Task {
     done: AtomicBool,
     /// the game is likely to read the result
     urgent: bool,
+    /// set when nothing will look at the pixels it writes (Plane::dropped)
+    dropped: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Default)]
@@ -101,6 +103,8 @@ static S: Shared = Shared {
 
 thread_local! {
     static IN_TASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// the `dropped` of the task this thread is running
+    static DROPPED: std::cell::Cell<*const AtomicBool> = const { std::cell::Cell::new(std::ptr::null()) };
     /// batches still taking operations (the game thread's)
     static OPEN: std::cell::RefCell<Vec<Batch>> = const { std::cell::RefCell::new(Vec::new()) };
     static ANY_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -110,6 +114,15 @@ thread_local! {
 #[inline]
 pub fn in_task() -> bool {
     IN_TASK.with(|t| t.get())
+}
+
+/// Is this thread running a task whose pixels nothing will look at any
+/// more? It may leave them half done.
+#[inline]
+pub fn cancelled() -> bool {
+    let d = DROPPED.with(|d| d.get());
+    // SAFETY: set by Task::run for as long as it runs, and the task keeps it
+    !d.is_null() && unsafe { (*d).load(Relaxed) }
 }
 
 /// GCCS_NO_ASYNC: do all pixel work at once, on the game thread.
@@ -154,10 +167,15 @@ fn start_workers() {
 }
 
 impl Task {
-    fn new(urgent: bool) -> Arc<Task> {
+    fn new(urgent: bool, dropped: Option<Arc<AtomicBool>>) -> Arc<Task> {
         start_workers();
         S.open.fetch_add(1, Relaxed);
-        Arc::new(Task { left: AtomicUsize::new(1), job: Mutex::new(None), next: Mutex::new(Some(Vec::new())), done: AtomicBool::new(false), urgent })
+        Arc::new(Task { left: AtomicUsize::new(1), job: Mutex::new(None), next: Mutex::new(Some(Vec::new())), done: AtomicBool::new(false), urgent, dropped })
+    }
+
+    /// Does nothing depend on what it reads any more?
+    fn over(&self) -> bool {
+        self.done.load(Acquire) || self.dropped.as_ref().is_some_and(|d| d.load(Relaxed))
     }
 
     fn after(self: &Arc<Task>, other: &Arc<Task>) {
@@ -199,9 +217,12 @@ impl Task {
 
     fn run(&self) {
         let was = IN_TASK.with(|t| t.replace(true));
+        let dropped = self.dropped.as_ref().map_or(std::ptr::null(), |d| Arc::as_ptr(d));
+        let was_dropped = DROPPED.with(|d| d.replace(dropped));
         if let Some(j) = self.job.lock().unwrap().take() {
             j();
         }
+        DROPPED.with(|d| d.set(was_dropped));
         IN_TASK.with(|t| t.set(was));
         let next = self.next.lock().unwrap().take();
         self.done.store(true, SeqCst);
@@ -391,13 +412,16 @@ impl Plane {
     }
 
     /// Nothing will look at these pixels any more: drop the unfinished
-    /// work on them, unless another task reads them.
-    fn abandon(&mut self) {
-        if self.all_reads.iter().all(|t| t.done.load(Acquire)) {
+    /// work on them, unless another task reads them whose own result is
+    /// still wanted (false then).
+    fn abandon(&mut self) -> bool {
+        let over = self.all_reads.iter().all(|t| t.over());
+        if over {
             if let Some(d) = &self.dropped {
                 d.store(true, Relaxed);
             }
         }
+        over
     }
 
     fn read_by(&mut self, tasks: &[Arc<Task>]) {
@@ -429,6 +453,15 @@ impl Plane {
     /// anything.
     pub fn renew(&mut self) {
         if self.busy() {
+            if self.abandon() {
+                // no task here has anything left to do: the ones to come
+                // wait for them as always, but not for long (a buffer for
+                // each of ten redraws in a frame costs more). An open batch
+                // must not take new operations: it is dropped.
+                flush_one(self);
+                self.dropped = None;
+                return;
+            }
             let n = self.v.len();
             let old = std::mem::replace(self, Plane::from(take_buffer(n)));
             drop(old);
@@ -468,7 +501,7 @@ impl Drop for Plane {
         self.abandon();
         // the tasks still use the buffer: it goes when they are done
         let v = std::mem::take(&mut self.v);
-        let t = Task::new(false);
+        let t = Task::new(false, None);
         self.write.iter().chain(&self.reads).for_each(|o| t.after(o));
         S.held.fetch_add(v.len() * 4, Relaxed);
         t.submit(Box::new(move || {
@@ -481,7 +514,31 @@ impl Drop for Plane {
 /// Buffers of planes given up, for the next ones of the same size.
 static SPARE: Mutex<Vec<Vec<u32>>> = Mutex::new(Vec::new());
 const SPARES: usize = 48;
-const SPARE_MAX: usize = 1 << 21;
+/// Largest buffer kept, in pixels: a copy of the battlefield is 2.8 million
+/// on a 2560x1440 screen and 6.2 million on a 4K one. Getting such a buffer
+/// from the system each time has all threads wait for each other as its
+/// pages are mapped.
+const KEEP_MAX: usize = 1 << 23;
+/// Most pixels kept in SPARE, and in SCRATCH (128 MiB each).
+const KEEP_ALL: usize = 1 << 25;
+
+/// Put `v` with the buffers kept, dropping the oldest ones past `most`.
+fn keep(all: &Mutex<Vec<Vec<u32>>>, v: Vec<u32>, most: usize) {
+    if v.capacity() > KEEP_MAX {
+        return;
+    }
+    // (freed after the lock: that takes a while)
+    let mut old: smallvec::SmallVec<[Vec<u32>; 4]> = Default::default();
+    let mut s = all.lock().unwrap();
+    s.push(v);
+    let mut sum: usize = s.iter().map(|v| v.capacity()).sum();
+    while s.len() > most || sum > KEEP_ALL {
+        let v = s.remove(0);
+        sum -= v.capacity();
+        old.push(v);
+    }
+    drop(s);
+}
 
 /// Bytes kept in SPARE and SCRATCH (GCCS_MEM_STATS).
 pub fn spare_bytes() -> (usize, usize) {
@@ -502,14 +559,7 @@ fn take_buffer(n: usize) -> Vec<u32> {
 }
 
 fn give_buffer(v: Vec<u32>) {
-    if v.len() > SPARE_MAX {
-        return;
-    }
-    let mut s = SPARE.lock().unwrap();
-    if s.len() >= SPARES {
-        s.remove(0);
-    }
-    s.push(v);
+    keep(&SPARE, v, SPARES);
 }
 
 /// Let go of the spare buffers once nothing is at work (called every frame).
@@ -654,7 +704,8 @@ fn throttle() {
 }
 
 fn make_tasks(n: usize, dst: &mut Plane, reads: &mut [Input], urgent: bool) -> Vec<Arc<Task>> {
-    let tasks: Vec<_> = (0..n).map(|_| Task::new(urgent)).collect();
+    let dropped = dst.dropped.get_or_insert_with(Default::default).clone();
+    let tasks: Vec<_> = (0..n).map(|_| Task::new(urgent, Some(dropped.clone()))).collect();
     for t in &tasks {
         for o in dst.write.iter().chain(&dst.reads).chain(reads.iter().flat_map(|r| &r.0.write)) {
             t.after(o);
@@ -754,7 +805,13 @@ pub struct Scratch(Vec<u32>);
 
 /// `n` pixels, all 0.
 pub fn scratch(n: usize) -> Scratch {
-    let mut v = SCRATCH.lock().unwrap().pop().unwrap_or_default();
+    let mut v = {
+        let mut s = SCRATCH.lock().unwrap();
+        // the smallest that is large enough, or else the largest
+        let fits = |v: &Vec<u32>| if v.capacity() >= n { (0, v.capacity()) } else { (1, usize::MAX - v.capacity()) };
+        let i = (0..s.len()).min_by_key(|&i| fits(&s[i]));
+        i.map(|i| s.swap_remove(i)).unwrap_or_default()
+    };
     v.clear();
     v.resize(n, 0);
     Scratch(v)
@@ -762,13 +819,7 @@ pub fn scratch(n: usize) -> Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let v = std::mem::take(&mut self.0);
-        if v.capacity() <= 1 << 21 {
-            let mut s = SCRATCH.lock().unwrap();
-            if s.len() < 4 * workers() {
-                s.push(v);
-            }
-        }
+        keep(&SCRATCH, std::mem::take(&mut self.0), 4 * workers());
     }
 }
 
@@ -841,6 +892,43 @@ mod tests {
         }
         for (a, b) in planes.iter().zip(&plain) {
             assert_eq!(**a, *b);
+        }
+    }
+
+    /// Redraws of a frame one after another, as redrawBuildings makes them:
+    /// two layers cleared and drawn, one filtered and drawn into the other.
+    /// Only the last counts, and the pixels must be exactly its.
+    #[test]
+    fn repeated_redraws_leave_the_last() {
+        let size = (1100u32, 700u32);
+        let n = (size.0 * size.1) as usize;
+        let mut planes = [Plane::from(vec![1u32; n]), Plane::from(vec![2u32; n])];
+        for round in 0..200u32 {
+            let redraws = 1 + round % 7;
+            for r in 0..redraws {
+                let k = round * 16 + r;
+                let [a, b] = &mut planes;
+                for p in [&mut *a, &mut *b] {
+                    p.renew();
+                    rows(p, size, &mut [], n, false, Box::new(|t, _| t.px.fill(0)));
+                }
+                for i in 0..5 {
+                    rows(b, size, &mut [], 100, false, Box::new(move |t, _| (t.y0..t.y1).for_each(|y| t.row(y, 0, 1100).iter_mut().for_each(|p| *p = p.wrapping_mul(31) + k + i + y as u32))));
+                }
+                whole(b, size, &mut [], true, |t, _| t.px.iter_mut().for_each(|p| *p ^= *p >> 3));
+                rows(a, size, &mut [(b, size)], n, false, Box::new(|t, s| (t.y0..t.y1).for_each(|y| t.row(y, 0, 1100).copy_from_slice(s[0].row(y)))));
+            }
+            if round % 3 == 0 {
+                continue;
+            }
+            let k = round * 16 + redraws - 1;
+            let want = |y: u32| {
+                let v = (0..5).fold(0u32, |p, i| p.wrapping_mul(31) + k + i + y);
+                v ^ (v >> 3)
+            };
+            for (p, name) in planes.iter().zip(["walls", "walls before"]) {
+                assert!(p.chunks(1100).enumerate().all(|(y, row)| row.iter().all(|&v| v == want(y as u32))), "{name}, round {round}");
+            }
         }
     }
 

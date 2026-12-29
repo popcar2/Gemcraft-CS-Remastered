@@ -261,7 +261,7 @@ fn fill_px(b: &mut BmpData, x0: i32, y0: i32, x1: i32, y1: i32, c: u32) {
     if b.waits() || x0 >= x1 || y0 >= y1 {
         return;
     }
-    if fill_async(b, x0, y0, x1, y1, c) {
+    if fill_async(b, x0, y0, x1, y1, c, false) {
         return;
     }
     if b.hi.is_some() {
@@ -325,10 +325,11 @@ fn copy_plane(src: &mut Plane, size: (u32, u32)) -> Plane {
 }
 
 /// fill_px for a bitmap with tasks at work on it: the fill joins them, or
-/// starts on new pixels when it covers everything.
-fn fill_async(b: &mut BmpData, x0: i32, y0: i32, x1: i32, y1: i32, c: u32) -> bool {
+/// starts on new pixels when it covers everything. `always`: also when no
+/// task is at work on it.
+fn fill_async(b: &mut BmpData, x0: i32, y0: i32, x1: i32, y1: i32, c: u32, always: bool) -> bool {
     let busy_hi = b.hi.as_deref_mut().is_some_and(|h| h.px.busy());
-    if !busy_hi && !b.px.busy() {
+    if !always && !busy_hi && !b.px.busy() {
         return false;
     }
     flush_hi();
@@ -345,7 +346,7 @@ fn fill_async(b: &mut BmpData, x0: i32, y0: i32, x1: i32, y1: i32, c: u32) -> bo
         work::rows(p, (w, h), &mut [], (i1 - i0) as usize * (j1 - j0) as usize, urgent, Box::new(op));
     };
     b.clear_lo = None;
-    if b.px.busy() {
+    if always || b.px.busy() {
         fill(&mut b.px, (w, h), (x0, y0, x1, y1), true);
     } else {
         let px = &mut b.px[..];
@@ -1039,7 +1040,13 @@ impl BmpData {
         let kept = lazy_verify().then(|| (self.px.clone(), self.hi.as_ref().map(|h| h.px.clone())));
         let me = self as *mut BmpData;
         let me = || unsafe { &mut *me };
-        fill_px(me(), 0, 0, self.w as i32, self.h as i32, log.fill);
+        let (w, h) = (self.w as i32, self.h as i32);
+        // a large bitmap that was only cleared so far is about to be drawn
+        // into: the drawings are tasks too (see draw)
+        let later = log.ops.is_empty() && work::enabled() && w as i64 * h as i64 >= ASYNC_MIN && !lazy_verify();
+        if !(later && fill_async(me(), 0, 0, w, h, log.fill, true)) {
+            fill_px(me(), 0, 0, w, h, log.fill);
+        }
         for op in &log.ops {
             match *op {
                 LogOp::Fill { x0, y0, x1, y1, c } => fill_px(me(), x0, y0, x1, y1, c),
@@ -1088,7 +1095,10 @@ impl BmpData {
             let plan = Plan::new((self.w, self.h), (hi.sx, hi.sy), (i0, i1), (j0, j1));
             let (l0, l1) = plan.rows();
             let (l0, l1) = (l0 as i32, l1 as i32 + 1);
-            if work::enabled() && (hi.px.busy() || self.px.busy()) {
+            // much of a large bitmap (an info panel's copy, as it is first
+            // drawn into) is not waited for either: what follows are tasks
+            let large = lw as i64 * self.h as i64 >= ASYNC_MIN && (i1 - i0) as i64 * (j1 - j0) as i64 >= ASYNC_MIN;
+            if work::enabled() && (large || hi.px.busy() || self.px.busy()) {
                 if (i0, j0, i1, j1) == (0, 0, hi.w as i32, hi.h as i32) {
                     hi.px.renew();
                 }
@@ -2865,6 +2875,9 @@ impl FilterJob {
                     }
                 });
             }
+        }
+        if work::cancelled() {
+            return;
         }
         crate::render::filters::apply(&f, &mut layer, w as usize, h as usize);
         // the layer's part inside the plane

@@ -162,7 +162,8 @@ struct Collect {
     steps: Vec<Step>,
     /// bitmaps the steps read, each once
     reads: Vec<*mut crate::flash::bitmapdata::BmpData>,
-    /// something in it can only be drawn at once (layers, masks)
+    /// something in it can only be drawn at once (fills with the game's own
+    /// bitmaps, layers inside a scroll rectangle)
     failed: bool,
 }
 
@@ -199,6 +200,35 @@ enum Step {
     Rect { r: (f64, f64, f64, f64), hole: Option<(f64, f64, f64, f64)>, color: u32, m: Mat, cx: Cx, clip: IRect },
     /// `src`: which of the bitmaps read; `m`: its pixels to the target
     Bits { src: usize, m: Mat, smooth: bool, cx: Cx, mode: u8, clip: IRect },
+    /// drawn apart, filtered, masked and put onto the target
+    Layer(Box<LayerStep>),
+}
+
+/// An object drawn into a layer of its own (render_layered), or the ones a
+/// timeline mask cuts (render_clipped).
+struct LayerStep {
+    /// what is in it, placed relative to the corner of `area`
+    steps: Vec<Step>,
+    /// what masks it, placed the same way
+    mask: Option<Vec<Step>>,
+    /// all it can cover, whatever the clip, and how far beyond the clip the
+    /// filters look (left, top, right, bottom)
+    area: IRect,
+    margins: (i32, i32, i32, i32),
+    filters: Vec<Filter>,
+    cx: Cx,
+    mode: u8,
+    clip: IRect,
+}
+
+/// The part of a layer covering `area` that matters for `clip`.
+fn layer_part(area: &IRect, (ml, mt, mr, mb): (i32, i32, i32, i32), clip: &IRect) -> IRect {
+    area.intersect(&IRect { x0: clip.x0 - mr, y0: clip.y0 - mb, x1: clip.x1 + ml, y1: clip.y1 + mt })
+}
+
+/// Whether a layer of this size is not drawn at all.
+fn no_layer(r: &IRect) -> bool {
+    r.is_empty() || (r.w() as i64) * (r.h() as i64) > 64 * 1024 * 1024
 }
 
 /// How a recorded path is painted (in device space, before any color
@@ -399,6 +429,9 @@ impl Renderer {
         let px = &mut *t.px;
         let mut rows = lanczos::Rows::default();
         rasterize(lines, rule, t.clip, &mut self.scratch, |y, x0, cov| {
+            if work::cancelled() {
+                return;
+            }
             let row = (y - oy) as usize * w + (x0 - ox) as usize;
             paint.span(&mut px[row..row + cov.len()], x0, y, cov, mode, &mut rows);
         });
@@ -603,6 +636,12 @@ impl Renderer {
         if let Some(c) = &mut self.collect {
             let Some(b) = bmp_ptr(data) else { return };
             let b_ = unsafe { &mut *b };
+            if self.mask_mode {
+                if b_.w > 0 && b_.h > 0 {
+                    self.fill_rect((0.0, 0.0, b_.w as f64, b_.h as f64), None, 0xFFFF_FFFF, m, cx, t);
+                }
+                return;
+            }
             if b_.w > 0 && b_.h > 0 {
                 let m = match (&b_.hi, self.hires) {
                     (Some(hi), true) => snap(m.mul(&Mat { a: 1.0 / hi.sx, d: 1.0 / hi.sy, ..Mat::IDENTITY }), hi.w, hi.h),
@@ -926,13 +965,26 @@ impl Renderer {
         buf
     }
 
+    /// The steps `draw` gathers, instead of drawing them, in a layer holding
+    /// `r` (see Target::part).
+    fn gather_part(&mut self, r: IRect, origin: (i32, i32), draw: impl FnOnce(&mut Renderer, &mut Target)) -> Vec<Step> {
+        let before = std::mem::take(&mut self.collect.as_mut().unwrap().steps);
+        draw(self, &mut Target::part(&mut [], r, origin));
+        std::mem::replace(&mut self.collect.as_mut().unwrap().steps, before)
+    }
+
+    /// mask_buffer, gathered.
+    fn gather_mask(&mut self, mask: *mut Obj, full: &Mat, r: IRect, origin: (i32, i32)) -> Vec<Step> {
+        let mm = Mat { tx: full.tx - origin.0 as f64, ty: full.ty - origin.1 as f64, ..*full };
+        let was = std::mem::replace(&mut self.mask_mode, true);
+        let steps = self.gather_part(r, origin, |s, t| s.render_object(mask, &mm, &CxForm::IDENTITY, t, Mode::Root));
+        self.mask_mode = was;
+        steps
+    }
+
     /// Children `items` masked by the timeline mask layer `mask`.
     fn render_clipped(&mut self, mask: *mut Obj, items: &[*mut Obj], m: &Mat, cx: &CxForm, t: &mut Target) {
         if items.is_empty() {
-            return;
-        }
-        if let Some(c) = &mut self.collect {
-            c.failed = true;
             return;
         }
         let md = disp(unsafe { &*mask });
@@ -944,6 +996,14 @@ impl Renderer {
             return;
         }
         let origin = (area.x0, area.y0);
+        if self.collect.is_some() {
+            let mask = Some(self.gather_mask(mask, &mm, r, origin));
+            let lm = Mat { tx: m.tx - origin.0 as f64, ty: m.ty - origin.1 as f64, ..*m };
+            let steps = self.gather_part(r, origin, |s, t| items.iter().for_each(|&it| s.render_object(it, &lm, cx, t, Mode::Normal)));
+            let l = LayerStep { steps, mask, area, margins: (0, 0, 0, 0), filters: Vec::new(), cx: Cx::IDENTITY, mode: B_NORMAL, clip: t.clip };
+            self.collect.as_mut().unwrap().steps.push(Step::Layer(Box::new(l)));
+            return;
+        }
         let t0 = stats::start();
         let mbuf = self.mask_buffer(mask, &mm, r, origin);
         stats::add(7, t0);
@@ -964,12 +1024,13 @@ impl Renderer {
 
     #[allow(clippy::too_many_arguments)]
     fn render_layered(&mut self, o: *mut Obj, m: &Mat, cx: &CxForm, filters: &[Filter], mode: u8, has_mask: bool, t: &mut Target) {
-        if let Some(c) = &mut self.collect {
+        let ob = unsafe { &*o };
+        let d = disp(ob);
+        if let Some(c) = self.collect.as_mut().filter(|_| d.scroll_rect.is_some()) {
+            // (such a layer's corner depends on the clip)
             c.failed = true;
             return;
         }
-        let ob = unsafe { &*o };
-        let d = disp(ob);
         let (mut ml, mut mt, mut mr, mut mb) = (0.0, 0.0, 0.0, 0.0);
         for f in filters {
             let (l, tp_, r, b) = f.margins();
@@ -989,13 +1050,24 @@ impl Renderer {
             return;
         }
         let area = IRect { x0: dev.x0 - ml, y0: dev.y0 - mt, x1: dev.x1 + mr, y1: dev.y1 + mb };
-        let limit = IRect { x0: t.clip.x0 - mr, y0: t.clip.y0 - mb, x1: t.clip.x1 + ml, y1: t.clip.y1 + mt };
-        let r = area.intersect(&limit);
-        if r.is_empty() || (r.w() as i64) * (r.h() as i64) > 64 * 1024 * 1024 {
+        let margins = (ml, mt, mr, mb);
+        let r = layer_part(&area, margins, &t.clip);
+        if no_layer(&r) {
             return;
         }
         let (w, h) = (r.w(), r.h());
         let origin = (area.x0, area.y0);
+        if self.collect.is_some() {
+            let lm = Mat { tx: m.tx - origin.0 as f64, ty: m.ty - origin.1 as f64, ..*m };
+            let steps = self.gather_part(r, origin, |s, t| s.render_content(o, &lm, &CxForm::IDENTITY, t));
+            let mask = has_mask.then(|| {
+                let full = self.stage_to_target.mul(&interp::concat_matrix(unsafe { &*d.mask }, self.interp));
+                self.gather_mask(d.mask, &full, r, origin)
+            });
+            let l = LayerStep { steps, mask, area, margins, filters: filters.to_vec(), cx: Cx::from(cx), mode, clip: t.clip };
+            self.collect.as_mut().unwrap().steps.push(Step::Layer(Box::new(l)));
+            return;
+        }
         let mut buf = vec![0u32; (w * h) as usize];
         {
             let mut lt = Target::part(&mut buf, r, origin);
@@ -1781,34 +1853,59 @@ impl Drawing {
             r.hires = self.hires;
             if self.mode <= B_LAYER {
                 let mut t = Target { px: &mut *to.px, w, ox: 0, oy: b0, clip: band };
-                self.draw(r, &mut t, from);
+                draw_steps(&self.steps, r, &mut t, from);
                 return;
             }
             let mut buf = work::scratch(band.w() as usize * band.h() as usize);
             let mut t = Target { px: &mut buf, w: band.w(), ox: band.x0, oy: band.y0, clip: band };
-            self.draw(r, &mut t, from);
+            draw_steps(&self.steps, r, &mut t, from);
             let mut t = Target { px: &mut *to.px, w, ox: 0, oy: b0, clip: band };
             composite(&buf, band, &Cx::IDENTITY, self.mode, &mut t);
         });
     }
+}
 
-    fn draw(&self, r: &mut Renderer, t: &mut Target, from: &[work::Source]) {
-        let all = t.clip;
-        for s in &self.steps {
-            let clip = match s {
-                Step::Geom { clip, .. } | Step::Rect { clip, .. } | Step::Bits { clip, .. } => clip,
-            };
-            t.clip = all.intersect(clip);
-            if t.clip.is_empty() {
-                continue;
-            }
-            match s {
-                Step::Geom { g, m, cx, color, .. } => r.draw_geom(g, m, cx, *color, t, B_NORMAL),
-                Step::Rect { r: q, hole, color, m, cx, .. } => r.fill_rect(*q, *hole, *color, m, cx, t),
-                Step::Bits { src, m, smooth, cx, mode, .. } => r.draw_bits(&Bits { px: from[*src].px, w: from[*src].w as u32, h: from[*src].h as u32 }, m, *smooth, cx, *mode, t),
-            }
+/// Draw what a renderer gathered (see Collect) into `t`.
+fn draw_steps(steps: &[Step], r: &mut Renderer, t: &mut Target, from: &[work::Source]) {
+    let all = t.clip;
+    for s in steps {
+        let clip = match s {
+            Step::Geom { clip, .. } | Step::Rect { clip, .. } | Step::Bits { clip, .. } => clip,
+            Step::Layer(l) => &l.clip,
+        };
+        t.clip = all.intersect(clip);
+        if t.clip.is_empty() {
+            continue;
         }
-        t.clip = all;
+        match s {
+            Step::Geom { g, m, cx, color, .. } => r.draw_geom(g, m, cx, *color, t, B_NORMAL),
+            Step::Rect { r: q, hole, color, m, cx, .. } => r.fill_rect(*q, *hole, *color, m, cx, t),
+            Step::Bits { src, m, smooth, cx, mode, .. } => r.draw_bits(&Bits { px: from[*src].px, w: from[*src].w as u32, h: from[*src].h as u32 }, m, *smooth, cx, *mode, t),
+            Step::Layer(l) => l.draw(r, t, from),
+        }
+    }
+    t.clip = all;
+}
+
+impl LayerStep {
+    /// As render_layered and render_clipped do it.
+    fn draw(&self, rd: &mut Renderer, t: &mut Target, from: &[work::Source]) {
+        let r = layer_part(&self.area, self.margins, &t.clip);
+        if no_layer(&r) {
+            return;
+        }
+        let (w, h, origin) = (r.w() as usize, r.h() as usize, (self.area.x0, self.area.y0));
+        let mut buf = work::scratch(w * h);
+        draw_steps(&self.steps, rd, &mut Target::part(&mut buf, r, origin), from);
+        fcache::apply(&self.filters, &mut buf, w, h);
+        if let Some(mask) = &self.mask {
+            let mut mbuf = work::scratch(w * h);
+            let was = std::mem::replace(&mut rd.mask_mode, true);
+            draw_steps(mask, rd, &mut Target::part(&mut mbuf, r, origin), from);
+            rd.mask_mode = was;
+            apply_mask(&mut buf, &mbuf);
+        }
+        composite(&buf, r, &self.cx, self.mode, t);
     }
 }
 

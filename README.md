@@ -10,6 +10,8 @@ https://github.com/user-attachments/assets/a27da68b-4be5-4092-b0f5-2de88cf33488
 
 ---
 
+This repository contains no part of the game. You need your own copy of *GemCraft: Chasing Shadows*. The program reads it on your machine.
+
 ## Improvements Included
 
 - **Uncapped FPS** - The game is no longer capped at 30fps, all movement is interpolated and the game runs smoothly at 60+ FPS.
@@ -49,15 +51,13 @@ There are a few changes made to the renderer to optimize heavily. Anything offsc
 cargo build --release
 ```
 
-Copy `target/release/Gemcraft-CS-Remastered` (`.exe` on Windows) into the game's folder, next to `gc-cs-steam.swf`, and run it.
+Copy `Gemcraft-CS-Remastered` (`.exe` on Windows) into the game's folder, next to `gc-cs-steam.swf`, and run it.
 
 Run `Gemcraft-CS-Remastered --help` to list developer options.
 
 ## License
 
 MIT. See [LICENSE](LICENSE) for the Ruffle credit, and [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md) for the dependencies.
-
-This repository contains no part of the game. You need your own copy of *GemCraft: Chasing Shadows*. The program reads it on your machine.
 
 ---
 

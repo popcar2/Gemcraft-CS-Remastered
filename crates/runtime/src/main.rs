@@ -424,17 +424,23 @@ fn run_headless(frames: u32, script: &[(u32, Step)], k: f64) -> i32 {
             render::interp::snapshot(flash::display::player().stage);
         }
         vm().virtual_ms = Some(i as f64 * 1000.0 / rate);
+        // (calls a script makes count as part of the frame)
+        let mut called = 0.0;
         for (_, step) in script.iter().filter(|(f, _)| *f == i) {
             match step {
                 Step::Input(e) => flash::input::push(*e),
                 Step::Shot(p) => screenshot(p, k),
-                Step::Call(p, a) => call_path(p, a),
+                Step::Call(p, a) => {
+                    let t0 = std::time::Instant::now();
+                    call_path(p, a);
+                    called += t0.elapsed().as_secs_f64() * 1000.0;
+                }
             }
         }
         let t0 = std::time::Instant::now();
         let quit = frame();
         static SLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let ms = called + t0.elapsed().as_secs_f64() * 1000.0;
         if ms > 50.0 && *SLOW.get_or_init(|| std::env::var_os("GCCS_SLOW_FRAMES").is_some()) {
             eprintln!("[frame] {i}: {ms:.0} ms");
         }

@@ -913,22 +913,25 @@ fn inside(mut p: *mut Obj, top: *mut Obj) -> bool {
     false
 }
 
-/// Whether a goto of `o` must walk for waiting scripts.
-fn scripts_waiting(o: *mut Obj) -> bool {
+/// Whether a goto of `o` must walk for waiting scripts: over the stage,
+/// and at all.
+fn scripts_waiting(o: *mut Obj) -> (bool, bool) {
     if crate::log::env_flag!("GCCS_GOTO_WALKS") {
-        return true;
+        return (true, true);
     }
     let w = unsafe { &mut *std::ptr::addr_of_mut!(WAITING) };
     if w.unknown {
-        return true;
+        return (true, true);
     }
     w.list.retain(|&c| waits(c));
     if w.list.len() > 64 {
-        return true;
+        return (true, true);
     }
     let stage = player().stage;
-    let off = !is_on_stage(o);
-    w.list.iter().any(|&c| inside(c, stage) || (off && inside(c, o)))
+    let on_stage = w.list.iter().any(|&c| inside(c, stage));
+    // (a building drawn by the game is not on the stage and often waits
+    // for its own script only)
+    (on_stage, on_stage || !is_on_stage(o) && w.list.iter().any(|&c| inside(c, o)))
 }
 
 /// The clip waits for the script of its frame.
@@ -957,11 +960,23 @@ fn run_own_script(o: *mut Obj) -> RF<()> {
 
 /// Frame-script phase over a subtree (parents before children).
 fn run_scripts_tree(o: *mut Obj) {
-    report(run_own_script(o), "a frame script");
-    let kids = disp(unsafe { &*o }).children.clone();
-    for k in kids {
-        run_scripts_tree(k);
+    // each object's children as they are once its own script has run, on
+    // one stack (a goto in a script walks with another)
+    fn walk(o: *mut Obj, kids: &mut Vec<*mut Obj>) {
+        report(run_own_script(o), "a frame script");
+        let from = kids.len();
+        kids.extend_from_slice(&disp(unsafe { &*o }).children);
+        let to = kids.len();
+        for i in from..to {
+            walk(kids[i], kids);
+        }
+        kids.truncate(from);
     }
+    thread_local!(static KIDS: std::cell::Cell<Vec<*mut Obj>> = const { std::cell::Cell::new(Vec::new()) });
+    let mut kids = KIDS.take();
+    kids.clear();
+    walk(o, &mut kids);
+    KIDS.set(kids);
 }
 
 fn goto(this: Val, frame: u16, play: bool) -> RF<()> {
@@ -977,11 +992,13 @@ fn goto(this: Val, frame: u16, play: bool) -> RF<()> {
     let c = clip_of(this)?;
     c.cur = target;
     mark_pending(o, c);
-    let walk = scripts_waiting(o);
+    let (stage, walk) = scripts_waiting(o);
     // a goto runs a nested frame: scripts, then exitFrame (the walk for
     // them only if one may be waiting: see SCRIPTS_WAITING)
     if walk {
-        run_scripts_tree(player().stage);
+        if stage {
+            run_scripts_tree(player().stage);
+        }
         if !is_on_stage(o) {
             run_scripts_tree(o);
         }

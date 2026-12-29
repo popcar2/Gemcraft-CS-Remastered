@@ -147,9 +147,10 @@ crate::simd::wide! {
         }
     }
 
-    /// The columns of `xs` from a source row's columns `tmp` (`lo` first).
-    fn across_wide(tmp: &[[f32; 4]], lo: usize, xs: &Axis, out: &mut [[f32; 4]]) {
-        for ((o, ix), w) in out.iter_mut().zip(&xs.idx).zip(&xs.w) {
+    /// The columns with taps `idx`, `w` from a source row's columns `tmp`
+    /// (`lo` first).
+    fn across_wide(tmp: &[[f32; 4]], lo: usize, idx: &[[u32; TAPS]], w: &[[f32; TAPS]], out: &mut [[f32; 4]]) {
+        for ((o, ix), w) in out.iter_mut().zip(idx).zip(w) {
             let mut c = [0.0f32; 4];
             for t in 0..TAPS {
                 let s = &tmp[ix[t] as usize - lo];
@@ -323,6 +324,9 @@ pub fn sample(px: &[u32], w: u32, h: u32, u: f64, v: f64, wrap: bool) -> u32 {
 
 /// Source rows kept enlarged across (at least TAPS; a power of two).
 const KEPT: usize = 8;
+/// Output columns looked at together: where the source has nothing for
+/// them, nothing is worked out (battlefield layers are mostly empty).
+const BLOCK: usize = 32;
 
 /// `sample` for a drawing whose rows and columns are the source's (not
 /// turned): the same sums in the same order, but the weights of a column
@@ -336,19 +340,34 @@ pub struct Upright {
     /// where the first column is in the source, and the step (bits)
     key: Option<(u64, u64)>,
     xs: Axis,
-    /// the source row each kept one is (u32::MAX: none), and whether it is
-    /// empty (its pixels are not there then)
+    /// the source columns each BLOCK of output columns reads (first, last)
+    reads: Vec<(u32, u32)>,
+    /// the source row each kept one is (u32::MAX: none), and which blocks
+    /// have something in it (the pixels of the others are not there)
     y: [u32; KEPT],
-    empty: [bool; KEPT],
+    full: [Vec<bool>; KEPT],
     rows: [Vec<[f32; 4]>; KEPT],
     tmp: Vec<[f32; 4]>,
     sum: Vec<[f32; 4]>,
+    /// blocks of the row being made with something in them
+    any: Vec<bool>,
+}
+
+/// The runs of true in `v` (first, one past the last).
+fn runs(v: &[bool]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        i += v[i..].iter().position(|&f| f)?;
+        let from = i;
+        i = v[i..].iter().position(|&f| !f).map_or(v.len(), |n| i + n);
+        Some((from, i))
+    })
 }
 
 impl Upright {
     fn new() -> Upright {
         let xs = Axis { idx: Vec::new(), w: Vec::new(), lo: 0, hi: 0 };
-        Upright { key: None, xs, y: [u32::MAX; KEPT], empty: [false; KEPT], rows: Default::default(), tmp: Vec::new(), sum: Vec::new() }
+        Upright { key: None, xs, reads: Vec::new(), y: [u32::MAX; KEPT], full: Default::default(), rows: Default::default(), tmp: Vec::new(), sum: Vec::new(), any: Vec::new() }
     }
 
     /// Would `row` at these columns use what it has?
@@ -367,36 +386,46 @@ impl Upright {
             self.xs = Axis::at((0..n).map(|i| u + du * i as f64 - 0.5), w, wrap);
             self.key = Some((u.to_bits(), du.to_bits()));
             self.y = [u32::MAX; KEPT];
+            let reads = |c: &[[u32; TAPS]]| c.iter().flatten().fold((u32::MAX, 0), |(a, b), &i| (a.min(i), b.max(i)));
+            self.reads.clear();
+            self.reads.extend(self.xs.idx.chunks(BLOCK).map(reads));
         }
         let (lo, hi) = (self.xs.lo as usize, self.xs.hi as usize);
         let (by, wy) = weights(v - 0.5);
         self.sum.clear();
         self.sum.resize(n, [0.0; 4]);
-        let mut any = false;
+        let blocks = n.div_ceil(BLOCK);
+        self.any.clear();
+        self.any.resize(blocks, false);
         for (t, &wt) in wy.iter().enumerate() {
             let y = place(by + t as i64, h, wrap);
             let k = y as usize % KEPT;
             if self.y[k] != y {
                 self.y[k] = y;
-                let from = &px[y as usize * w as usize..][lo..=hi];
-                self.empty[k] = from.iter().all(|&p| p == 0);
-                if !self.empty[k] {
-                    self.tmp.resize(from.len(), [0.0; 4]);
-                    unpack_row(from, &mut self.tmp);
-                    self.rows[k].resize(self.xs.idx.len(), [0.0; 4]);
-                    across_wide(&self.tmp, lo, &self.xs, &mut self.rows[k]);
+                let from = &px[y as usize * w as usize..][..=hi];
+                self.full[k].clear();
+                self.full[k].extend(self.reads.iter().map(|&(a, b)| from[a as usize..=b as usize].iter().any(|&p| p != 0)));
+                self.tmp.resize(hi + 1 - lo, [0.0; 4]);
+                self.rows[k].resize(self.xs.idx.len(), [0.0; 4]);
+                for (b0, b1) in runs(&self.full[k]) {
+                    let (a, b) = self.reads[b0..b1].iter().fold((u32::MAX, 0), |r, c| (r.0.min(c.0), r.1.max(c.1)));
+                    let (a, b) = (a as usize, b as usize);
+                    unpack_row(&from[a..=b], &mut self.tmp[a - lo..=b - lo]);
+                    let c = b0 * BLOCK..(b1 * BLOCK).min(self.xs.idx.len());
+                    across_wide(&self.tmp, lo, &self.xs.idx[c.clone()], &self.xs.w[c.clone()], &mut self.rows[k][c]);
                 }
             }
-            // (an empty row adds zeros, which change no sum: none is ever -0)
-            if !self.empty[k] {
-                any = true;
-                add_weighted(&mut self.sum, &self.rows[k][..n], wt);
+            // (an empty block adds zeros, which change no sum: none is ever -0)
+            for (b0, b1) in runs(&self.full[k][..blocks]) {
+                self.any[b0..b1].fill(true);
+                let c = b0 * BLOCK..(b1 * BLOCK).min(n);
+                add_weighted(&mut self.sum[c.clone()], &self.rows[k][c], wt);
             }
         }
-        if any {
-            pack_row(&self.sum, out);
-        } else {
-            out.fill(0);
+        out.fill(0);
+        for (b0, b1) in runs(&self.any) {
+            let c = b0 * BLOCK..(b1 * BLOCK).min(n);
+            pack_row(&self.sum[c.clone()], &mut out[c]);
         }
     }
 }
@@ -459,9 +488,12 @@ mod tests {
             r
         };
         for round in 0..300 {
-            let (w, h) = (1 + next() % 40, 1 + next() % 40);
-            // empty rows, opaque and see-through pixels, invalid ones too
-            let px: Vec<u32> = (0..w * h).map(|i| match (i / w + round) % 4 {
+            let wide = round % 6 == 1;
+            let (w, h) = (1 + next() % if wide { 200 } else { 40 }, 1 + next() % 40);
+            // empty rows, opaque and see-through pixels, invalid ones too,
+            // and rows with pixels in a few places only
+            let px: Vec<u32> = (0..w * h).map(|i| match (i / w + round) % if wide { 5 } else { 4 } {
+                _ if wide && (i % w / 23 + i / w / 7) % 3 != 0 => 0,
                 0 => 0,
                 1 => next() | 0xFF00_0000,
                 2 => crate::flash::bitmapdata::premul(next()),
@@ -479,7 +511,7 @@ mod tests {
                 if next() % 8 == 0 {
                     u += real(next()) - 0.5;
                 }
-                let n = 1 + next() as usize % 90;
+                let n = 1 + next() as usize % if wide { 400 } else { 90 };
                 let cov: Vec<f32> = (0..n).map(|_| if next() % 4 == 0 && round % 4 != 0 { 0.0 } else { 1.0 }).collect();
                 let v = v0 + step_v * j as f64;
                 let mut got = vec![0u32; n];
