@@ -66,6 +66,9 @@ pub fn looks() -> u32 {
 }
 
 pub fn set_lanczos(on: bool) {
+    // (drawings on their way are finished as they were begun: what they
+    // leave is remembered with the setting)
+    crate::render::work::settle();
     LANCZOS.store(on, Relaxed);
     LOOKS.fetch_add(1, Relaxed);
     save();

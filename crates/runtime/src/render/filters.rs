@@ -113,6 +113,23 @@ fn blur_extent(b: f64, q: u32) -> f64 {
 }
 
 impl Filter {
+    /// A hash of the filter: equal ones do the same.
+    pub fn print(&self) -> u64 {
+        let all = |k: u64, v: &[u64]| v.iter().fold(k, |h, &v| super::work::mix(h, v));
+        let b = f64::to_bits;
+        match *self {
+            Filter::Blur { bx, by, q } => all(1, &[b(bx), b(by), q as u64]),
+            Filter::Shadow { color, bx, by, strength, q, inner, knockout, composite, dx, dy } => {
+                let flags = (inner as u64) | (knockout as u64) << 1 | (composite as u64) << 2;
+                all(2, &[color as u64, b(bx), b(by), b(strength), q as u64, flags, b(dx), b(dy)])
+            }
+            Filter::Bevel { hi, sh, bx, by, strength, q, kind, knockout, dx, dy } => {
+                all(3, &[(hi as u64) << 32 | sh as u64, b(bx), b(by), b(strength), q as u64, (kind as u64) << 1 | knockout as u64, b(dx), b(dy)])
+            }
+            Filter::Matrix(m) => all(4, &m.map(|v| v.to_bits() as u64)),
+        }
+    }
+
     /// Scale the filter for rendering at a different resolution.
     pub fn scaled(&self, sx: f64, sy: f64) -> Filter {
         let sb = |b: f64, s: f64| (b - 1.0).max(0.0) * s + 1.0;

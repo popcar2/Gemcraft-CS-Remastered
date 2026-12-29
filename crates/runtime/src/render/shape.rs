@@ -102,6 +102,8 @@ pub struct Geom {
     pub bounds: crate::flash::geom::Rect,
     /// half width of the widest stroke that does not scale (device pixels at scale 1)
     pub fixed_pad: f64,
+    /// unique to this geometry, which does not change once it is made
+    pub serial: u64,
 }
 
 impl Geom {
@@ -147,6 +149,7 @@ impl Geom {
         }
         self.bounds = b;
         self.fixed_pad = fixed;
+        self.serial = super::next_version();
         self
     }
 }

@@ -19,7 +19,7 @@ use super::*;
 use crate::native_any;
 use crate::render::filters::Filter;
 use crate::render::raster::IRect;
-use crate::render::work::{self, Band, Input, Plane, Source};
+use crate::render::work::{self, Band, Input, Mark, Plane, Source};
 use crate::swfdata::{lib, BitmapSrc, Char};
 
 pub struct BmpData {
@@ -340,10 +340,11 @@ fn fill_async(b: &mut BmpData, x0: i32, y0: i32, x1: i32, y1: i32, c: u32, alway
             return;
         }
         if (i0, j0, i1, j1) == (0, 0, w as i32, h as i32) {
-            p.renew();
+            return work::clear(p, (w, h), c, urgent);
         }
         let op = move |to: &mut Band, _: &[Source]| (j0.max(to.y0)..j1.min(to.y1)).for_each(|j| to.row(j, i0, i1).fill(c));
-        work::rows(p, (w, h), &mut [], (i1 - i0) as usize * (j1 - j0) as usize, urgent, Box::new(op));
+        let mark = Mark { id: [c, i0 as u32, j0 as u32, i1 as u32, j1 as u32].iter().fold(4, |h, &v| work::mix(h, v as u64)), y0: j0, y1: j1 };
+        work::rows_marked(p, (w, h), &mut [], (i1 - i0) as usize * (j1 - j0) as usize, urgent, Some(mark), Box::new(op));
     };
     b.clear_lo = None;
     if always || b.px.busy() {
@@ -936,6 +937,11 @@ impl BmpData {
         &self.px
     }
 
+    /// The fingerprints of the logical pixels' strips (work::STRIP), if known.
+    pub fn strips(&self) -> Option<&[u64]> {
+        self.px.strips()
+    }
+
     /// After a change the high-resolution copy does not know about: the
     /// copy is dropped.
     pub fn touch(&mut self) {
@@ -1444,7 +1450,7 @@ pub fn bmp(v: Val) -> RF<&'static mut BmpData> {
 /// bmp() for reading only.
 fn bmp_r(v: Val) -> RF<&'static mut BmpData> {
     // (a good moment: the game goes on with something else)
-    work::flush();
+    work::flush_some();
     flush_hi();
     let b = bmp_q(v)?;
     b.materialize();
@@ -2470,7 +2476,9 @@ fn draw_async(dst: &mut Plane, size: (u32, u32), (d, reads): (crate::render::Dra
     };
     let mut planes: Vec<Input> = reads.iter().map(one).collect();
     let cost = d.cost;
-    work::rows(dst, size, &mut planes, cost, !hires, Box::new(move |to, from| {
+    let sizes: smallvec::SmallVec<[(u32, u32); 4]> = planes.iter().map(|p| p.1).collect();
+    let mark = d.mark(&sizes).map(|m| if opaque { Mark { id: work::mix(m.id, 1), y0: 0, y1: size.1 as i32 } } else { m });
+    work::rows_marked(dst, size, &mut planes, cost, !hires, mark, Box::new(move |to, from| {
         d.run(to, from);
         if opaque {
             to.px.iter_mut().for_each(|p| *p |= 0xFF00_0000);
@@ -2833,11 +2841,20 @@ struct FilterJob {
 }
 
 impl FilterJob {
+    /// What it does (see work::Mark).
+    fn id(&self) -> u64 {
+        let (f, t, l) = (self.from, self.to, self.layer);
+        let ints = [f.0, f.1, f.2, f.3, t.0, t.1, l.0, l.1, l.2, l.3, self.logical.0 as i32, self.logical.1 as i32, self.opaque as i32];
+        let floats = [self.scale.0, self.scale.1, self.src_scale.0, self.src_scale.1];
+        let h = ints.iter().fold(self.f.print(), |h, &v| work::mix(h, v as u32 as u64));
+        floats.iter().fold(h, |h, v| work::mix(h, v.to_bits()))
+    }
+
     /// Run it on `dst`, `later` as a task. `src`: None for `dst` itself.
     fn start(self, dst: &mut Plane, size: (u32, u32), src: Option<Input>, later: bool, urgent: bool) {
         let mut reads: smallvec::SmallVec<[Input; 1]> = src.into_iter().collect();
         if later {
-            work::whole(dst, size, &mut reads, urgent, move |to, from| self.run(to, from));
+            work::whole(dst, size, &mut reads, urgent, Some(self.id()), move |to, from| self.run(to, from));
         } else {
             work::now(dst, size, &reads, |to, from| self.run(to, from));
         }

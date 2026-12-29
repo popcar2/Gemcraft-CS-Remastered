@@ -14,6 +14,13 @@
 //!
 //! When every pixel of a plane is overwritten (`renew`) or the plane goes
 //! away, the work on it that nothing has read is dropped.
+//!
+//! The game clears and redraws whole layers for one small change (all
+//! buildings, with four shadows over the field, for each beacon destroyed).
+//! So each strip of rows has a fingerprint of the operations that made it,
+//! where they are known (`Mark`), and what follows a `clear` is held back
+//! until someone needs the pixels: strips that come out as the buffer
+//! already has them are left alone.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
@@ -30,8 +37,17 @@ pub struct Task {
     done: AtomicBool,
     /// the game is likely to read the result
     urgent: bool,
-    /// set when nothing will look at the pixels it writes (Plane::dropped)
-    dropped: Option<Arc<AtomicBool>>,
+    /// what it is part of
+    doing: Option<Arc<Doing>>,
+}
+
+/// What the tasks writing a plane have in common.
+#[derive(Default)]
+struct Doing {
+    /// nothing will look at the pixels: they need not go on
+    dropped: AtomicBool,
+    /// they redo only a small part of the plane (see Batch::start)
+    light: AtomicBool,
 }
 
 #[derive(Default)]
@@ -167,15 +183,15 @@ fn start_workers() {
 }
 
 impl Task {
-    fn new(urgent: bool, dropped: Option<Arc<AtomicBool>>) -> Arc<Task> {
+    fn new(urgent: bool, doing: Option<Arc<Doing>>) -> Arc<Task> {
         start_workers();
         S.open.fetch_add(1, Relaxed);
-        Arc::new(Task { left: AtomicUsize::new(1), job: Mutex::new(None), next: Mutex::new(Some(Vec::new())), done: AtomicBool::new(false), urgent, dropped })
+        Arc::new(Task { left: AtomicUsize::new(1), job: Mutex::new(None), next: Mutex::new(Some(Vec::new())), done: AtomicBool::new(false), urgent, doing })
     }
 
     /// Does nothing depend on what it reads any more?
     fn over(&self) -> bool {
-        self.done.load(Acquire) || self.dropped.as_ref().is_some_and(|d| d.load(Relaxed))
+        self.done.load(Acquire) || self.doing.as_ref().is_some_and(|d| d.dropped.load(Relaxed))
     }
 
     fn after(self: &Arc<Task>, other: &Arc<Task>) {
@@ -215,9 +231,16 @@ impl Task {
         self.ready();
     }
 
+    /// There is nothing to do: done as soon as what it waits for is.
+    fn submit_idle(self: Arc<Task>) {
+        if self.left.fetch_sub(1, AcqRel) == 1 {
+            self.run();
+        }
+    }
+
     fn run(&self) {
         let was = IN_TASK.with(|t| t.replace(true));
-        let dropped = self.dropped.as_ref().map_or(std::ptr::null(), |d| Arc::as_ptr(d));
+        let dropped = self.doing.as_ref().map_or(std::ptr::null(), |d| &d.dropped as *const AtomicBool);
         let was_dropped = DROPPED.with(|d| d.replace(dropped));
         if let Some(j) = self.job.lock().unwrap().take() {
             j();
@@ -276,8 +299,82 @@ pub struct Plane {
     reads: Vec<Arc<Task>>,
     /// tasks that read it at any time since it was last renewed
     all_reads: Vec<Arc<Task>>,
-    /// set when the tasks writing it need not go on
-    dropped: Option<Arc<AtomicBool>>,
+    /// the tasks writing it
+    doing: Option<Arc<Doing>>,
+    /// a fingerprint of each strip of rows as those tasks leave it, if known
+    strips: Option<Vec<u64>>,
+    /// stands for the pixels where `strips` does not (0: no number yet)
+    serial: u64,
+}
+
+/// Rows of a plane with a fingerprint of their own.
+pub const STRIP: i32 = 16;
+
+fn strips_of(h: u32) -> usize {
+    (h as usize).div_ceil(STRIP as usize)
+}
+
+/// What an operation does. The same `id`, with the same pixels to read and
+/// to start from, gives the same pixels in rows y0..y1; other rows are left
+/// as they are.
+#[derive(Clone, Copy, Debug)]
+pub struct Mark {
+    pub id: u64,
+    pub y0: i32,
+    pub y1: i32,
+}
+
+/// The hash `h` going on with `v`; for either one alone it is one to one.
+#[inline]
+pub fn mix(h: u64, v: u64) -> u64 {
+    let x = (h ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (x ^ (x >> 32)).wrapping_mul(0xD6E8_FEB8_6659_FD93).rotate_left(29)
+}
+
+fn mark_strips(strips: &mut Option<Vec<u64>>, m: Option<Mark>) {
+    let (Some(v), Some(m)) = (strips.as_mut(), m) else {
+        *strips = None;
+        return;
+    };
+    let (y0, y1) = (m.y0.max(0), m.y1.min(v.len() as i32 * STRIP));
+    if y0 < y1 {
+        v[(y0 / STRIP) as usize..=((y1 - 1) / STRIP) as usize].iter_mut().for_each(|s| *s = mix(*s, m.id));
+    }
+}
+
+/// GCCS_REDRAW_VERIFY: redraw all of a layer, and check that the rows that
+/// would have been left alone come out as they were.
+struct Verify {
+    /// the rows taken to differ
+    rows: Vec<(i32, i32)>,
+    /// each band as it was
+    old: Mutex<Vec<(i32, Vec<u32>)>>,
+    /// tasks that have not finished
+    left: AtomicUsize,
+}
+
+impl Verify {
+    fn done(&self, p: RawDst, dropped: bool) {
+        if self.left.fetch_sub(1, AcqRel) > 1 || dropped {
+            return;
+        }
+        // SAFETY: the last task writing the plane
+        let mut now = unsafe { p.band(0, p.h) };
+        let mut bad = 0;
+        for (y0, old) in self.old.lock().unwrap().iter() {
+            for (i, row) in old.chunks(p.w as usize).enumerate() {
+                let y = y0 + i as i32;
+                bad += (!self.rows.iter().any(|r| (r.0..r.1).contains(&y)) && now.row(y, 0, p.w) != row) as usize;
+            }
+        }
+        let rows: i32 = self.rows.iter().map(|r| r.1 - r.0).sum();
+        eprintln!("[redraw verify] {}x{}: {rows} rows differ, {}", p.w, p.h, if bad == 0 { "ok".into() } else { format!("{bad} OTHERS WRONG") });
+    }
+}
+
+/// GCCS_NO_REDRAW_STRIPS: redraw all of a layer, as the game does.
+fn strips_on() -> bool {
+    !crate::log::env_flag!("GCCS_NO_REDRAW_STRIPS")
 }
 
 /// The rows of a plane (w x h) an operation works on: nothing else has
@@ -395,7 +492,7 @@ unsafe fn with_sources(s: &[RawSrc], f: impl FnOnce(&[Source])) {
 
 impl From<Vec<u32>> for Plane {
     fn from(v: Vec<u32>) -> Plane {
-        Plane { v, write: Vec::new(), reads: Vec::new(), all_reads: Vec::new(), dropped: None }
+        Plane { v, write: Vec::new(), reads: Vec::new(), all_reads: Vec::new(), doing: None, strips: None, serial: 0 }
     }
 }
 
@@ -417,11 +514,38 @@ impl Plane {
     fn abandon(&mut self) -> bool {
         let over = self.all_reads.iter().all(|t| t.over());
         if over {
-            if let Some(d) = &self.dropped {
-                d.store(true, Relaxed);
+            if let Some(d) = &self.doing {
+                d.dropped.store(true, Relaxed);
             }
         }
         over
+    }
+
+    /// The pixels are about to be something nothing is known about.
+    #[inline]
+    fn unknown(&mut self) {
+        self.serial = 0;
+        if self.strips.is_some() {
+            self.strips = None;
+        }
+    }
+
+    /// The fingerprints of its strips, as the tasks on it leave them.
+    pub fn strips(&self) -> Option<&[u64]> {
+        self.strips.as_deref()
+    }
+
+    /// A number standing for the pixels as the tasks on it leave them.
+    fn content(&mut self) -> u64 {
+        match &self.strips {
+            Some(s) => s.iter().fold(1, |h, &v| mix(h, v)),
+            None => {
+                if self.serial == 0 {
+                    self.serial = crate::render::next_version();
+                }
+                mix(2, self.serial)
+            }
+        }
     }
 
     fn read_by(&mut self, tasks: &[Arc<Task>]) {
@@ -450,22 +574,39 @@ impl Plane {
 
     /// Every pixel is about to be overwritten: go on with another buffer
     /// instead of waiting for the tasks on this one. Its pixels hold
-    /// anything.
-    pub fn renew(&mut self) {
-        if self.busy() {
-            if self.abandon() {
-                // no task here has anything left to do: the ones to come
-                // wait for them as always, but not for long (a buffer for
-                // each of ten redraws in a frame costs more). An open batch
-                // must not take new operations: it is dropped.
-                flush_one(self);
-                self.dropped = None;
-                return;
-            }
-            let n = self.v.len();
-            let old = std::mem::replace(self, Plane::from(take_buffer(n)));
-            drop(old);
+    /// anything, unless the result says what (fingerprints of its strips,
+    /// once the tasks left on it are done).
+    pub fn renew(&mut self) -> Option<Vec<u64>> {
+        self.serial = 0;
+        let known = self.strips.take();
+        if !self.busy() {
+            return known;
         }
+        if let Some(b) = take_held(self) {
+            // a redraw not started, and never to be: the buffer is as it
+            // was before (whoever reads a plane starts it, so nothing does)
+            b.doing.dropped.store(true, Relaxed);
+            let was = b.held.as_ref().and_then(|h| h.was.clone());
+            b.start();
+            return was;
+        }
+        if known.is_some() && (!self.written() || self.doing.as_ref().is_some_and(|d| d.light.load(Relaxed))) {
+            // done or nearly, and worth more finished
+            return known;
+        }
+        if self.abandon() {
+            // no task here has anything left to do: the ones to come
+            // wait for them as always, but not for long (a buffer for
+            // each of ten redraws in a frame costs more). An open batch
+            // must not take new operations: it is dropped.
+            flush_one(self);
+            self.doing = None;
+            return None;
+        }
+        let n = self.v.len();
+        let old = std::mem::replace(self, Plane::from(take_buffer(n)));
+        drop(old);
+        None
     }
 }
 
@@ -489,6 +630,7 @@ impl std::ops::DerefMut for Plane {
             self.write.drain(..).chain(self.reads.drain(..)).for_each(|t| wait(&t));
             self.all_reads.retain(|t| !t.done.load(Acquire));
         }
+        self.unknown();
         &mut self.v
     }
 }
@@ -631,43 +773,146 @@ struct Batch {
     /// the plane's buffer (compared only)
     key: *const u32,
     plane: RawDst,
-    ops: Vec<(RowOp, RawSrcs)>,
-    /// one per band
-    tasks: Vec<Arc<Task>>,
+    /// in order; more than one only for a redraw held back
+    parts: smallvec::SmallVec<[Part; 1]>,
     cost: usize,
-    dropped: Arc<AtomicBool>,
+    count: usize,
+    doing: Arc<Doing>,
+    held: Option<Held>,
+}
+
+type RowOps = Vec<(RowOp, RawSrcs)>;
+type WholeOp = Box<dyn FnOnce(&mut Band, &[Source]) + Send>;
+
+enum Part {
+    /// one task per band
+    Rows { ops: RowOps, tasks: Vec<Arc<Task>> },
+    Whole { op: WholeOp, from: RawSrcs, task: Arc<Task> },
+}
+
+/// A plane cleared and being drawn again (see `clear`).
+struct Held {
+    /// what the buffer has before it, and after it (None: not known)
+    was: Option<Vec<u64>>,
+    now: Option<Vec<u64>>,
 }
 
 /// Pixels worked on before a batch starts, and operations in it.
 const BATCH_COST: usize = 1 << 21;
 const BATCH_OPS: usize = 1024;
+/// Operations of a redraw held back.
+const HELD_OPS: usize = 1 << 14;
 /// Pixels of a plane per band: urgent work is split finer, to be done sooner.
 const BAND_PX: usize = 1 << 18;
 const BAND_PX_URGENT: usize = 1 << 15;
 
+impl Held {
+    /// The rows that differ (y0, y1), in order.
+    fn differing(&self, h: i32) -> Option<Vec<(i32, i32)>> {
+        let (a, b) = (self.was.as_ref()?, self.now.as_ref()?);
+        if a.len() != b.len() {
+            return None;
+        }
+        let mut v: Vec<(i32, i32)> = Vec::new();
+        for i in (0..a.len()).filter(|&i| a[i] != b[i]) {
+            let (y0, y1) = (i as i32 * STRIP, ((i as i32 + 1) * STRIP).min(h));
+            match v.last_mut() {
+                Some(l) if l.1 == y0 => l.1 = y1,
+                _ => v.push((y0, y1)),
+            }
+        }
+        Some(v)
+    }
+}
+
 impl Batch {
     fn start(self) {
-        let ops = Arc::new(self.ops);
-        let n = self.tasks.len() as i32;
         let p = self.plane;
-        for (i, t) in self.tasks.into_iter().enumerate() {
-            let i = i as i32;
-            let (b0, b1) = (p.h * i / n, p.h * (i + 1) / n);
-            let (ops, dropped) = (ops.clone(), self.dropped.clone());
-            t.submit(Box::new(move || {
-                // (the whole wrapper, not its pointer alone)
-                let p = { p };
-                for (op, reads) in ops.iter() {
-                    if dropped.load(Relaxed) {
-                        return;
+        let mut rows: Vec<(i32, i32)> = vec![(0, p.h)];
+        if self.doing.dropped.load(Relaxed) {
+            rows.clear();
+        } else if let Some(d) = self.held.as_ref().and_then(|h| h.differing(p.h)) {
+            let n: i32 = d.iter().map(|r| r.1 - r.0).sum();
+            if crate::log::env_flag!("GCCS_REDRAW_STATS") {
+                eprintln!("[redraw] {}x{}: {} operations, {n} rows differ", p.w, p.h, self.count);
+            }
+            // an operation on the whole plane looks at all of it
+            if d.is_empty() || self.parts.iter().all(|x| matches!(x, Part::Rows { .. })) {
+                self.doing.light.store(n * 2 <= p.h, Relaxed);
+                rows = d;
+            }
+        }
+        let mut verify = None;
+        if crate::log::env_flag!("GCCS_REDRAW_VERIFY") && self.held.is_some() && !self.doing.dropped.load(Relaxed) && rows != [(0, p.h)] {
+            let n = self.parts.iter().map(|x| if let Part::Rows { tasks, .. } = x { tasks.len() } else { 1 }).sum();
+            verify = Some(Arc::new(Verify { rows: std::mem::replace(&mut rows, vec![(0, p.h)]), old: Default::default(), left: AtomicUsize::new(n) }));
+            self.doing.light.store(false, Relaxed);
+        }
+        for (k, part) in self.parts.into_iter().enumerate() {
+            match part {
+                Part::Rows { ops, tasks } => {
+                    let ops = Arc::new(ops);
+                    let n = tasks.len() as i32;
+                    for (i, t) in tasks.into_iter().enumerate() {
+                        let i = i as i32;
+                        let (b0, b1) = (p.h * i / n, p.h * (i + 1) / n);
+                        let mine: smallvec::SmallVec<[(i32, i32); 2]> = rows.iter().map(|r| (r.0.max(b0), r.1.min(b1))).filter(|r| r.0 < r.1).collect();
+                        if mine.is_empty() {
+                            t.submit_idle();
+                            continue;
+                        }
+                        let (ops, doing, verify) = (ops.clone(), self.doing.clone(), verify.clone());
+                        t.submit(Box::new(move || {
+                            // (the whole wrapper, not its pointer alone)
+                            let p = { p };
+                            if let (Some(v), 0) = (&verify, k) {
+                                // SAFETY: as below
+                                let old = unsafe { p.band(b0, b1) }.px.to_vec();
+                                v.old.lock().unwrap().push((b0, old));
+                            }
+                            for (y0, y1) in mine {
+                                for (op, reads) in ops.iter() {
+                                    if doing.dropped.load(Relaxed) {
+                                        return;
+                                    }
+                                    // SAFETY: the batch's tasks have disjoint
+                                    // rows, and come after what wrote the
+                                    // planes read
+                                    unsafe { with_sources(reads, |s| op(&mut p.band(y0, y1), s)) };
+                                }
+                            }
+                            if let Some(v) = verify {
+                                v.done(p, doing.dropped.load(Relaxed));
+                            }
+                        }));
                     }
-                    // SAFETY: the batch's tasks have disjoint rows, and come
-                    // after what wrote the planes read
-                    unsafe { with_sources(reads, |s| op(&mut p.band(b0, b1), s)) };
                 }
-            }));
+                Part::Whole { task, .. } if rows.is_empty() => task.submit_idle(),
+                Part::Whole { op, from, task } => {
+                    let doing = self.doing.clone();
+                    let op: WholeOp = match verify.clone() {
+                        None => op,
+                        Some(v) => Box::new(move |to, from| {
+                            op(to, from);
+                            v.done({ p }, doing.dropped.load(Relaxed));
+                        }),
+                    };
+                    submit_whole(task, p, from, self.doing.clone(), op)
+                }
+            }
         }
     }
+}
+
+fn submit_whole(t: Arc<Task>, plane: RawDst, from: RawSrcs, doing: Arc<Doing>, op: WholeOp) {
+    t.submit(Box::new(move || {
+        let plane = { plane };
+        if !doing.dropped.load(Relaxed) {
+            // SAFETY: the only task writing the plane, after what wrote the
+            // planes read
+            unsafe { with_sources(&from, |s| op(&mut plane.band(0, plane.h), s)) };
+        }
+    }));
 }
 
 /// Start the open batches.
@@ -680,15 +925,52 @@ pub fn flush() {
     }
 }
 
+/// Start the open batches but for redraws held back (which are not complete
+/// yet, perhaps): nobody waits for them, this only gets them going.
+pub fn flush_some() {
+    if ANY_OPEN.with(|a| a.get()) {
+        let some: Vec<Batch> = OPEN.with(|o| {
+            let mut o = o.borrow_mut();
+            let (held, some) = std::mem::take(&mut *o).into_iter().partition(|b| b.held.is_some());
+            *o = held;
+            ANY_OPEN.with(|a| a.set(!o.is_empty()));
+            some
+        });
+        some.into_iter().for_each(Batch::start);
+    }
+}
+
+fn take_open(p: &Plane, which: impl Fn(&Batch) -> bool) -> Option<Batch> {
+    let key = p.v.as_ptr();
+    OPEN.with(|o| {
+        let mut o = o.borrow_mut();
+        o.iter().position(|b| b.key == key && which(b)).map(|i| o.remove(i))
+    })
+}
+
 /// Start the open batch on a plane, if there is one.
 fn flush_one(p: &Plane) {
-    let key = p.v.as_ptr();
-    let b = OPEN.with(|o| {
-        let mut o = o.borrow_mut();
-        o.iter().position(|b| b.key == key).map(|i| o.remove(i))
-    });
-    if let Some(b) = b {
+    if let Some(b) = take_open(p, |_| true) {
         b.start();
+    }
+}
+
+/// The redraw of a plane held back, if there is one (to be started by the
+/// caller).
+fn take_held(p: &Plane) -> Option<Batch> {
+    take_open(p, |b| b.held.is_some())
+}
+
+fn open(b: Batch) {
+    OPEN.with(|o| o.borrow_mut().push(b));
+    ANY_OPEN.with(|a| a.set(true));
+}
+
+/// Wait for everything there is to do.
+pub fn settle() {
+    flush();
+    while S.open.load(Relaxed) > 0 {
+        step(false, || S.open.load(Relaxed) == 0);
     }
 }
 
@@ -703,9 +985,10 @@ fn throttle() {
     }
 }
 
+/// The tasks for an operation on `dst`, after those it has to wait for.
 fn make_tasks(n: usize, dst: &mut Plane, reads: &mut [Input], urgent: bool) -> Vec<Arc<Task>> {
-    let dropped = dst.dropped.get_or_insert_with(Default::default).clone();
-    let tasks: Vec<_> = (0..n).map(|_| Task::new(urgent, Some(dropped.clone()))).collect();
+    let doing = dst.doing.get_or_insert_with(Default::default).clone();
+    let tasks: Vec<_> = (0..n).map(|_| Task::new(urgent, Some(doing.clone()))).collect();
     for t in &tasks {
         for o in dst.write.iter().chain(&dst.reads).chain(reads.iter().flat_map(|r| &r.0.write)) {
             t.after(o);
@@ -719,71 +1002,130 @@ fn make_tasks(n: usize, dst: &mut Plane, reads: &mut [Input], urgent: bool) -> V
     tasks
 }
 
-/// Queue a row operation on `dst` (w x h), reading `reads` (other planes).
-/// `cost`: pixels it works on, about. `urgent`: the game may read the result.
-pub fn rows(dst: &mut Plane, (w, h): (u32, u32), reads: &mut [Input], cost: usize, urgent: bool, op: RowOp) {
-    throttle();
-    let (key, plane, from) = (dst.v.as_ptr(), RawDst::of(dst, (w, h)), sources(reads));
-    // what is read is what the operations so far leave
-    reads.iter().for_each(|r| flush_one(r.0));
-    let op = if reads.iter().any(|r| r.0.written()) {
-        // (joining an open batch could make two batches wait for each other)
-        flush_one(dst);
-        op
-    } else {
-        let left = OPEN.with(|o| {
-            let mut o = o.borrow_mut();
-            let Some(b) = o.iter_mut().find(|b| b.key == key) else { return Some(op) };
-            assert!((b.plane.w, b.plane.h) == (plane.w, plane.h));
-            for (r, _) in reads.iter_mut() {
-                if !r.reads.last().is_some_and(|l| b.tasks.last().is_some_and(|t| Arc::ptr_eq(t, l))) {
-                    r.read_by(&b.tasks);
-                }
-            }
-            b.ops.push((op, from.clone()));
-            b.cost += cost;
-            None
-        });
-        match left {
-            Some(op) => op,
-            None => {
-                let full = OPEN.with(|o| o.borrow().iter().any(|b| b.key == key && (b.cost > BATCH_COST || b.ops.len() >= BATCH_OPS)));
-                if full {
-                    flush_one(dst);
-                }
-                return;
-            }
-        }
-    };
+/// Into how many bands of rows a plane is split.
+fn bands((w, h): (u32, u32), urgent: bool) -> usize {
     let px = w as usize * h as usize;
-    let bands = (px / if urgent { BAND_PX_URGENT } else { BAND_PX }).clamp(1, 16).min(h.max(1) as usize);
-    let tasks = make_tasks(bands, dst, reads, urgent);
-    let dropped = dst.dropped.get_or_insert_with(Default::default).clone();
-    let b = Batch { key, plane, ops: vec![(op, from)], tasks, cost, dropped };
-    if cost > BATCH_COST {
-        b.start();
-        return;
-    }
-    OPEN.with(|o| o.borrow_mut().push(b));
-    ANY_OPEN.with(|a| a.set(true));
+    (px / if urgent { BAND_PX_URGENT } else { BAND_PX }).clamp(1, 16).min(h.max(1) as usize)
 }
 
-/// Queue a task writing `dst` (w x h), all of it one band, and reading `reads`.
-pub fn whole(dst: &mut Plane, size: (u32, u32), reads: &mut [Input], urgent: bool, op: impl FnOnce(&mut Band, &[Source]) + Send + 'static) {
+/// Take the operation marked `m` into the plane's fingerprints, with what it
+/// reads. The mark as it is then.
+fn note(dst: &mut Plane, reads: &mut [Input], m: Option<Mark>) -> Option<Mark> {
+    let m = m.map(|m| Mark { id: reads.iter_mut().fold(m.id, |h, r| mix(h, r.0.content())), ..m });
+    dst.serial = 0;
+    mark_strips(&mut dst.strips, m);
+    m
+}
+
+/// Fill `dst` (w x h) with `c`, all of it. If its pixels are known, what is
+/// drawn into it from here on is held back until someone reads it or the
+/// frame ends; then only strips that come out different are drawn.
+pub fn clear(dst: &mut Plane, size: (u32, u32), c: u32, urgent: bool) {
+    let was = dst.renew().filter(|w| strips_on() && w.len() == strips_of(size.1));
+    let op: RowOp = Box::new(move |to, _| to.px.fill(c));
+    let now = strips_on().then(|| vec![mix(3, c as u64); strips_of(size.1)]);
+    if was.is_none() {
+        rows(dst, size, &mut [], size.0 as usize * size.1 as usize, urgent, op);
+        dst.strips = now;
+        return;
+    }
     throttle();
+    // (an open batch would have been the drawing before: see renew)
     flush_one(dst);
+    // dropping this must not stop the tasks before it
+    dst.doing = None;
+    let plane = RawDst::of(dst, size);
+    let tasks = make_tasks(bands(size, urgent), dst, &mut [], urgent);
+    dst.strips.clone_from(&now);
+    let parts = smallvec::smallvec![Part::Rows { ops: vec![(op, RawSrcs::new())], tasks }];
+    open(Batch { key: dst.v.as_ptr(), plane, parts, cost: 0, count: 1, doing: dst.doing.clone().unwrap(), held: Some(Held { was, now }) });
+}
+
+/// Queue a row operation on `dst` (w x h), reading `reads` (other planes).
+/// `cost`: pixels it works on, about. `urgent`: the game may read the result.
+pub fn rows(dst: &mut Plane, size: (u32, u32), reads: &mut [Input], cost: usize, urgent: bool, op: RowOp) {
+    rows_marked(dst, size, reads, cost, urgent, None, op)
+}
+
+/// `rows`, with what the operation does, if there is a mark for it.
+pub fn rows_marked(dst: &mut Plane, size: (u32, u32), reads: &mut [Input], cost: usize, urgent: bool, mark: Option<Mark>, op: RowOp) {
+    throttle();
+    let (key, plane, from) = (dst.v.as_ptr(), RawDst::of(dst, size), sources(reads));
+    // what is read is what the operations so far leave
+    reads.iter().for_each(|r| flush_one(r.0));
+    let mark = note(dst, reads, mark);
+    let written = reads.iter().any(|r| r.0.written());
+    if written && !OPEN.with(|o| o.borrow().iter().any(|b| b.key == key && b.held.is_some())) {
+        // (joining an open batch could make two batches wait for each other)
+        flush_one(dst);
+    }
+    let left = OPEN.with(|o| {
+        let mut o = o.borrow_mut();
+        let Some(b) = o.iter_mut().find(|b| b.key == key) else { return Some(op) };
+        assert!((b.plane.w, b.plane.h) == (plane.w, plane.h));
+        match b.parts.last_mut() {
+            Some(Part::Rows { ops, tasks }) if !written => {
+                for (r, _) in reads.iter_mut() {
+                    if !r.reads.last().is_some_and(|l| tasks.last().is_some_and(|t| Arc::ptr_eq(t, l))) {
+                        r.read_by(tasks);
+                    }
+                }
+                ops.push((op, from.clone()));
+            }
+            // tasks of their own: they wait only for ones made before
+            _ => {
+                let tasks = make_tasks(bands(size, urgent), dst, reads, urgent);
+                b.parts.push(Part::Rows { ops: vec![(op, from.clone())], tasks });
+            }
+        }
+        b.cost += cost;
+        b.count += 1;
+        if let Some(h) = &mut b.held {
+            mark_strips(&mut h.now, mark);
+        }
+        None
+    });
+    let Some(op) = left else {
+        let full = |b: &Batch| if b.held.is_some() { b.count >= HELD_OPS } else { b.cost > BATCH_COST || b.count >= BATCH_OPS };
+        if let Some(b) = take_open(dst, full) {
+            b.start();
+        }
+        return;
+    };
+    let tasks = make_tasks(bands(size, urgent), dst, reads, urgent);
+    let parts = smallvec::smallvec![Part::Rows { ops: vec![(op, from)], tasks }];
+    let b = Batch { key, plane, parts, cost, count: 1, doing: dst.doing.clone().unwrap(), held: None };
+    if cost > BATCH_COST {
+        b.start();
+    } else {
+        open(b);
+    }
+}
+
+/// Queue a task writing `dst` (w x h), all of it one band, and reading
+/// `reads`. `id`: as in a Mark.
+pub fn whole(dst: &mut Plane, size: (u32, u32), reads: &mut [Input], urgent: bool, id: Option<u64>, op: impl FnOnce(&mut Band, &[Source]) + Send + 'static) {
+    throttle();
     reads.iter().for_each(|r| flush_one(r.0));
     let (plane, from) = (RawDst::of(dst, size), sources(reads));
-    let t = make_tasks(1, dst, reads, urgent).pop().unwrap();
-    let dropped = dst.dropped.get_or_insert_with(Default::default).clone();
-    t.submit(Box::new(move || {
-        let plane = { plane };
-        if !dropped.load(Relaxed) {
-            // SAFETY: the only task writing the plane, after what wrote the
-            // planes read
-            unsafe { with_sources(&from, |s| op(&mut plane.band(0, plane.h), s)) };
+    // each strip comes from any of those before
+    let id = id.filter(|_| dst.strips.is_some()).map(|id| mix(id, dst.content()));
+    let mark = note(dst, reads, id.map(|id| Mark { id, y0: 0, y1: size.1 as i32 }));
+    let held = take_held(dst);
+    if held.is_none() {
+        flush_one(dst);
+    }
+    let task = make_tasks(1, dst, reads, urgent).pop().unwrap();
+    let op: WholeOp = Box::new(op);
+    match held {
+        Some(mut b) => {
+            b.parts.push(Part::Whole { op, from, task });
+            b.count += 1;
+            mark_strips(&mut b.held.as_mut().unwrap().now, mark);
+            open(b);
         }
-    }));
+        None => submit_whole(task, plane, from, dst.doing.clone().unwrap(), op),
+    }
 }
 
 /// Run an operation on the whole of `dst` (w x h) here and now.
@@ -864,7 +1206,7 @@ mod tests {
                 2 if d != s => {
                     let n = plain[s].len().min(plain[d].len());
                     let (a, b) = two(&mut planes, d, s);
-                    whole(a, (w, h), &mut [(b, sizes[s])], true, move |b, s| {
+                    whole(a, (w, h), &mut [(b, sizes[s])], true, None, move |b, s| {
                         b.px[..n].iter_mut().zip(&s[0].px[..n]).for_each(|(d, s)| *d = d.wrapping_mul(3) ^ s);
                     });
                     let s = plain[s].clone();
@@ -915,7 +1257,7 @@ mod tests {
                 for i in 0..5 {
                     rows(b, size, &mut [], 100, false, Box::new(move |t, _| (t.y0..t.y1).for_each(|y| t.row(y, 0, 1100).iter_mut().for_each(|p| *p = p.wrapping_mul(31) + k + i + y as u32))));
                 }
-                whole(b, size, &mut [], true, |t, _| t.px.iter_mut().for_each(|p| *p ^= *p >> 3));
+                whole(b, size, &mut [], true, None, |t, _| t.px.iter_mut().for_each(|p| *p ^= *p >> 3));
                 rows(a, size, &mut [(b, size)], n, false, Box::new(|t, s| (t.y0..t.y1).for_each(|y| t.row(y, 0, 1100).copy_from_slice(s[0].row(y)))));
             }
             if round % 3 == 0 {
@@ -929,6 +1271,86 @@ mod tests {
             for (p, name) in planes.iter().zip(["walls", "walls before"]) {
                 assert!(p.chunks(1100).enumerate().all(|(y, row)| row.iter().all(|&v| v == want(y as u32))), "{name}, round {round}");
             }
+        }
+    }
+
+    /// The game's redraws of its buildings: layers cleared and drawn again
+    /// with few changes or none, one filtered and drawn into the other, at
+    /// times twice before anyone looks, at times changed in between by
+    /// something without a mark. Always the pixels of drawing it all.
+    #[test]
+    fn redraws_with_few_changes() {
+        const W: u32 = 700;
+        const H: u32 = 750;
+        let n = (W * H) as usize;
+        let mut seed = 11u32;
+        let mut next = move |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 12) % n
+        };
+        // a block (x, y, color) of 40 x 40, blended so that order matters
+        type Block = (u32, u32, u32);
+        fn put(px: &mut [u32], at: (i32, i32), b: Block) {
+            for y in (b.1 as i32).max(at.0)..(b.1 as i32 + 40).min(at.1) {
+                let row = (y - at.0) as usize * W as usize + b.0 as usize;
+                px[row..row + 40].iter_mut().for_each(|p| *p = p.wrapping_mul(7) + b.2);
+            }
+        }
+        // each pixel with the one 30 rows up: strips depend on others
+        fn filter(px: &mut [u32], k: u32) {
+            for i in (30 * W as usize..px.len()).rev() {
+                px[i] = px[i].wrapping_mul(3) ^ px[i - 30 * W as usize].wrapping_add(k);
+            }
+        }
+        let size = (W, H);
+        let mut p = [Plane::from(vec![0u32; n]), Plane::from(vec![0u32; n])];
+        let mut lists: [Vec<Block>; 2] = [0, 1].map(|_| (0..12).map(|_| (next(660), next(710), next(999))).collect());
+        for round in 0..400 {
+            for _ in 0..1 + next(3) {
+                // (the filtered layer changes now and then only)
+                let l = if next(6) == 0 { 1 } else { 0 };
+                let i = next(12) as usize;
+                if next(3) > 0 {
+                    lists[l][i] = (next(660), next(710), next(999));
+                }
+                let k = if round < 200 { 5 } else { 6 };
+                for q in &mut p {
+                    clear(q, size, 9, next(2) == 0);
+                }
+                for (q, l) in p.iter_mut().zip(&lists) {
+                    for &b in l {
+                        let m = Mark { id: mix(mix(b.0 as u64, b.1 as u64), b.2 as u64), y0: b.1 as i32, y1: b.1 as i32 + 40 };
+                        rows_marked(q, size, &mut [], 1600, false, Some(m), Box::new(move |t, _| put(t.px, (t.y0, t.y1), b)));
+                    }
+                }
+                let [a, b] = &mut p;
+                whole(b, size, &mut [], true, Some(k as u64), move |t, _| filter(t.px, k));
+                let m = Mark { id: 77, y0: 0, y1: H as i32 };
+                rows_marked(a, size, &mut [(b, size)], n, false, Some(m), Box::new(|t, s| (t.y0..t.y1).for_each(|y| t.row(y, 0, W as i32).iter_mut().zip(s[0].row(y)).for_each(|(d, s)| *d ^= s))));
+            }
+            match next(8) {
+                0 => rows(&mut p[0], size, &mut [], n, false, Box::new(|t, _| t.px.fill(3))),
+                1 => p[1][5] = 1,
+                2 => flush(),
+                3 => continue,
+                _ => {}
+            }
+            if next(8) == 0 {
+                continue;
+            }
+            // draw once more, so that what was changed above is gone
+            for q in &mut p {
+                clear(q, size, 9, false);
+            }
+            let mut want = [vec![9u32; n], vec![9u32; n]];
+            for ((q, l), w) in p.iter_mut().zip(&lists).zip(&mut want) {
+                for &b in l {
+                    let m = Mark { id: mix(mix(b.0 as u64, b.1 as u64), b.2 as u64), y0: b.1 as i32, y1: b.1 as i32 + 40 };
+                    rows_marked(q, size, &mut [], 1600, false, Some(m), Box::new(move |t, _| put(t.px, (t.y0, t.y1), b)));
+                    put(w, (0, H as i32), b);
+                }
+            }
+            assert!(*p[0] == want[0] && *p[1] == want[1], "round {round}");
         }
     }
 

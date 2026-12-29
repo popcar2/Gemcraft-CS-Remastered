@@ -53,11 +53,14 @@ struct BmpEntry {
     /// full sends left before hashing is tried again, after it found most
     /// of the bitmap changed
     cool: u8,
+    /// the fingerprints of its strips of rows (work::STRIP) as the GPU has
+    /// it, if known
+    strips: Option<Vec<u64>>,
 }
 
 impl BmpEntry {
     fn new(version: u64, size: (u32, u32), used: u64) -> BmpEntry {
-        BmpEntry { version, size, used, hashes: None, cool: 0 }
+        BmpEntry { version, size, used, hashes: None, cool: 0, strips: None }
     }
 }
 
@@ -806,7 +809,7 @@ impl Builder {
 
     fn bitmap_tex_(&mut self, b: &mut BmpData) -> Option<SrcTex> {
         let id = b as *const BmpData as u64;
-        b.pixels();
+        b.decode();
         let max = self.max_tex as u32;
         let (w, h, k) = match b.hi.as_deref() {
             Some(hi) if hi.w <= max && hi.h <= max => (hi.w, hi.h, (hi.sx, hi.sy)),
@@ -823,6 +826,13 @@ impl Builder {
             // only the parts that changed, when they are known and few
             let mut parts = b.take_changes(have).and_then(|c| changed_parts(b, &c, (w, h)));
             let px = sent_px(b, k);
+            let strips = sent_strips(b, k).map(|s| s.to_vec());
+            // redrawn whole: the rows that can differ from the GPU's
+            let rows = match (&parts, &e.strips, &strips) {
+                (None, Some(a), Some(b)) if have.is_some() && a.len() == b.len() => Some(differing_rows(a, b, h)),
+                _ => None,
+            };
+            e.strips = strips;
             if px.len() < (w * h) as usize {
                 if have.is_some() {
                     self.tex.push(TexOp::Free(id));
@@ -837,7 +847,14 @@ impl Builder {
                     }
                 }
                 // sent whole: only the tiles that differ from the GPU's
-                (None, Some(_)) => parts = self.differing_tiles(&mut e, px),
+                (None, Some(_)) => parts = self.differing_tiles(&mut e, px, rows.as_deref()),
+                // (without hashes: the rows)
+                (None, None) => {
+                    if let Some(r) = rows.filter(|r| r.iter().map(|r| r.1 - r.0).sum::<u32>() * 2 <= h) {
+                        let of = |&(y0, y1): &(u32, u32)| (0, y0, w, y1 - y0, px[(y0 * w) as usize..(y1 * w) as usize].to_vec());
+                        parts = Some(r.iter().map(of).collect());
+                    }
+                }
                 _ => {}
             }
             if let Some(parts) = parts {
@@ -872,10 +889,18 @@ impl Builder {
 
     /// The tiles of `px` whose hashes differ from what the GPU has (None:
     /// most of them, send it whole). The entry's hashes become px's.
-    fn differing_tiles(&mut self, e: &mut BmpEntry, px: &[u32]) -> Option<Vec<(u32, u32, u32, u32, Vec<u32>)>> {
+    /// `rows`: the only ones that can differ, if known.
+    fn differing_tiles(&mut self, e: &mut BmpEntry, px: &[u32], rows: Option<&[(u32, u32)]>) -> Option<Vec<(u32, u32, u32, u32, Vec<u32>)>> {
         let (w, h) = e.size;
-        let now = tile_hashes(px, (w, h));
         let old = e.hashes.as_deref().unwrap();
+        let now = match rows {
+            Some(rows) => {
+                let mut now: Box<[u64]> = old.into();
+                rows.iter().for_each(|&(y0, y1)| rehash(px, (w, h), &mut now, (0, y0, w, y1)));
+                now
+            }
+            None => tile_hashes(px, (w, h)),
+        };
         let tw = w.div_ceil(HASH_TILE) as usize;
         let changed = now.iter().zip(old).filter(|(a, b)| a != b).count();
         if changed * 2 > now.len() {
@@ -1186,6 +1211,28 @@ fn sent_px(b: &BmpData, k: (f64, f64)) -> &[u32] {
         Some(hi) if k != (1.0, 1.0) => &hi.px[..],
         _ => b.px_ref(),
     }
+}
+
+/// The fingerprints of the strips of `sent_px`, if known.
+fn sent_strips(b: &BmpData, k: (f64, f64)) -> Option<&[u64]> {
+    match b.hi.as_deref() {
+        Some(hi) if k != (1.0, 1.0) => hi.px.strips(),
+        _ => b.strips(),
+    }
+}
+
+/// The rows (y0, y1) of a bitmap `h` high whose strips' fingerprints differ.
+fn differing_rows(a: &[u64], b: &[u64], h: u32) -> Vec<(u32, u32)> {
+    const S: u32 = crate::render::work::STRIP as u32;
+    let mut v: Vec<(u32, u32)> = Vec::new();
+    for i in (0..a.len()).filter(|&i| a[i] != b[i]) {
+        let (y0, y1) = (i as u32 * S, ((i as u32 + 1) * S).min(h));
+        match v.last_mut() {
+            Some(l) if l.1 == y0 => l.1 = y1,
+            _ => v.push((y0, y1)),
+        }
+    }
+    v
 }
 
 /// GCCS_NO_TILE_HASHES: bitmaps redrawn whole are always sent whole.

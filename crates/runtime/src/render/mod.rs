@@ -1865,6 +1865,126 @@ impl Drawing {
     }
 }
 
+/// Gathers a fingerprint of a drawing (work::Mark).
+struct Prints(u64);
+
+impl Prints {
+    fn u(&mut self, v: u64) {
+        self.0 = work::mix(self.0, v);
+    }
+    fn f(&mut self, v: f64) {
+        self.u(v.to_bits());
+    }
+    fn mat(&mut self, m: &Mat) {
+        [m.a, m.b, m.c, m.d, m.tx, m.ty].into_iter().for_each(|v| self.f(v));
+    }
+    fn cx(&mut self, c: &Cx) {
+        c.mul.iter().chain(&c.add).for_each(|&v| self.u(v as u32 as u64));
+    }
+    fn rect(&mut self, r: &IRect) {
+        self.u((r.x0 as u32 as u64) << 32 | r.y0 as u32 as u64);
+        self.u((r.x1 as u32 as u64) << 32 | r.y1 as u32 as u64);
+    }
+
+    /// False if a step cannot be told from others.
+    fn steps(&mut self, steps: &[Step]) -> bool {
+        self.u(steps.len() as u64);
+        steps.iter().all(|s| {
+            match s {
+                Step::Geom { g, m, cx, color, clip } => {
+                    self.u(1);
+                    self.u(g.serial);
+                    self.mat(m);
+                    self.cx(cx);
+                    self.u(color.map_or(1 << 40, |c| c as u64));
+                    self.rect(clip);
+                    return g.serial != 0;
+                }
+                Step::Rect { r, hole, color, m, cx, clip } => {
+                    self.u(2 + hole.is_some() as u64);
+                    for r in std::iter::once(r).chain(hole) {
+                        [r.0, r.1, r.2, r.3].into_iter().for_each(|v| self.f(v));
+                    }
+                    self.u(*color as u64);
+                    self.mat(m);
+                    self.cx(cx);
+                    self.rect(clip);
+                }
+                Step::Bits { src, m, smooth, cx, mode, clip } => {
+                    self.u(4);
+                    self.u((*src as u64) << 9 | (*smooth as u64) << 8 | *mode as u64);
+                    self.mat(m);
+                    self.cx(cx);
+                    self.rect(clip);
+                }
+                Step::Layer(l) => {
+                    self.u(5 + l.mask.is_some() as u64);
+                    if !self.steps(&l.steps) || !l.mask.as_ref().is_none_or(|m| self.steps(m)) {
+                        return false;
+                    }
+                    self.rect(&l.area);
+                    for v in [l.margins.0, l.margins.1, l.margins.2, l.margins.3, l.mode as i32, l.filters.len() as i32] {
+                        self.u(v as u32 as u64);
+                    }
+                    self.cx(&l.cx);
+                    self.rect(&l.clip);
+                    l.filters.iter().for_each(|f| self.u(f.print()));
+                }
+            }
+            true
+        })
+    }
+}
+
+impl Drawing {
+    /// What it does, for work::rows (without what it reads); None: it
+    /// cannot be said. `sizes`: of the planes it reads.
+    pub fn mark(&self, sizes: &[(u32, u32)]) -> Option<work::Mark> {
+        let mut p = Prints(6);
+        p.u((self.mode as u64) << 2 | (self.hires as u64) << 1 | lanczos::enabled() as u64);
+        p.f(self.scale);
+        p.rect(&self.area);
+        if !p.steps(&self.steps) {
+            return None;
+        }
+        // the rows it can touch
+        let near = |m: &Mat, (x, y, w, h): (f64, f64, f64, f64)| {
+            let b = m.transform_rect(&Rect::xywh(x, y, w, h));
+            (IRect::cover(b.x0 - 2.0, b.y0 - 2.0, b.x1 + 2.0, b.y1 + 2.0), b.x0.is_finite() && b.y0.is_finite() && b.x1.is_finite() && b.y1.is_finite())
+        };
+        let (mut y0, mut y1) = (i32::MAX, i32::MIN);
+        if self.mode > B_LAYER {
+            // the layer is blended in all of the area
+            (y0, y1) = (self.area.y0, self.area.y1);
+        }
+        for s in &self.steps {
+            let (r, clip) = match s {
+                // (as draw_geom skips it)
+                Step::Geom { g, m, clip, .. } => {
+                    let b = m.transform_rect(&g.bounds);
+                    let pad = g.fixed_pad * self.scale + 2.0;
+                    (IRect::cover(b.x0 - pad, b.y0 - pad, b.x1 + pad, b.y1 + pad), clip)
+                }
+                Step::Layer(l) => (l.area, &l.clip),
+                Step::Rect { r, m, clip, .. } => {
+                    let (b, known) = near(m, *r);
+                    (if known && r.2 >= 0.0 && r.3 >= 0.0 { b } else { *clip }, clip)
+                }
+                Step::Bits { src, m, clip, .. } => {
+                    let (w, h) = sizes[*src];
+                    let (b, known) = near(m, (0.0, 0.0, w as f64, h as f64));
+                    (if known { b } else { *clip }, clip)
+                }
+            };
+            let r = r.intersect(clip).intersect(&self.area);
+            if !r.is_empty() {
+                (y0, y1) = (y0.min(r.y0), y1.max(r.y1));
+            }
+        }
+        Some(work::Mark { id: p.0, y0: y0.min(y1), y1 })
+    }
+}
+
 /// Draw what a renderer gathered (see Collect) into `t`.
 fn draw_steps(steps: &[Step], r: &mut Renderer, t: &mut Target, from: &[work::Source]) {
     let all = t.clip;
