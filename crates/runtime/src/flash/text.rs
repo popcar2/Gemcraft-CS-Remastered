@@ -170,6 +170,8 @@ pub struct FontMetrics {
     pub descent: f64,
     pub glyph_of: FxHashMap<u16, usize>,
     pub advances: Vec<f64>,
+    /// height of the small letters, in ems (0: the font has none)
+    pub x_height: f64,
 }
 
 static mut FONTS: Option<FxHashMap<u16, FontMetrics>> = None;
@@ -193,7 +195,11 @@ pub fn font_metrics(id: u16) -> Option<&'static FontMetrics> {
         };
         let glyph_of = f.glyphs.iter().enumerate().map(|(i, g)| (g.code, i)).collect();
         let advances = f.glyphs.iter().map(|g| g.advance as f64).collect();
-        map.insert(id, FontMetrics { id, em, ascent, descent, glyph_of, advances });
+        // ('m' stands flat on the line and has a flat top; geometry is in
+        // twentieths of font units)
+        let m = f.glyphs.iter().position(|g| g.code == 'm' as u16).and_then(|i| crate::render::shape::glyph_of(id, i as u32));
+        let x_height = m.map_or(0.0, |g| (-g.bounds.y0 * 20.0 / em).max(0.0));
+        map.insert(id, FontMetrics { id, em, ascent, descent, glyph_of, advances, x_height });
     }
     map.get(&id)
 }

@@ -648,8 +648,8 @@ impl Builder {
     fn own(&mut self, o: *mut Obj, m: &Mat, mask: bool, items: &mut Vec<Item>, h: &mut H, moving: &mut bool) {
         let ob = unsafe { &*o };
         let d = disp(ob);
-        if let DKind::Bitmap { data, smoothing, .. } = &d.kind {
-            let (data, smooth) = (*data, *smoothing);
+        if let DKind::Bitmap { data, smoothing, snapping } = &d.kind {
+            let (data, smooth, snap) = (*data, *smoothing, *snapping == crate::render::shrink::ALWAYS);
             if !d.opaque_bg.is_nullish() {
                 let col = crate::conv::to_uint32(d.opaque_bg).unwrap_or(0);
                 let b = local_bounds(ob);
@@ -659,7 +659,7 @@ impl Builder {
                     items.push(Item::Solid { color, rect: b });
                 }
             }
-            if let Some(it) = self.bitmap_item(data, smooth, mask, h, moving) {
+            if let Some(it) = self.bitmap_item(data, smooth, snap, mask, h, moving) {
                 items.push(it);
             }
             return;
@@ -682,6 +682,11 @@ impl Builder {
         if !det.is_finite() || det.abs() < 1e-12 {
             return;
         }
+        // upright text stands on whole pixels wherever it is, so one drawing
+        // does for all its places (and it looks the same moving and still)
+        let text = !has_graphics && matches!(d.kind, DKind::StaticText | DKind::Text(_));
+        let m = &if text { crate::render::textfit::placed(m) } else { *m };
+        let whole_px = text && m.tx == m.tx.floor() && m.ty == m.ty.floor();
         // strokes that do not scale reach past the bounds
         let mut fixed = 0.0f64;
         match &d.kind {
@@ -720,7 +725,7 @@ impl Builder {
         // frames keeps one drawing, placed between pixels by the GPU; once
         // it stops it is drawn again at its exact place (a sliding screen
         // drew every text and shape again each frame)
-        let sliding = !clipped && self.interp && translated(ob);
+        let sliding = !clipped && !whole_px && self.interp && translated(ob);
         if sliding {
             kh.u(0x511D);
             for v in [m.a, m.b, m.c, m.d, self.scale] {
@@ -767,7 +772,7 @@ impl Builder {
         items.push(Item::Leaf { tex, rect, inv: drawn.invert() });
     }
 
-    fn bitmap_item(&mut self, data: crate::gc::Val, smooth: bool, mask: bool, h: &mut H, moving: &mut bool) -> Option<Item> {
+    fn bitmap_item(&mut self, data: crate::gc::Val, smooth: bool, snap: bool, mask: bool, h: &mut H, moving: &mut bool) -> Option<Item> {
         let b = unsafe { &mut *bmp_ptr_lazy(data)? };
         if b.disposed || b.w == 0 || b.h == 0 {
             return None;
@@ -791,8 +796,9 @@ impl Builder {
         h.u(t.tex);
         h.u(b.version);
         let lanczos = !smooth && self.lanczos;
-        h.u(smooth as u64 | (lanczos as u64) << 1);
-        Some(Item::Bitmap { tex: t.tex, tw: t.tw, th: t.th, k: t.k, smooth, lanczos })
+        let shrink = crate::render::shrink::wanted(t.k, self.scale);
+        h.u(smooth as u64 | (lanczos as u64) << 1 | (shrink as u64) << 2 | (snap as u64) << 3);
+        Some(Item::Bitmap { tex: t.tex, tw: t.tw, th: t.th, k: t.k, smooth, lanczos, shrink, snap })
     }
 
     /// The bitmap's texture, sent again when it changed.
@@ -812,7 +818,7 @@ impl Builder {
         b.decode();
         let max = self.max_tex as u32;
         let (w, h, k) = match b.hi.as_deref() {
-            Some(hi) if hi.w <= max && hi.h <= max => (hi.w, hi.h, (hi.sx, hi.sy)),
+            Some(hi) if hi.w <= max && hi.h <= max && !crate::render::shrink::plain(self.scale) => (hi.w, hi.h, (hi.sx, hi.sy)),
             _ => (b.w, b.h, (1.0, 1.0)),
         };
         if w > max || h > max || w == 0 || h == 0 {
@@ -989,7 +995,7 @@ impl Builder {
     /// go between game frames (the renderer waits for it if it must).
     fn sprites(&mut self, b: &mut BmpData, smooth: bool) -> Sprites {
         let key = b as *const BmpData as usize;
-        let k = b.hi.as_deref().map_or((1.0, 1.0), |hi| (hi.sx, hi.sy));
+        let k = b.hi.as_deref().filter(|_| !crate::render::shrink::plain(self.scale)).map_or((1.0, 1.0), |hi| (hi.sx, hi.sy));
         let (w, hh) = (b.w, b.h);
         let log = b.log.as_deref().unwrap();
         let (epoch, fill) = (log.epoch, log.fill);
@@ -1143,7 +1149,9 @@ impl Builder {
                 let inv = m.mul(&Mat { a: 1.0 / t.k.0, d: 1.0 / t.k.1, ..Mat::IDENTITY }).invert();
                 let k = crate::render::lanczos::MIN_SCALE;
                 let lanczos = !smooth && self.lanczos && (inv.a * inv.d - inv.b * inv.c).abs() * k * k < 1.0;
-                GPaint::Bitmap { tex: t.tex, tw: t.tw, th: t.th, inv, repeat, smooth, lanczos }
+                use crate::render::shrink;
+                let shrink = shrink::wanted(t.k, self.scale) && shrink::shrinks(&inv);
+                GPaint::Bitmap { tex: t.tex, tw: t.tw, th: t.th, inv, repeat, smooth, lanczos, shrink }
             }
         };
         Some(super::GPath { lines: p.lines, rule: p.rule, paint, clip: p.clip })

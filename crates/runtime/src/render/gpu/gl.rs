@@ -64,6 +64,32 @@ vec4 lanczos(vec2 q) {
     };
 }
 
+/// GLSL: the mean of `at(ivec2)` over a rectangle `f` texels in size
+/// around texel position `q`, each texel by how much of it is inside
+/// (as render::shrink).
+macro_rules! shrink_glsl {
+    () => {
+        r#"
+vec4 shrink(vec2 q, vec2 f) {
+    f = clamp(f, 1.0, 12.0);
+    vec2 a = q - 0.5 * f;
+    vec2 b = a + f;
+    ivec2 i = ivec2(floor(a));
+    ivec2 j = ivec2(ceil(b));
+    vec4 s = vec4(0.0);
+    for (int y = i.y; y < j.y; y++) {
+        vec4 r = vec4(0.0);
+        for (int x = i.x; x < j.x; x++) {
+            r += (min(b.x, float(x) + 1.0) - max(a.x, float(x))) * at(ivec2(x, y));
+        }
+        s += (min(b.y, float(y) + 1.0) - max(a.y, float(y))) * r;
+    }
+    return s / (f.x * f.y);
+}
+"#
+    };
+}
+
 // vector paths: positions in device pixels only
 const VS_VEC: &str = r#"#version 330
 layout(location = 0) in vec2 pos;
@@ -101,7 +127,7 @@ ivec2 wrap(ivec2 p) {
     return clamp(p, ivec2(0), bsize - 1);
 }
 vec4 at(ivec2 p) { return texelFetch(bmp, wrap(p), 0); }
-"#, lanczos_glsl!(), r#"
+"#, lanczos_glsl!(), shrink_glsl!(), r#"
 float grad_t(vec2 g) {
     if (radial == 0) return (g.x + 819.2) / 1638.4;
     vec2 q = g / 819.2;
@@ -129,6 +155,7 @@ void main() {
     }
     if (smooth_ == 0) { o = at(ivec2(floor(q))); return; }
     if (smooth_ == 2) { o = lanczos(q); return; }
+    if (smooth_ == 3) { o = shrink(q, vec2(abs(ix.x) + abs(ix.y), abs(iy.x) + abs(iy.y))); return; }
     vec2 b = q - 0.5;
     ivec2 i = ivec2(floor(b));
     vec2 f = b - floor(b);
@@ -152,12 +179,14 @@ void main() {
 }
 "#;
 
-// mode 0: texture, 1: solid color, 2: texture through the Lanczos filter;
+// mode 0: texture, 1: solid color, 2: texture through the Lanczos filter,
+// 3: texture shown smaller, averaged; `lim`: its used size (2 and 3);
 // `masked`: times atex's alpha at uv2
 const FS_DRAW: &str = concat!(r#"#version 330
 uniform sampler2D tex;
 uniform sampler2D atex;
 uniform int mode;
+uniform ivec2 lim;
 uniform int masked;
 uniform vec4 color;
 uniform int has_cx;
@@ -166,10 +195,12 @@ uniform vec4 cadd;
 in vec2 v_uv;
 in vec2 v_uv2;
 out vec4 o;
-vec4 at(ivec2 p) { return texelFetch(tex, clamp(p, ivec2(0), textureSize(tex, 0) - 1), 0); }
-"#, lanczos_glsl!(), r#"
+vec4 at(ivec2 p) { return texelFetch(tex, clamp(p, ivec2(0), lim - 1), 0); }
+"#, lanczos_glsl!(), shrink_glsl!(), r#"
 void main() {
-    vec4 c = mode == 1 ? color : mode == 2 ? lanczos(v_uv * vec2(textureSize(tex, 0))) : texture(tex, v_uv);
+    vec2 q = v_uv * vec2(textureSize(tex, 0));
+    vec2 f = fwidth(q);
+    vec4 c = mode == 1 ? color : mode == 2 ? lanczos(q) : mode == 3 ? shrink(q, f) : texture(tex, v_uv);
     if (masked == 1) {
         c *= texture(atex, v_uv2).a;
     }
@@ -479,6 +510,15 @@ impl Rt {
 
 /// Surface sizes are rounded up to this many pixels.
 const RT_STEP: i32 = 128;
+
+/// How a quad's texture is sampled: as it is bound, or through a filter
+/// (with the size of the part of the texture that is used).
+#[derive(Clone, Copy, PartialEq)]
+enum Sampling {
+    Texture,
+    Lanczos(u32, u32),
+    Shrink(u32, u32),
+}
 
 /// Spare surfaces kept for reuse (bytes): a busy battle draws some fifty
 /// layers per render, each with surfaces for its filter passes.
@@ -1187,12 +1227,12 @@ impl Gpu {
     /// optionally times a mask texture's alpha, through a color transform.
     #[allow(clippy::too_many_arguments)]
     fn quad(&mut self, t: &Tgt, q: &Quad, tex: Option<(GLuint, bool)>, color: u32, mask: Option<GLuint>, cx: &CxForm, b: Blend) {
-        self.quad_filtered(t, q, tex, false, color, mask, cx, b);
+        self.quad_filtered(t, q, tex, Sampling::Texture, color, mask, cx, b);
     }
 
-    /// `quad`; `lanczos`: the texture sampled through the Lanczos filter.
+    /// `quad`, the texture sampled as `how` says.
     #[allow(clippy::too_many_arguments)]
-    fn quad_filtered(&mut self, t: &Tgt, q: &Quad, tex: Option<(GLuint, bool)>, lanczos: bool, color: u32, mask: Option<GLuint>, cx: &CxForm, b: Blend) {
+    fn quad_filtered(&mut self, t: &Tgt, q: &Quad, tex: Option<(GLuint, bool)>, how: Sampling, color: u32, mask: Option<GLuint>, cx: &CxForm, b: Blend) {
         let view = self.draw.loc("view");
         let id = self.draw.id;
         self.bind_target(t, id, view);
@@ -1200,8 +1240,15 @@ impl Gpu {
             let p = &mut self.draw;
             match tex {
                 Some((tid, linear)) => {
-                    Self::bind_tex(0, tid, linear && !lanczos);
-                    glUniform1i(p.loc("mode"), if lanczos { 2 } else { 0 });
+                    Self::bind_tex(0, tid, linear && how == Sampling::Texture);
+                    let mode = match how {
+                        Sampling::Texture => 0,
+                        Sampling::Lanczos(w, h) | Sampling::Shrink(w, h) => {
+                            glUniform2i(p.loc("lim"), w as i32, h as i32);
+                            if how == Sampling::Lanczos(w, h) { 2 } else { 3 }
+                        }
+                    };
+                    glUniform1i(p.loc("mode"), mode);
                 }
                 None => {
                     let c = rgba(color);
@@ -1430,7 +1477,7 @@ impl Gpu {
                     let (x0, y0, x1, y1) = (rect.0 as f64, rect.1 as f64, (rect.0 + rect.2) as f64, (rect.1 + rect.3) as f64);
                     let ident = (tm.a - 1.0).abs() < 1e-6 && (tm.d - 1.0).abs() < 1e-6 && tm.b.abs() < 1e-6 && tm.c.abs() < 1e-6;
                     let (pos, linear) = if ident {
-                        let (dx, dy) = (tm.tx.round(), tm.ty.round());
+                        let (dx, dy) = (crate::render::textfit::whole(tm.tx), crate::render::textfit::whole(tm.ty));
                         ([(x0 + dx, y0 + dy), (x1 + dx, y0 + dy), (x1 + dx, y1 + dy), (x0 + dx, y1 + dy)], false)
                     } else {
                         (corners(&tm, x0, y0, x1, y1), true)
@@ -1439,9 +1486,9 @@ impl Gpu {
                     let cxu = if mask { CxForm::IDENTITY } else { *cx };
                     self.quad(tgt, &q, Some((tid, linear)), 0, None, &cxu, Blend::Over);
                 }
-                Item::Bitmap { tex, tw, th, k, smooth, lanczos } => {
+                Item::Bitmap { tex, tw, th, k, smooth, lanczos, shrink, snap } => {
                     let Some(tid) = self.textures.get(tex).map(|x| x.id) else { continue };
-                    self.draw_bitmap(tgt, tid, *tw, *th, *k, *smooth, *lanczos, inner, cx);
+                    self.draw_bitmap(tgt, tid, (*tw, *th), UV, *k, *smooth, *lanczos, *shrink, *snap, inner, cx);
                 }
                 Item::Sprites(s) => {
                     let still = !s.ops.iter().any(|o| o.moving());
@@ -1462,7 +1509,8 @@ impl Gpu {
                             rt
                         }
                     };
-                    self.draw_bitmap_uv(tgt, rt.tex, rt.w as u32, rt.h as u32, rt.uv(), s.k, s.smooth, false, inner, cx);
+                    let shrink = crate::render::shrink::wanted(s.k, self.stage_m.a.min(self.stage_m.d));
+                    self.draw_bitmap(tgt, rt.tex, (rt.w as u32, rt.h as u32), rt.uv(), s.k, s.smooth, false, shrink, false, inner, cx);
                     if !still {
                         self.release(rt);
                     }
@@ -1478,26 +1526,41 @@ impl Gpu {
         }
     }
 
+    /// Draw a bitmap of `tw` x `th` texels (the part `uv` of its texture),
+    /// `k` of them per logical pixel. `lanczos`: an unsmoothed bitmap shown
+    /// enlarged goes through the Lanczos filter (only with `uv` the whole
+    /// texture). `shrink`: one shown smaller is averaged; picking texels
+    /// broke up the letters of tooltips in a small window. `snap`: it is
+    /// kept on whole pixels.
     #[allow(clippy::too_many_arguments)]
-    fn draw_bitmap(&mut self, tgt: &Tgt, tid: GLuint, tw: u32, th: u32, k: (f64, f64), smooth: bool, lanczos: bool, inner: &Mat, cx: &CxForm) {
-        self.draw_bitmap_uv(tgt, tid, tw, th, UV, k, smooth, lanczos, inner, cx);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    /// `lanczos`: an unsmoothed bitmap shown enlarged goes through the
-    /// Lanczos filter (only with `uv` the whole texture).
-    fn draw_bitmap_uv(&mut self, tgt: &Tgt, tid: GLuint, tw: u32, th: u32, uv: [(f32, f32); 4], k: (f64, f64), smooth: bool, lanczos: bool, inner: &Mat, cx: &CxForm) {
+    fn draw_bitmap(&mut self, tgt: &Tgt, tid: GLuint, (tw, th): (u32, u32), uv: [(f32, f32); 4], k: (f64, f64), smooth: bool, lanczos: bool, shrink: bool, snap: bool, inner: &Mat, cx: &CxForm) {
+        use crate::render::shrink;
         let m = inner.mul(&Mat { a: 1.0 / k.0, d: 1.0 / k.1, ..Mat::IDENTITY });
         let (w, h) = (tw as f64, th as f64);
-        let (pos, linear, lanczos) = match snapped(&m, w, h) {
-            Some(s) => (corners(&s, 0.0, 0.0, w, h), false, false),
+        let q = |pos| Quad { pos, uv, uv2: UV };
+        let (quad, linear, how) = match snapped(&m, w, h) {
+            Some(s) => (q(corners(&s, 0.0, 0.0, w, h)), false, Sampling::Texture),
             None => {
                 let s = crate::render::lanczos::MIN_SCALE;
-                (corners(&m, 0.0, 0.0, w, h), smooth, lanczos && !smooth && (m.a * m.d - m.b * m.c).abs() >= s * s)
+                let how = if shrink && shrink::shrinks(&m.invert()) {
+                    Sampling::Shrink(tw, th)
+                } else if lanczos && !smooth && (m.a * m.d - m.b * m.c).abs() >= s * s {
+                    Sampling::Lanczos(tw, th)
+                } else {
+                    Sampling::Texture
+                };
+                let mut quad = q(corners(&m, 0.0, 0.0, w, h));
+                if let Some((x0, y0, x1, y1)) = snap.then(|| shrink::on_pixels(&m, w, h)).flatten() {
+                    // the same texels at every place: they are counted from
+                    // the corner's pixel, wherever the far edges fall
+                    let (u, v) = (((x1 - x0) / (m.a * w)) as f32, ((y1 - y0) / (m.d * h)) as f32);
+                    let at = |x: f32, y: f32| (uv[0].0 + (uv[2].0 - uv[0].0) * x, uv[0].1 + (uv[2].1 - uv[0].1) * y);
+                    quad = Quad { pos: [(x0, y0), (x1, y0), (x1, y1), (x0, y1)], uv: [at(0.0, 0.0), at(u, 0.0), at(u, v), at(0.0, v)], uv2: UV };
+                }
+                (quad, smooth, how)
             }
         };
-        let q = Quad { pos, uv, uv2: UV };
-        self.quad_filtered(tgt, &q, Some((tid, linear)), lanczos, 0, None, cx, Blend::Over);
+        self.quad_filtered(tgt, &quad, Some((tid, linear)), how, 0, None, cx, Blend::Over);
     }
 
     /// Draw a bitmap's sprites (blended to `t`) into a surface of its own.
@@ -2395,7 +2458,7 @@ impl Gpu {
                     glUniform1i(cp.loc("lut"), 2);
                     glUniform1i(cp.loc("lut_row"), g.lut_row);
                 }
-                GPaint::Bitmap { tw, th, inv: m, repeat, smooth, lanczos, .. } => {
+                GPaint::Bitmap { tw, th, inv: m, repeat, smooth, lanczos, shrink, .. } => {
                     glUniform1i(cp.loc("kind"), 2);
                     inv(cp, m);
                     glActiveTexture(GL_TEXTURE0 + 3);
@@ -2403,7 +2466,7 @@ impl Gpu {
                     glUniform1i(cp.loc("bmp"), 3);
                     glUniform2i(cp.loc("bsize"), *tw as i32, *th as i32);
                     glUniform1i(cp.loc("repeat"), *repeat as i32);
-                    glUniform1i(cp.loc("smooth_"), if *lanczos { 2 } else { *smooth as i32 });
+                    glUniform1i(cp.loc("smooth_"), if *shrink { 3 } else if *lanczos { 2 } else { *smooth as i32 });
                     glActiveTexture(GL_TEXTURE0);
                 }
             }

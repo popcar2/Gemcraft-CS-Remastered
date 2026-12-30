@@ -17,7 +17,9 @@ pub mod png;
 pub mod pool;
 pub mod raster;
 pub mod shape;
+pub mod shrink;
 pub mod still;
+pub mod textfit;
 pub mod work;
 
 use crate::flash::bitmapdata::{bmp_ptr, bmp_ptr_lazy, premul, symbol_bits};
@@ -136,6 +138,7 @@ pub struct Renderer {
     path: Path,
     strokes: Vec<Line>,
     pts: Vec<(f32, f32)>,
+    outline: textfit::Outline,
     /// maps stage coordinates to the target (masks are placed with it)
     pub stage_to_target: Mat,
     /// resolution multiplier for filter sizes and non-scaling strokes
@@ -145,6 +148,9 @@ pub struct Renderer {
     /// the target is for display only: bitmaps may be drawn from their
     /// high-resolution copies
     pub hires: bool,
+    /// drawing the stage for the output, `scale` times its size: copies
+    /// finer than that are averaged, or left out (render::shrink)
+    output: bool,
     /// draw the stage interpolated between game frames (render::interp)
     pub interp: bool,
     /// the still-part cache's work for the band being drawn (render::still)
@@ -286,10 +292,12 @@ impl Renderer {
             path: Path::new(),
             strokes: Vec::new(),
             pts: Vec::new(),
+            outline: textfit::Outline::default(),
             stage_to_target,
             scale,
             mask_mode: false,
             hires: false,
+            output: false,
             interp: false,
             band: Band::default(),
             record: None,
@@ -346,8 +354,11 @@ impl Renderer {
                 spread: g.spread,
             },
             FillSpec::Bitmap { src, matrix, repeat, smooth } => {
-                let (px, w, h, k) = bitmap_pixels(src, self.hires)?;
+                let (px, w, h, k) = bitmap_pixels(src, self.copies())?;
                 let inv = m.mul(matrix).mul(&Mat { a: 1.0 / k.0, d: 1.0 / k.1, ..Mat::IDENTITY }).invert();
+                if self.shrinks(k, &inv) && (k != (1.0, 1.0) || !*smooth) {
+                    return Some(Paint::Shrunk { bits: Bits { px, w, h }, inv, repeat: *repeat, cx: *cx });
+                }
                 if let (BmpRef::Symbol(id), false) = (src, *repeat) {
                     let (bits, inv) = paint::mip_symbol(*id, Bits { px, w, h }, inv, *smooth);
                     return Some(Paint::Bitmap { bits, inv, repeat: false, smooth: *smooth, lanczos: self.lanczos(*smooth, &inv), cx: *cx });
@@ -490,7 +501,23 @@ impl Renderer {
                     // a recorded path keeps every edge (the GPU fills it as
                     // triangle fans, which need the whole outline)
                     let (cy0, cy1) = (t.clip.y0 as f64 - 1.0, t.clip.y1 as f64 + 1.0);
-                    for e in edges {
+                    // small letters are drawn a little heavier
+                    let bolder = if color.is_some() { textfit::weight(m) } else { 0.0 };
+                    if bolder > 0.0 {
+                        self.outline.clear();
+                        for e in edges {
+                            self.pts.clear();
+                            Self::flatten(e, m, &mut self.pts);
+                            let (x, y) = e.start();
+                            self.outline.edge(tp(m, x, y), &self.pts);
+                        }
+                        self.outline.grown(bolder, |l| {
+                            if l.y0 != l.y1 || (rec && l.x0 != l.x1) {
+                                self.path.lines.push(l);
+                            }
+                        });
+                    }
+                    for e in if bolder > 0.0 { &[][..] } else { &edges[..] } {
                         let (lo, hi) = e.y_range(m);
                         if !rec && (hi < cy0 || lo > cy1) {
                             continue;
@@ -632,7 +659,7 @@ impl Renderer {
 
     // -------------------------------------------------------------- leaves
 
-    fn draw_bitmap(&mut self, data: Val, smoothing: bool, m: &Mat, cx: &Cx, t: &mut Target) {
+    fn draw_bitmap(&mut self, data: Val, smoothing: bool, snapping: u8, m: &Mat, cx: &Cx, t: &mut Target) {
         if let Some(c) = &mut self.collect {
             let Some(b) = bmp_ptr(data) else { return };
             let b_ = unsafe { &mut *b };
@@ -675,7 +702,7 @@ impl Renderer {
             }
             _ => None,
         };
-        let (px, w, h, m, k) = match (&b.hi, self.hires) {
+        let (px, w, h, m, k) = match (&b.hi, self.copies()) {
             (Some(hi), true) => (&hi.px[..], hi.w, hi.h, snap(m.mul(&Mat { a: 1.0 / hi.sx, d: 1.0 / hi.sy, ..Mat::IDENTITY }), hi.w, hi.h), (hi.sx, hi.sy)),
             _ => (b.px_ref(), w, h, *m, (1.0, 1.0)),
         };
@@ -687,7 +714,9 @@ impl Renderer {
             }
             None => IRect::wh(w as i32, h as i32),
         };
-        let m = &m;
+        // kept on whole pixels: the corner here, the edges below
+        let on = (self.output && snapping == shrink::ALWAYS).then(|| shrink::on_pixels(&m, w as f64, h as f64)).flatten();
+        let m = &on.map_or(m, |(x0, y0, ..)| Mat { tx: x0, ty: y0, ..m });
         let keep;
         let px = if px.as_ptr() == t.px.as_ptr() {
             keep = px.to_vec();
@@ -705,10 +734,23 @@ impl Renderer {
         }
         let t0 = stats::start();
         let mut mipped = Vec::new();
-        let (bits, inv) = paint::mip(bits, m.invert(), smoothing, &mut mipped);
-        let paint = Paint::Bitmap { bits, inv, repeat: false, smooth: smoothing, lanczos: self.lanczos(smoothing, &inv), cx: *cx };
+        let inv = m.invert();
+        let paint = if self.shrinks(k, &inv) && (k != (1.0, 1.0) || !smoothing) {
+            Paint::Shrunk { bits, inv, repeat: false, cx: *cx }
+        } else {
+            let (bits, inv) = paint::mip(bits, inv, smoothing, &mut mipped);
+            Paint::Bitmap { bits, inv, repeat: false, smooth: smoothing, lanczos: self.lanczos(smoothing, &inv), cx: *cx }
+        };
         self.path.clear();
-        let (x0, y0, x1, y1) = (part.x0 as f64, part.y0 as f64, part.x1 as f64, part.y1 as f64);
+        let (x0, y0, mut x1, mut y1) = (part.x0 as f64, part.y0 as f64, part.x1 as f64, part.y1 as f64);
+        if let Some((l, u, r, b)) = on {
+            if part.x1 == w as i32 {
+                x1 = (r - l) / m.a;
+            }
+            if part.y1 == h as i32 {
+                y1 = (b - u) / m.d;
+            }
+        }
         let a = tp(m, x0, y0);
         self.path.move_to(a.0, a.1);
         for (x, y) in [(x1, y0), (x1, y1), (x0, y1)] {
@@ -722,7 +764,7 @@ impl Renderer {
 
     fn draw_static_text(&mut self, id: u16, m: &Mat, cx: &Cx, t: &mut Target) {
         let Some(Char::Text(text)) = lib().get(id) else { return };
-        let tm = m.mul(&Mat::from_swf(&text.matrix));
+        let tm = textfit::placed(m).mul(&Mat::from_swf(&text.matrix));
         let (mut font, mut color, mut height) = (0u16, 0xFF00_0000u32, 0.0f64);
         let (mut x, mut y) = (0.0f64, 0.0f64);
         for rec in &text.records {
@@ -745,7 +787,7 @@ impl Renderer {
             let k = height / fm.em;
             for ge in &rec.glyphs {
                 if let Some(g) = shape::glyph_of(font, ge.index) {
-                    let gm = tm.mul(&Mat { a: k, b: 0.0, c: 0.0, d: k, tx: x, ty: y });
+                    let gm = textfit::glyph(&tm, k, x, y, k * fm.em / 20.0 * fm.x_height);
                     self.draw_geom(&GeomRef::Lib(g), &gm, cx, Some(color), t, B_NORMAL);
                 }
                 x += ge.advance as f64 / 20.0;
@@ -754,6 +796,7 @@ impl Renderer {
     }
 
     fn draw_text_field(&mut self, td: &crate::flash::text::TextData, m: &Mat, cx: &Cx, t: &mut Target) {
+        let m = &textfit::placed(m);
         let r = (td.x0, td.y0, td.w, td.h);
         if td.background {
             self.fill_rect(r, None, 0xFF00_0000 | td.background_color, m, cx, t);
@@ -767,7 +810,8 @@ impl Renderer {
         if !t.clip.is_empty() {
             for g in td.glyphs() {
                 if let Some(geom) = shape::glyph_of(g.font, g.index) {
-                    let gm = m.mul(&Mat { a: g.scale, b: 0.0, c: 0.0, d: g.scale, tx: g.x, ty: g.y });
+                    let small = font_metrics(g.font).map_or(0.0, |f| g.scale * f.em / 20.0 * f.x_height);
+                    let gm = textfit::glyph(m, g.scale, g.x, g.y, small);
                     self.draw_geom(&GeomRef::Lib(geom), &gm, cx, Some(g.color), t, B_NORMAL);
                 }
             }
@@ -920,10 +964,10 @@ impl Renderer {
                     self.draw_static_text(id, m, &c, t);
                 }
             }
-            DKind::Bitmap { data, smoothing, .. } => {
+            DKind::Bitmap { data, smoothing, snapping } => {
                 if bitmaps {
-                    let (data, smoothing) = (*data, *smoothing);
-                    self.draw_bitmap(data, smoothing, m, &c, t);
+                    let (data, smoothing, snapping) = (*data, *smoothing, *snapping);
+                    self.draw_bitmap(data, smoothing, snapping, m, &c, t);
                 }
             }
             DKind::Text(td) => {
@@ -1533,6 +1577,7 @@ fn render_stage_inner(k: (f64, f64), w: i32, h: i32, threads: usize, use_still: 
     let make = || {
         let mut r = Renderer::new(m, scale);
         r.hires = hires;
+        r.output = true;
         r.interp = interp;
         r
     };
@@ -2035,6 +2080,17 @@ impl Renderer {
     /// resolution (at 1:1 Flash's own pixels are kept).
     fn lanczos(&self, smooth: bool, inv: &Mat) -> bool {
         self.hires && use_lanczos(smooth, inv)
+    }
+
+    /// Whether bitmaps are drawn from their high-resolution copies.
+    fn copies(&self) -> bool {
+        self.hires && !(self.output && shrink::plain(self.scale))
+    }
+
+    /// Whether a bitmap (`k` pixels per logical one) sampled through `inv`
+    /// is averaged.
+    fn shrinks(&self, k: (f64, f64), inv: &Mat) -> bool {
+        self.output && shrink::wanted(k, self.scale) && shrink::shrinks(inv)
     }
 
     /// Draw a bitmap's pixels placed by `m`, as draw_into and draw_bitmap do.

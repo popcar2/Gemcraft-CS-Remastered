@@ -727,6 +727,9 @@ pub enum Paint<'a> {
     /// `lanczos`: sampled with the Lanczos filter (render::lanczos), for an
     /// unsmoothed bitmap drawn enlarged
     Bitmap { bits: Bits<'a>, inv: Mat, repeat: bool, smooth: bool, lanczos: bool, cx: Cx },
+    /// a bitmap shown smaller, averaged over what each pixel covers
+    /// (render::shrink)
+    Shrunk { bits: Bits<'a>, inv: Mat, repeat: bool, cx: Cx },
 }
 
 impl Paint<'_> {
@@ -760,6 +763,17 @@ impl Paint<'_> {
                     let s = if k >= 1.0 { c } else { scale(c, (k * 256.0) as u32) };
                     *d = blend(blend_mode, *d, s);
                 }
+            }
+            Paint::Shrunk { bits, inv, repeat, cx } => {
+                if bits.w == 0 || bits.h == 0 {
+                    return;
+                }
+                ROW.with(|row| {
+                    let mut row = row.borrow_mut();
+                    row.resize(cov.len(), 0);
+                    super::shrink::row(bits, inv, *repeat, (x0, y), cov, &mut row);
+                    paint_row(dst, cov, &row, cx.is_identity(), blend_mode, &cx.prepare());
+                });
             }
             Paint::Bitmap { bits, inv, repeat, smooth, lanczos, cx } => {
                 if bits.w == 0 || bits.h == 0 {
@@ -986,7 +1000,7 @@ fn put_slow(d: &mut u32, c: u32, k: f32, mode: u8) {
 }
 
 #[inline(always)]
-fn wrap(v: i64, n: u32, repeat: bool) -> u32 {
+pub fn wrap(v: i64, n: u32, repeat: bool) -> u32 {
     if repeat {
         v.rem_euclid(n as i64) as u32
     } else {
