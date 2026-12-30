@@ -1310,6 +1310,8 @@ const MIN: usize = 256;
 pub(super) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
+        // (a changed Monster.doEnterFrame runs translated, one by one)
+        super::used(6) &&
         !crate::log::env_flag!("GCCS_NO_PAR") && !crate::log::env_flag!("GCCS_FAST_VERIFY") && crate::render::render_threads() > 1
     })
 }

@@ -1,7 +1,8 @@
 //! "Remaster Options": a section of our own at the end of the game's Options
 //! screen, with a vsync switch, a frame rate limit, the Lanczos filter,
 //! sharper trees, a Tab key that enrages waves, battles that load without
-//! waiting for their tip to be read and the kind of fullscreen.
+//! waiting for their tip to be read, the size of tooltips and the kind of
+//! fullscreen.
 //!
 //! It is made of the game's own pieces (its section title and option panel
 //! classes), added to the list the Options screen scrolls, so it looks and
@@ -46,6 +47,8 @@ struct State {
     parts: Option<Parts>,
     /// adding the section failed: not tried again
     failed: bool,
+    /// GV.projectorZoom could not be set: not tried again
+    zoom_failed: bool,
     /// the panel whose list of choices is open
     open: Option<Dropdown>,
     /// where that panel was when its list was opened
@@ -89,10 +92,11 @@ struct Parts {
     trees: Val,
     tab: Val,
     hints: Val,
+    tooltips: Val,
     fullscreen: Dropdown,
 }
 
-static mut STATE: State = State { parts: None, failed: false, open: None, open_y: 0.0, tab_down: false };
+static mut STATE: State = State { parts: None, failed: false, zoom_failed: false, open: None, open_y: 0.0, tab_down: false };
 
 /// Only the game's thread uses it.
 fn state() -> &'static mut State {
@@ -101,7 +105,7 @@ fn state() -> &'static mut State {
 
 fn trace(m: &mut Marker) {
     if let Some(p) = &state().parts {
-        for v in [p.mc, p.scr, p.vsync, p.lanczos, p.trees, p.tab, p.hints] {
+        for v in [p.mc, p.scr, p.vsync, p.lanczos, p.trees, p.tab, p.hints, p.tooltips] {
             m.val(v);
         }
         for d in [p.fps, p.fullscreen] {
@@ -250,8 +254,9 @@ fn build() -> RF<Option<Parts>> {
     let tab = panel("Tab to enrage wave", LEFT_X, y + 3.0 * LINE)?;
     let fullscreen = dropdown("Fullscreen Type", RIGHT_X, y + 3.0 * LINE, &FULLSCREENS.map(|f| f.1.to_string()))?;
     let hints = panel("Skip loading hints", LEFT_X, y + 4.0 * LINE)?;
+    let tooltips = panel("Scale tooltip size", RIGHT_X, y + 4.0 * LINE)?;
 
-    for item in [title, vsync, fps.panel, lanczos, trees, tab, fullscreen.panel, hints] {
+    for item in [title, vsync, fps.panel, lanczos, trees, tab, fullscreen.panel, hints, tooltips] {
         call(items, "push", &[item])?;
         call(cnt, "addChild", &[item])?;
     }
@@ -263,6 +268,7 @@ fn build() -> RF<Option<Parts>> {
     on(get(trees, "plate")?, "click", false, "trees clicked", trees_clicked)?;
     on(get(tab, "plate")?, "click", false, "tab clicked", tab_clicked)?;
     on(get(hints, "plate")?, "click", false, "hints clicked", hints_clicked)?;
+    on(get(tooltips, "plate")?, "click", false, "tooltips clicked", tooltips_clicked)?;
     // a press anywhere else closes the list (on the stage itself there is
     // no capture phase)
     let stage = Val::obj(display::player().stage);
@@ -270,7 +276,7 @@ fn build() -> RF<Option<Parts>> {
     on(stage, "mouseDown", false, "pressed", pressed)?;
     on(stage, "keyDown", false, "key down", key_down)?;
     on(stage, "keyUp", false, "key up", key_up)?;
-    Ok(Some(Parts { mc, scr, vsync, fps, lanczos, trees, tab, hints, fullscreen }))
+    Ok(Some(Parts { mc, scr, vsync, fps, lanczos, trees, tab, hints, tooltips, fullscreen }))
 }
 
 /// Show the current settings.
@@ -281,6 +287,7 @@ fn show(p: &Parts) -> RF<()> {
     call(get(p.trees, "btn")?, "gotoAndStop", &frame(settings::sharp_trees()))?;
     call(get(p.tab, "btn")?, "gotoAndStop", &frame(settings::tab_enrage()))?;
     call(get(p.hints, "btn")?, "gotoAndStop", &frame(settings::skip_hints()))?;
+    call(get(p.tooltips, "btn")?, "gotoAndStop", &frame(settings::scale_tooltips()))?;
     show_choice(&p.fps, settings::FPS_CHOICES.iter().position(|&f| f == settings::max_fps()))?;
     show_choice(&p.fullscreen, FULLSCREENS.iter().position(|f| f.0 == settings::exclusive_fullscreen()))
 }
@@ -356,6 +363,16 @@ fn tab_clicked(_: Val, _: &[Val]) -> R {
 fn hints_clicked(_: Val, _: &[Val]) -> R {
     if let Some(p) = state().parts {
         settings::set_skip_hints(!settings::skip_hints());
+        show(&p)?;
+    }
+    Ok(Val::UNDEF)
+}
+
+fn tooltips_clicked(_: Val, _: &[Val]) -> R {
+    if let Some(p) = state().parts {
+        settings::set_scale_tooltips(!settings::scale_tooltips());
+        // (this option's own tooltip is drawn before the next frame)
+        sync_projector_zoom();
         show(&p)?;
     }
     Ok(Val::UNDEF)
@@ -569,6 +586,33 @@ fn not_enough_mana(several: bool) -> RF<()> {
     Ok(())
 }
 
+// ------------------------------------------------------------------ panel size
+
+/// Before each game frame: tell the game how large the window is.
+///
+/// The original's stage has the window's size, and Main.onResize keeps the
+/// scale in GV.projectorZoom. The game draws its info and floater panels for
+/// it, at the output's own pixels, and lets them grow half as fast as the
+/// rest. Here the stage stays 1088x612, so onResize only ever finds 1.
+/// That is left so for panels that grow like the rest (the "Scale tooltip
+/// size" option).
+pub fn sync_projector_zoom() {
+    // (GV once the game has made its Main: not before the game would)
+    let s = state();
+    if (s.parts.is_none() && !s.failed) || s.zoom_failed {
+        return;
+    }
+    let zoom = if settings::scale_tooltips() { 1.0 } else { crate::render::output_scale() };
+    let sync = || -> RF<()> {
+        let gv = class(GAME, "GV")?;
+        if num(gv, "projectorZoom")? != zoom {
+            set(gv, "projectorZoom", Val::num(zoom))?;
+        }
+        Ok(())
+    };
+    s.zoom_failed = !check(sync());
+}
+
 // ------------------------------------------------------------------ every frame
 
 /// After each game frame: add the section once the Options screen exists,
@@ -644,7 +688,9 @@ fn update(p: &Parts, shown: bool) -> RF<()> {
     } else if lit(p.tab)? {
         show_info(p, "Press tab to enrage a wave. The amount enraged is based on the gem bomb counter.")?;
     } else if lit(p.hints)? {
-        show_info(p, "Loads levels as fast as possible instead of waiting the obligatory 2 second timer for viewing a loading hint.\nStill waits for important loading hints and puzzles.")?;
+        show_info(p, "Loads levels as fast as possible instead of waiting the obligatory 2 second timer for viewing a loading hint.\n\nStill waits for important loading hints and puzzles.")?;
+    } else if lit(p.tooltips)? {
+        show_info(p, "Scales the size of tooltips to grow with higher resolution.\n\nTurning this off follows the original game's logic of making the tooltips smaller as the game's resolution increases.")?;
     } else if lit(p.fullscreen.panel)? {
         show_info(p, "Change the default fullscreen type when turning on fullscreen.")?;
     }

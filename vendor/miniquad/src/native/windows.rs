@@ -354,6 +354,13 @@ impl WindowsDisplay {
         };
     }
 
+    /// gccs-recomp patch
+    fn set_maximized(&mut self, maximized: bool) {
+        if !self.fullscreen {
+            unsafe { ShowWindow(self.wnd, if maximized { SW_SHOWMAXIMIZED } else { SW_RESTORE }) };
+        }
+    }
+
     fn set_exclusive(&mut self, exclusive: bool) {
         self.exclusive = exclusive;
         if self.fullscreen {
@@ -1183,6 +1190,7 @@ impl WindowsDisplay {
     unsafe fn update_dimensions(&mut self, hwnd: HWND) -> bool {
         let mut d = crate::native_display().lock().unwrap();
         let mut rect: RECT = std::mem::zeroed();
+        d.maximized = !self.fullscreen && IsZoomed(hwnd) != 0;
 
         // Get the outer rectangle of the window in screen coordinates
         if GetWindowRect(hwnd, &mut rect as *mut _ as _) != 0 {
@@ -1268,6 +1276,7 @@ impl WindowsDisplay {
             SetWindowPosition { new_x, new_y } => self.set_window_position(new_x, new_y),
             SetFullscreen(fullscreen) => self.set_fullscreen(fullscreen),
             SetFullscreenExclusive(exclusive) => self.set_exclusive(exclusive),
+            SetMaximized(maximized) => self.set_maximized(maximized),
             ShowKeyboard(show) => {
                 // On Windows, ShowKeyboard controls IME state
                 if show {

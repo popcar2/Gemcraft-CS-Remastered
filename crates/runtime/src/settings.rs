@@ -14,6 +14,7 @@ static LANCZOS: AtomicBool = AtomicBool::new(true);
 static SHARP_TREES: AtomicBool = AtomicBool::new(false);
 static TAB_ENRAGE: AtomicBool = AtomicBool::new(true);
 static SKIP_HINTS: AtomicBool = AtomicBool::new(true);
+static SCALE_TOOLTIPS: AtomicBool = AtomicBool::new(true);
 static EXCLUSIVE: AtomicBool = AtomicBool::new(false);
 /// Bumped whenever a setting that changes pictures changes, so cached
 /// drawings are made again.
@@ -54,6 +55,12 @@ pub fn skip_hints() -> bool {
     SKIP_HINTS.load(Relaxed)
 }
 
+/// The game's tooltips grow with the window as everything else does. Off:
+/// half as fast, as in the original (see remaster::sync_projector_zoom).
+pub fn scale_tooltips() -> bool {
+    SCALE_TOOLTIPS.load(Relaxed)
+}
+
 /// Fullscreen has the screen to itself. Off (the default): it is a window
 /// without borders over the whole screen.
 pub fn exclusive_fullscreen() -> bool {
@@ -86,6 +93,11 @@ pub fn set_tab_enrage(on: bool) {
 
 pub fn set_skip_hints(on: bool) {
     SKIP_HINTS.store(on, Relaxed);
+    save();
+}
+
+pub fn set_scale_tooltips(on: bool) {
+    SCALE_TOOLTIPS.store(on, Relaxed);
     save();
 }
 
@@ -128,6 +140,7 @@ pub fn load() {
         SHARP_TREES.store(p.sharp_trees, Relaxed);
         TAB_ENRAGE.store(p.tab_enrage, Relaxed);
         SKIP_HINTS.store(p.skip_hints, Relaxed);
+        SCALE_TOOLTIPS.store(p.scale_tooltips, Relaxed);
         EXCLUSIVE.store(p.exclusive_fullscreen, Relaxed);
     }
     if let Some(v) = std::env::var_os("GCCS_LANCZOS") {
@@ -147,13 +160,14 @@ fn save() {
         let _ = std::fs::create_dir_all(d);
     }
     let text = format!(
-        "vsync={}\nmax_fps={}\nlanczos={}\nsharp_trees={}\ntab_enrage={}\nskip_hints={}\nexclusive_fullscreen={}\n",
+        "vsync={}\nmax_fps={}\nlanczos={}\nsharp_trees={}\ntab_enrage={}\nskip_hints={}\nscale_tooltips={}\nexclusive_fullscreen={}\n",
         vsync() as u8,
         max_fps(),
         lanczos() as u8,
         sharp_trees() as u8,
         tab_enrage() as u8,
         skip_hints() as u8,
+        scale_tooltips() as u8,
         exclusive_fullscreen() as u8
     );
     if let Err(e) = crate::files::write_whole(&p, text.as_bytes()) {
@@ -170,12 +184,13 @@ struct Saved {
     sharp_trees: bool,
     tab_enrage: bool,
     skip_hints: bool,
+    scale_tooltips: bool,
     exclusive_fullscreen: bool,
 }
 
 impl Default for Saved {
     fn default() -> Saved {
-        Saved { vsync: true, max_fps: 0, lanczos: true, sharp_trees: false, tab_enrage: true, skip_hints: true, exclusive_fullscreen: false }
+        Saved { vsync: true, max_fps: 0, lanczos: true, sharp_trees: false, tab_enrage: true, skip_hints: true, scale_tooltips: true, exclusive_fullscreen: false }
     }
 }
 
@@ -190,6 +205,7 @@ fn parse(s: &str) -> Saved {
             Some(("sharp_trees", v)) => o.sharp_trees = v != "0",
             Some(("tab_enrage", v)) => o.tab_enrage = v != "0",
             Some(("skip_hints", v)) => o.skip_hints = v != "0",
+            Some(("scale_tooltips", v)) => o.scale_tooltips = v != "0",
             Some(("exclusive_fullscreen", v)) => o.exclusive_fullscreen = v != "0",
             _ => {}
         }
@@ -207,6 +223,7 @@ mod tests {
         assert_eq!(parse("vsync=1\nmax_fps=7\nlanczos=0\n"), Saved { lanczos: false, ..Saved::default() });
         assert_eq!(parse("sharp_trees=1\n"), Saved { sharp_trees: true, ..Saved::default() });
         assert_eq!(parse("skip_hints=0\n"), Saved { skip_hints: false, ..Saved::default() });
+        assert_eq!(parse("scale_tooltips=0\n"), Saved { scale_tooltips: false, ..Saved::default() });
         assert_eq!(parse("exclusive_fullscreen=1\n"), Saved { exclusive_fullscreen: true, ..Saved::default() });
         assert_eq!(parse("junk"), Saved::default());
     }

@@ -1672,6 +1672,17 @@ pub fn scale_mode() -> ScaleMode {
     OUTPUT.lock().unwrap().mode
 }
 
+/// How many output pixels a stage unit takes (1 in exact mode, where the
+/// stage is drawn at its own size and then enlarged).
+pub fn output_scale() -> f64 {
+    let o = OUTPUT.lock().unwrap();
+    if o.mode == ScaleMode::Exact {
+        1.0
+    } else {
+        o.scale
+    }
+}
+
 /// Resolution multiplier S for BitmapData copies the game draws vectors
 /// into: the output scale (or the largest it can reach), at most 4; 1 (no copies) in exact mode or when
 /// GCCS_BACKING_SCALE=1. GCCS_BACKING_SCALE=k forces k.

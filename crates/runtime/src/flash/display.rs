@@ -1201,6 +1201,16 @@ fn undef(_: ()) -> R {
     Ok(Val::UNDEF)
 }
 
+/// How far a text field's x and y are from its matrix: they are where its
+/// box starts, which need not be at the field's own origin (a field drawn in
+/// the Flash editor starts 2 px up and left of it). (0, 0) for the rest.
+fn text_origin(d: &Disp) -> (f64, f64) {
+    match &d.kind {
+        DKind::Text(t) => (d.sx * t.x0, d.sy * t.y0),
+        _ => (0.0, 0.0),
+    }
+}
+
 fn install_display_object(c: &mut Classes) {
     let d = define_class("flash.display", "DisplayObject", c.event_dispatcher);
     c.display_object = d;
@@ -1214,17 +1224,17 @@ fn install_display_object(c: &mut Classes) {
             Ok(Val::UNDEF)
         });
     }
-    accessor(d, "x", |t, _| Ok(Val::num(dsp(t)?.matrix.tx)), |t, a| {
+    accessor(d, "x", |t, _| dsp(t).map(|d| Val::num(d.matrix.tx + text_origin(d).0)), |t, a| {
         let d = dsp(t)?;
         let v = num_arg(a)?;
-        d.matrix.tx = twips(v);
+        d.matrix.tx = twips(v - text_origin(d).0);
         d.script_transform = true;
         Ok(Val::UNDEF)
     });
-    accessor(d, "y", |t, _| Ok(Val::num(dsp(t)?.matrix.ty)), |t, a| {
+    accessor(d, "y", |t, _| dsp(t).map(|d| Val::num(d.matrix.ty + text_origin(d).1)), |t, a| {
         let d = dsp(t)?;
         let v = num_arg(a)?;
-        d.matrix.ty = twips(v);
+        d.matrix.ty = twips(v - text_origin(d).1);
         d.script_transform = true;
         Ok(Val::UNDEF)
     });

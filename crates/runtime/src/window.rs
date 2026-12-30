@@ -17,9 +17,19 @@ use crate::settings;
 /// The window's WM_CLASS on X11.
 pub const WM_CLASS: &str = "Gemcraft-CS-Remastered";
 
+/// The size of the window the first time, and of "Set default game window
+/// size" in the game's options.
+pub const DEFAULT_SIZE: (i32, i32) = (1632, 918);
+
+/// How long a new size has to last to be the window's own (seconds): the
+/// size of a maximized window may come before the news that it is maximized.
+const SETTLED: f64 = 0.5;
+
 pub struct WindowOptions {
     pub width: i32,
     pub height: i32,
+    /// start maximized (`width` x `height` is the size when it is not)
+    pub maximized: bool,
     pub fullscreen: bool,
     pub scale_mode: render::ScaleMode,
 }
@@ -581,6 +591,11 @@ struct App {
     sys_cursors: SysCursors,
     /// the window's size when not fullscreen, in pixels (as it is opened with)
     windowed: (i32, i32),
+    /// when the window took its present size, while that is not yet in
+    /// `windowed` or known to be the size of a maximized window
+    resized_at: Option<f64>,
+    /// maximized, or it was when it became fullscreen
+    maximized: bool,
     /// the pointer, in window pixels
     pointer: Option<(f32, f32)>,
     /// what the game wants shown as the cursor
@@ -702,6 +717,8 @@ impl App {
         let app = App {
             shared,
             windowed: (if o.fullscreen { 0 } else { o.width }, if o.fullscreen { 0 } else { o.height }),
+            resized_at: None,
+            maximized: o.maximized,
             cursor,
             sys_cursors: SysCursors { native: None, made: Vec::new(), current: None, shown: None, wait: false },
             pointer: None,
@@ -735,6 +752,9 @@ impl App {
             drawn: 0,
         };
         window::set_fullscreen_exclusive(app.exclusive);
+        if o.maximized && !o.fullscreen {
+            window::set_maximized(true);
+        }
         app.shared.send(Msg::Size(app.size.0, app.size.1));
         app
     }
@@ -800,12 +820,19 @@ impl App {
             self.cursor.ready = true;
         }
         if fullscreen != self.fullscreen {
+            self.settle_size(true);
             self.fullscreen = fullscreen;
             window::set_fullscreen(fullscreen);
         }
         if let Some((w, h)) = resize.filter(|_| !self.fullscreen) {
             let px = |v: f64| (v.clamp(64.0, 16384.0) * window::dpi_scale() as f64).round() as u32;
-            window::set_window_size(px(w), px(h));
+            let l = crate::swfdata::lib();
+            // the game's own size stands for the default one
+            let (w, h) = if (w, h) == (l.stage_w, l.stage_h) { (DEFAULT_SIZE.0 as u32, DEFAULT_SIZE.1 as u32) } else { (px(w), px(h)) };
+            if self.maximized {
+                window::set_maximized(false);
+            }
+            window::set_window_size(w, h);
         }
         self.want_pointer = pointer;
         if pointer == Pointer::Drawn && self.sys_cursors.current.is_some() {
@@ -956,15 +983,32 @@ impl App {
         }
     }
 
+    /// Take note of the window's own size and of whether it is maximized.
+    /// `now_on`: do not wait for the size to settle.
+    fn settle_size(&mut self, now_on: bool) {
+        // (a minimized window has no size on Windows)
+        if self.fullscreen || self.size.0 <= 1 {
+            return;
+        }
+        self.maximized = window::is_maximized();
+        if self.resized_at.is_some_and(|t| now_on || now() - t >= SETTLED) {
+            self.resized_at = None;
+            if !self.maximized {
+                self.windowed = self.size;
+            }
+        }
+    }
+
     /// Remember the window's size for next time.
     fn save_size(&mut self) {
+        self.settle_size(true);
         let (w, h) = self.windowed;
         if w >= 64 && h >= 64 {
             let p = size_file();
             if let Some(d) = p.parent() {
                 let _ = std::fs::create_dir_all(d);
             }
-            let _ = std::fs::write(p, format!("{w}x{h}\n"));
+            let _ = std::fs::write(p, format!("{w}x{h} {}\n", self.maximized as u8));
         }
     }
 
@@ -994,6 +1038,7 @@ impl EventHandler for App {
             self.exclusive = exclusive;
             window::set_fullscreen_exclusive(exclusive);
         }
+        self.settle_size(false);
         self.limiter.wait(settings::max_fps(), vsync);
         self.began = now();
         // timing for the game's interpolated drawings
@@ -1033,7 +1078,7 @@ impl EventHandler for App {
     fn resize_event(&mut self, w: f32, h: f32) {
         self.size = (w as i32, h as i32);
         if !self.fullscreen {
-            self.windowed = self.size;
+            self.resized_at = Some(now());
         }
         self.send(Msg::Size(self.size.0, self.size.1));
     }
@@ -1316,12 +1361,39 @@ fn size_file() -> std::path::PathBuf {
     settings::file("window")
 }
 
-/// The window size of the last run, if it was saved.
-pub fn saved_size() -> Option<(i32, i32)> {
-    let s = std::fs::read_to_string(size_file()).ok()?;
-    let (w, h) = s.trim().split_once('x')?;
-    let (w, h) = (w.parse::<i32>().ok()?, h.parse::<i32>().ok()?);
-    (64..=16384).contains(&w).then_some(())?;
-    (64..=16384).contains(&h).then_some((w, h))
+/// The window's size when not maximized, and whether it was maximized, at
+/// the end of the last run, if that was saved.
+pub fn saved_window(screen: Option<(u32, u32)>) -> Option<((i32, i32), bool)> {
+    parse_window(&std::fs::read_to_string(size_file()).ok()?, screen)
 }
 
+/// "1632x918 0": the size, and 1 if the window was maximized. Older versions
+/// wrote only the size, a maximized window's too: one as wide as the screen
+/// is taken for that.
+fn parse_window(s: &str, screen: Option<(u32, u32)>) -> Option<((i32, i32), bool)> {
+    let mut parts = s.split_whitespace();
+    let (w, h) = parts.next()?.split_once('x')?;
+    let size = (w.parse::<i32>().ok()?, h.parse::<i32>().ok()?);
+    if !(64..=16384).contains(&size.0) || !(64..=16384).contains(&size.1) {
+        return None;
+    }
+    match parts.next() {
+        Some(m) => Some((size, m == "1")),
+        None if screen.is_some_and(|(sw, _)| size.0 as u32 >= sw) => Some((DEFAULT_SIZE, true)),
+        None => Some((size, false)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reads_saved_windows() {
+    let screen = Some((2560, 1440));
+    assert_eq!(parse_window("800x600 1\n", screen), Some(((800, 600), true)));
+    assert_eq!(parse_window("2560x1400 0\n", screen), Some(((2560, 1400), false)));
+    // from older versions
+    assert_eq!(parse_window("1632x918\n", screen), Some(((1632, 918), false)));
+    assert_eq!(parse_window("2560x1377\n", screen), Some((DEFAULT_SIZE, true)));
+    assert_eq!(parse_window("2560x1377\n", None), Some(((2560, 1377), false)));
+    assert_eq!(parse_window("10x10 0", screen), None);
+    assert_eq!(parse_window("", screen), None);
+}

@@ -162,11 +162,18 @@ impl X11Display {
             10 => {
                 event_handler.window_minimized_event();
             }
+            // the window's state changed (PropertyNotify)
+            28 => {
+                let maximized = self.is_maximized(self.window);
+                crate::native_display().try_lock().unwrap().maximized = maximized;
+            }
             22 => {
+                let maximized = self.is_maximized(self.window);
                 let mut d = crate::native_display().try_lock().unwrap();
                 let left = event.xconfigure.x;
                 let top = event.xconfigure.y;
                 d.screen_position = (left as _, top as _);
+                d.maximized = maximized;
                 if event.xconfigure.width != d.screen_width
                     || event.xconfigure.height != d.screen_height
                 {
@@ -317,18 +324,27 @@ impl X11Display {
         self.update_bypass_compositor(window);
 
         let atom = |name: &[u8]| name.as_ptr() as *const _;
-        let wm_state =
-            (self.libx11.XInternAtom)(self.display, atom(b"_NET_WM_STATE\x00"), false as _);
         let wm_fullscreen = (self.libx11.XInternAtom)(
             self.display,
             atom(b"_NET_WM_STATE_FULLSCREEN\x00"),
             false as _,
         );
 
+        self.send_wm_state(window, fullscreen, [wm_fullscreen, 0]);
+    }
+
+    /// Ask the window manager to add states to the window or remove them.
+    unsafe fn send_wm_state(&mut self, window: Window, add: bool, states: [Atom; 2]) {
+        let wm_state = (self.libx11.XInternAtom)(
+            self.display,
+            b"_NET_WM_STATE\x00".as_ptr() as *const _,
+            false as _,
+        );
         let mut data = [0isize; 5];
         // add the state or remove it
-        data[0] = fullscreen as isize;
-        data[1] = wm_fullscreen as isize;
+        data[0] = add as isize;
+        data[1] = states[0] as isize;
+        data[2] = states[1] as isize;
         // the request comes from a normal application
         data[3] = 1;
 
@@ -352,6 +368,58 @@ impl X11Display {
             &mut ev as *mut XClientMessageEvent as *mut _,
         );
         (self.libx11.XFlush)(self.display);
+    }
+
+    /// gccs-recomp patch: a window is maximized when it is both ways.
+    unsafe fn maximized_states(&mut self) -> [Atom; 2] {
+        [
+            &b"_NET_WM_STATE_MAXIMIZED_VERT\x00"[..],
+            &b"_NET_WM_STATE_MAXIMIZED_HORZ\x00"[..],
+        ]
+        .map(|name| {
+            (self.libx11.XInternAtom)(self.display, name.as_ptr() as *const _, false as _)
+        })
+    }
+
+    /// gccs-recomp patch
+    unsafe fn set_maximized(&mut self, window: Window, maximized: bool) {
+        let states = self.maximized_states();
+        self.send_wm_state(window, maximized, states);
+    }
+
+    /// gccs-recomp patch: what the window manager says about the window.
+    unsafe fn is_maximized(&mut self, window: Window) -> bool {
+        let wanted = self.maximized_states();
+        let wm_state = (self.libx11.XInternAtom)(
+            self.display,
+            b"_NET_WM_STATE\x00".as_ptr() as *const _,
+            false as _,
+        );
+        let (mut kind, mut format, mut n, mut after) = (0 as Atom, 0, 0, 0);
+        let mut list = std::ptr::null_mut::<libc::c_uchar>();
+        let status = (self.libx11.XGetWindowProperty)(
+            self.display,
+            window,
+            wm_state,
+            0,
+            64,
+            false as _,
+            4, // XA_ATOM
+            &mut kind,
+            &mut format,
+            &mut n,
+            &mut after,
+            &mut list,
+        );
+        if status != 0 || list.is_null() {
+            return false;
+        }
+        // (a format of 32 comes as an array of longs)
+        let n = if format == 32 { n as usize } else { 0 };
+        let states = std::slice::from_raw_parts(list as *const libc::c_ulong, n);
+        let both = wanted.iter().all(|w| states.contains(&(*w as libc::c_ulong)));
+        (self.libx11.XFree)(list as *mut _);
+        both
     }
 
     unsafe fn set_window_size(&mut self, window: Window, new_width: i32, new_height: i32) {
@@ -452,6 +520,7 @@ impl X11Display {
                     self.exclusive = exclusive;
                     self.update_bypass_compositor(self.window);
                 }
+                SetMaximized(maximized) => self.set_maximized(self.window, maximized),
                 ShowKeyboard(..) => {
                     eprintln!("Not implemented for X11")
                 }

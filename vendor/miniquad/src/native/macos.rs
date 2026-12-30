@@ -254,6 +254,7 @@ impl MacosDisplay {
             } => self.set_window_size(new_width as _, new_height as _),
             SetFullscreen(fullscreen) => self.set_fullscreen(fullscreen),
             SetFullscreenExclusive(..) => {}
+            SetMaximized(..) => {}
             SetWindowPosition { .. } => {
                 eprintln!("Not implemented for macos");
             }

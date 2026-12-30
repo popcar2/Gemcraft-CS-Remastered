@@ -500,8 +500,12 @@ impl TextData {
 
     pub fn text_height(&mut self) -> f64 {
         self.layout();
-        let n = self.lines.len();
-        self.lines
+        // an empty line after a last line break is not counted, unless the
+        // field is typed into
+        let end = self.text.len();
+        let trailing = !self.input && self.text.last() == Some(&('\r' as u16)) && self.lines.last().is_some_and(|l| l.start == end && l.end == end);
+        let n = self.lines.len() - trailing as usize;
+        self.lines[..n]
             .iter()
             .enumerate()
             .map(|(i, l)| l.ascent + l.descent + if i + 1 < n { l.leading } else { 0.0 })

@@ -105,6 +105,7 @@ mod conv;
 mod errors;
 mod fast;
 mod files;
+mod fingerprint;
 mod flash;
 mod gc;
 mod gpu;
@@ -357,6 +358,7 @@ pub fn frame() -> bool {
     flash::bitmapdata::next_frame();
     render::work::next_frame();
     flash::input::process();
+    remaster::sync_projector_zoom();
     flash::display::run_frame();
     fast::frame_end();
     fast::flush_anim();
@@ -789,9 +791,10 @@ fn main() {
             }
         }
         // the game boots and runs on a thread of its own, in the window
-        let (width, height) = opts.window.or_else(window::saved_size).unwrap_or((1632, 918));
         let screen = screen::largest();
-        let code = window::run(window::WindowOptions { width, height, fullscreen: opts.fullscreen, scale_mode: opts.scale_mode }, Box::new(move || start(screen)));
+        let saved = || window::saved_window(screen).unwrap_or((window::DEFAULT_SIZE, false));
+        let ((width, height), maximized) = opts.window.map_or_else(saved, |size| (size, false));
+        let code = window::run(window::WindowOptions { width, height, maximized, fullscreen: opts.fullscreen, scale_mode: opts.scale_mode }, Box::new(move || start(screen)));
         std::process::exit(code);
     }
     if let Err(e) = start(None) {

@@ -5,7 +5,9 @@
 //! the same boxing of results), but reads the fields straight from the
 //! object. Before it changes anything it checks that the object and its
 //! arrays are what it expects; when they are not, the translated method
-//! runs instead, so unusual cases behave as they always did.
+//! runs instead, so unusual cases behave as they always did. In a changed
+//! game (a mod) the ones whose methods were changed are not used at all
+//! (see `copies` and fingerprint.rs).
 //!
 //! GCCS_NO_FAST=1: use the translated methods only.
 //! GCCS_FAST_VERIFY=1: run both versions on every call (the translated one
@@ -62,12 +64,14 @@ entries! {
     20, "com.giab.games.gccs.steam.ingame:IngameDestroyer/setManaShardDepleted", set_mana_shard_depleted, check_20;
     21, "com.giab.common.utils:StringToolbox/base64DecodeByteArray", base64_decode, check_21;
     22, "com.giab.games.gccs.steam.utils:GroundTextureBuilder/startCreatingGroundTexture", battle_loading, check_22;
+    23, "com.giab.games.gccs.steam.mcDyn:McInfoPanel/private:drawBitmap", info_panel, check_23;
+    24, "com.giab.games.gccs.steam.mcDyn:McFloaterPanel/drawBitmap", floater_panel, check_24;
 }
 
 /// entries not checked call by call
-const UNCHECKED: &[usize] = &[6, 7, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22];
+const UNCHECKED: &[usize] = &[6, 7, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22, 23, 24];
 
-const N: usize = 23;
+const N: usize = 25;
 /// the translated methods
 static mut ORIG: [Option<CompiledFn>; N] = [None; N];
 
@@ -75,6 +79,85 @@ static mut ORIG: [Option<CompiledFn>; N] = [None; N];
 fn orig(k: usize) -> CompiledFn {
     unsafe { ORIG[k].unwrap_unchecked() }
 }
+
+/// Is entry `k` used? (Not when the game's code for it is another.)
+pub(crate) fn used(k: usize) -> bool {
+    unsafe { ORIG[k].is_some() }
+}
+
+/// The game's methods that entry `k` copies, itself included, or relies on:
+/// it is used only when all are the ones it was made from. The entries not
+/// here run the translated method whatever it does, and add to it.
+fn copies(k: usize) -> &'static [&'static [&'static str]] {
+    const FRAME: &str = "com.giab.games.gccs.steam.entity:Monster/doEnterFrame";
+    const LOOP: &str = "com.giab.games.gccs.steam.ingame:IngameCore/private:doEnterFrameGeneral";
+    const MOVE_LEG: &str = "com.giab.games.gccs.steam.entity:Monster/moveLeg";
+    const SELECT_LEG: &str = "com.giab.games.gccs.steam.entity:Monster/selectLegToMove";
+    const G: &str = "com.giab.common.data:ENumber/g";
+    const S: &str = "com.giab.common.data:ENumber/s";
+    // the limb frames may be left to renderMonsters, or made by it
+    const LIMBS: &[&str] = &[
+        "com.giab.games.gccs.steam.entity:Monster/adjustLegFrames",
+        "com.giab.games.gccs.steam.entity:Monster/adjustArmFrames",
+        "com.giab.games.gccs.steam.ingame:IngameRenderer/renderMonsters",
+        "com.giab.common.utils:MathToolbox/convertCoord",
+    ];
+    const PATROL: &[&str] = &[
+        "com.giab.games.gccs.steam.entity:Monster/getNextPatrolSector",
+        "com.giab.games.gccs.steam.ingame:IngameCalculator/getNextSector",
+        "com.giab.games.gccs.steam.entity:Monster/adjustBodyRotationToNextSector",
+        "com.giab.games.gccs.steam.entity:Monster/adjustSpeedCosSin",
+        "com.giab.games.gccs.steam.entity:Monster/setLegsBaseDirection",
+        "com.giab.games.gccs.steam.entity:Monster/adjustHeadArmPositions",
+        "com.giab.common.utils:MathToolbox/convertCoord",
+    ];
+    match k {
+        0 | 1 | 7 => &[LIMBS],
+        2 => &[&[MOVE_LEG]],
+        3 => &[&[SELECT_LEG, MOVE_LEG]],
+        4 => &[&[G]],
+        5 => &[&[S]],
+        6 => &[&[FRAME, LOOP, SELECT_LEG, MOVE_LEG, G, S], LIMBS, PATROL],
+        10 => &[&["com.giab.games.gccs.steam.ingame:IngameRenderer2/renderHealthBars", G]],
+        11 => &[&["com.giab.games.gccs.steam.entity:Tower/tryToFindCreatureTarget", G]],
+        12 => &[&["com.giab.games.gccs.steam.ingame:IngameRenderer2/renderManaBar"]],
+        13 => &[&["com.giab.games.gccs.steam.vfx:VfxSmoke/doEnterFrame"]],
+        14 => &[&["com.giab.games.gccs.steam.vfx:VfxAsh/doEnterFrame"]],
+        15 => &[PATROL],
+        // (the placement loop in it)
+        16 => &[&["com.giab.games.gccs.steam.ingame:IngameInputHandler2/clickOnScene"]],
+        21 => &[&["com.giab.common.utils:StringToolbox/base64DecodeByteArray"]],
+        _ => &[],
+    }
+}
+
+/// The fingerprints of the methods the entries were made from.
+/// (GCCS_FAST_PRINTS=1 prints those of the game that is run.)
+const MADE_FROM: &[(&str, u64)] = &[
+    ("com.giab.common.data:ENumber/g", 0x227d45cf89821f42),
+    ("com.giab.common.data:ENumber/s", 0xb4c4e2a1669178af),
+    ("com.giab.common.utils:MathToolbox/convertCoord", 0x92a9093d84298146),
+    ("com.giab.common.utils:StringToolbox/base64DecodeByteArray", 0x7ebc63aef56ca099),
+    ("com.giab.games.gccs.steam.entity:Monster/adjustArmFrames", 0x79d516d5885b1bd1),
+    ("com.giab.games.gccs.steam.entity:Monster/adjustBodyRotationToNextSector", 0x6607c7f60d1d769d),
+    ("com.giab.games.gccs.steam.entity:Monster/adjustHeadArmPositions", 0xde5d3286ec86caa1),
+    ("com.giab.games.gccs.steam.entity:Monster/adjustLegFrames", 0xb8da6d92d7413387),
+    ("com.giab.games.gccs.steam.entity:Monster/adjustSpeedCosSin", 0x59c4b8059d04ef5b),
+    ("com.giab.games.gccs.steam.entity:Monster/doEnterFrame", 0xbc5749b2c7e8ffa8),
+    ("com.giab.games.gccs.steam.entity:Monster/getNextPatrolSector", 0xefd7788037117f6d),
+    ("com.giab.games.gccs.steam.entity:Monster/moveLeg", 0x8e421183d979046f),
+    ("com.giab.games.gccs.steam.entity:Monster/selectLegToMove", 0x5f4882dde9d7cf95),
+    ("com.giab.games.gccs.steam.entity:Monster/setLegsBaseDirection", 0x5a79131a5800bd1d),
+    ("com.giab.games.gccs.steam.entity:Tower/tryToFindCreatureTarget", 0xa90727ff41e5657a),
+    ("com.giab.games.gccs.steam.ingame:IngameCalculator/getNextSector", 0xc40a39ed3f45df21),
+    ("com.giab.games.gccs.steam.ingame:IngameCore/private:doEnterFrameGeneral", 0xd5be28deff80a373),
+    ("com.giab.games.gccs.steam.ingame:IngameInputHandler2/clickOnScene", 0xfac0d5ef0021d957),
+    ("com.giab.games.gccs.steam.ingame:IngameRenderer/renderMonsters", 0x0889e58f08773599),
+    ("com.giab.games.gccs.steam.ingame:IngameRenderer2/renderHealthBars", 0x567e5b1efa3bbb98),
+    ("com.giab.games.gccs.steam.ingame:IngameRenderer2/renderManaBar", 0xfe1db9e334cef17b),
+    ("com.giab.games.gccs.steam.vfx:VfxAsh/doEnterFrame", 0x3745a482b7ae4660),
+    ("com.giab.games.gccs.steam.vfx:VfxSmoke/doEnterFrame", 0x56069e8b12b8f900),
+];
 
 /// The replacements for methods of `abc`, by method index; `code` holds the
 /// translated methods.
@@ -84,16 +167,25 @@ pub fn overrides(abc: &AbcFile, code: &[Option<CompiledFn>]) -> Vec<Option<Compi
         return out;
     }
     let verify = crate::log::env_flag!("GCCS_FAST_VERIFY");
+    let prints = crate::fingerprint::Fingerprints::new(abc);
+    let changed: Vec<&str> = MADE_FROM.iter().filter(|(name, made_from)| prints.find(name).and_then(|m| prints.of(m)) != Some(*made_from)).map(|(name, _)| *name).collect();
+    if crate::log::env_flag!("GCCS_FAST_PRINTS") {
+        let mut names: Vec<&str> = (0..N).flat_map(copies).flat_map(|l| l.iter().copied()).collect();
+        names.sort_unstable();
+        names.dedup();
+        for name in names {
+            eprintln!("    (\"{name}\", {:#018x}),", prints.find(name).and_then(|m| prints.of(m)).unwrap_or(0));
+        }
+    }
+    for name in &changed {
+        eprintln!("[fast] this game's {name} is not the one known: it runs as translated");
+    }
     for (k, e) in ENTRIES.iter().enumerate() {
-        let found: Vec<usize> = abc
-            .methods
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| abc.constant_pool.strings.get((m.name.0 as usize).wrapping_sub(1)).is_some_and(|s| &s[..] == e.name.as_bytes()))
-            .map(|(i, _)| i)
-            .collect();
+        if copies(k).iter().any(|l| l.iter().any(|name| changed.contains(name))) {
+            continue;
+        }
         // exactly one method of that name, with code
-        let [mi] = found[..] else { continue };
+        let Some(mi) = prints.find(e.name) else { continue };
         let Some(f) = code.get(mi).copied().flatten() else { continue };
         unsafe { ORIG[k] = Some(f) };
         out[mi] = Some(if verify && !UNCHECKED.contains(&k) { e.check } else { e.fast });
@@ -728,6 +820,26 @@ unsafe extern "C" fn battle_loading(env: u64, this: u64, argc: u64, argv: *const
         crate::remaster::battle_loading();
     }
     r
+}
+
+// ------------------------------------------------------------------ panels
+
+/// McInfoPanel.drawBitmap() and McFloaterPanel.drawBitmap(): as they are.
+/// The bitmap they make is shown pixel for pixel, unless the player wants
+/// the panels to grow with the window (then it is enlarged, and needs its
+/// high-resolution copy).
+unsafe fn draw_panel(n: usize, env: u64, this: u64, argc: u64, argv: *const u64) -> u64 {
+    if crate::settings::scale_tooltips() {
+        orig(n)(env, this, argc, argv)
+    } else {
+        crate::flash::bitmapdata::at_output_size(|| orig(n)(env, this, argc, argv))
+    }
+}
+unsafe extern "C" fn info_panel(env: u64, this: u64, argc: u64, argv: *const u64) -> u64 {
+    draw_panel(23, env, this, argc, argv)
+}
+unsafe extern "C" fn floater_panel(env: u64, this: u64, argc: u64, argv: *const u64) -> u64 {
+    draw_panel(24, env, this, argc, argv)
 }
 
 // ------------------------------------------------------------------ text
@@ -4505,7 +4617,7 @@ mod par;
 
 #[cfg(test)]
 mod tests {
-    use super::base64_bytes;
+    use super::*;
 
     #[test]
     fn base64_as_the_game_reads_it() {
@@ -4515,5 +4627,18 @@ mod tests {
         assert_eq!(of("+/+/"), [0xFB, 0xFF, 0xBF]);
         // cut short: the rest comes from the group before
         assert_eq!(of("TWFuTQ"), of("TWFuTQFu"));
+    }
+
+    /// Every method an entry copies has a fingerprint, and each entry that
+    /// has a list names itself in it.
+    #[test]
+    fn copies_are_known() {
+        for (k, e) in ENTRIES.iter().enumerate() {
+            let list: Vec<&str> = copies(k).iter().flat_map(|l| l.iter().copied()).collect();
+            assert!(list.is_empty() || list.contains(&e.name), "{}", e.name);
+            for name in list {
+                assert!(MADE_FROM.iter().any(|(n, _)| *n == name), "{name}");
+            }
+        }
     }
 }

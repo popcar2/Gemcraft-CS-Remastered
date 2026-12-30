@@ -1,4 +1,4 @@
-//! The size of the largest screen, in physical pixels.
+//! The size of the largest screen, in physical pixels, and of the memory.
 //!
 //! High-resolution bitmap copies are made once, when the game draws into a
 //! bitmap, and cannot be redrawn later. Making them for the window's size
@@ -10,8 +10,20 @@ pub fn largest() -> Option<(u32, u32)> {
     imp::largest()
 }
 
+/// The computer's memory in MiB, if it can be found.
+pub fn memory_mb() -> Option<usize> {
+    imp::memory_mb()
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
+    /// "MemTotal:       15520768 kB"
+    pub fn memory_mb() -> Option<usize> {
+        let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let kb = s.lines().find_map(|l| l.strip_prefix("MemTotal:"))?.split_whitespace().next()?;
+        Some(kb.parse::<usize>().ok()? / 1024)
+    }
+
     /// The preferred (first) mode of every connected DRM connector. This
     /// works the same under X11 and Wayland, before any window exists.
     pub fn largest() -> Option<(u32, u32)> {
@@ -60,6 +72,25 @@ mod imp {
     extern "system" {
         fn GetDeviceCaps(hdc: *mut c_void, index: i32) -> i32;
     }
+    /// MEMORYSTATUSEX
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryStatus {
+        length: u32,
+        load: u32,
+        total: u64,
+        others: [u64; 6],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+    }
+
+    pub fn memory_mb() -> Option<usize> {
+        let mut s = MemoryStatus { length: std::mem::size_of::<MemoryStatus>() as u32, ..Default::default() };
+        (unsafe { GlobalMemoryStatusEx(&mut s) } != 0).then_some((s.total >> 20) as usize)
+    }
+
     const DESKTOPVERTRES: i32 = 117;
     const DESKTOPHORZRES: i32 = 118;
 
@@ -81,6 +112,9 @@ mod imp {
 #[cfg(not(any(target_os = "linux", windows)))]
 mod imp {
     pub fn largest() -> Option<(u32, u32)> {
+        None
+    }
+    pub fn memory_mb() -> Option<usize> {
         None
     }
 }
