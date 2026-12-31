@@ -4,9 +4,10 @@
 //! The game calls `init` once, `setAchievement` for each unlock, and again
 //! for every achievement in a save when it loads one, so unlocks made while
 //! Steam was closed reach Steam the next time the save is loaded with Steam
-//! running. Like the original extension, `setAchievement` also stores the
-//! stats. An unlock the client cannot take yet (its stats for the game have
-//! not arrived) is retried every frame.
+//! running. All of it goes to a process of its own (see `steamhelper`):
+//! nothing Steam does can stop or delay the game. `init` is true once that
+//! process runs, before it is known whether Steam does; the game only uses
+//! it to decide whether to call `setAchievement`.
 //!
 //! Headless runs are tests and never connect, unless GCCS_STEAM=1;
 //! GCCS_STEAM=0 keeps window runs off Steam too.
@@ -15,20 +16,18 @@
 //! unlocks one achievement (a development check of the unlock path).
 
 use super::*;
-use crate::steamclient::Steam;
+use crate::steamhelper::Helper;
 use std::path::PathBuf;
 
 struct State {
-    steam: Option<Steam>,
-    /// unlocks waiting for the client
-    pending: Vec<String>,
-    /// when to try them again (the client may refuse one for good, and
-    /// each try is a call into it)
-    retry_at: Option<std::time::Instant>,
-    checked: bool,
+    helper: Option<Helper>,
+    /// frames until the next look at whether the helper still runs
+    look_in: u32,
+    /// the unlocks handed over, for `isAchievement`
+    unlocked: Vec<String>,
 }
 
-static mut STATE: State = State { steam: None, pending: Vec::new(), retry_at: None, checked: false };
+static mut STATE: State = State { helper: None, look_in: 0, unlocked: Vec::new() };
 static mut ENABLED: bool = true;
 static mut GAME_DIR: Option<PathBuf> = None;
 
@@ -56,76 +55,51 @@ fn app_id() -> Option<u32> {
 
 fn init() -> bool {
     let s = state();
-    if s.steam.is_some() {
+    if s.helper.is_some() {
         return true;
     }
-    if !unsafe { ENABLED } {
+    if !unsafe { ENABLED } || crate::log::env_flag!("GCCS_NO_STEAM") {
         return false;
     }
     let Some(id) = app_id() else {
         eprintln!("[steam] no steam_appid.txt beside the game: achievements are off");
         return false;
     };
-    match Steam::connect(id) {
-        Ok(st) => {
-            eprintln!("[steam] connected (app {id})");
-            s.steam = Some(st);
+    match Helper::start(id) {
+        Ok(h) => {
+            s.helper = Some(h);
             true
         }
         Err(e) => {
-            eprintln!("[steam] not connected: {e}; the game runs without achievements");
+            eprintln!("[steam] could not start the Steam helper: {e}; the game runs without achievements");
             false
         }
     }
 }
 
-/// Once a frame: read the client's messages, send waiting unlocks.
+/// Once a frame: notice when the helper has ended.
 pub fn tick() {
     let s = state();
-    let Some(st) = s.steam.as_mut() else { return };
-    st.pump();
-    if !st.stats_ready() {
+    let Some(h) = s.helper.as_mut() else { return };
+    if s.look_in > 0 {
+        s.look_in -= 1;
         return;
     }
-    if !s.checked {
-        s.checked = true;
-        if let Ok(ids) = std::env::var("GCCS_STEAM_CHECK") {
-            for id in ids.split(',').map(str::trim).filter(|i| !i.is_empty()) {
-                eprintln!("[steam] {id}: {:?}", st.achievement(id));
-            }
-        }
-        if let Ok(id) = std::env::var("GCCS_STEAM_UNLOCK") {
-            let ok = st.set_achievement(id.trim());
-            eprintln!("[steam] unlock {id}: {}", if ok { "accepted" } else { "refused" });
-        }
+    s.look_in = 60;
+    if h.ended() {
+        s.helper = None;
     }
-    if s.pending.is_empty() || s.retry_at.is_some_and(|t| std::time::Instant::now() < t) {
-        return;
-    }
-    s.pending.retain(|id| {
-        let sent = st.set_achievement(id);
-        if sent {
-            eprintln!("[steam] achievement sent: {id}");
-        }
-        !sent
-    });
-    s.retry_at = (!s.pending.is_empty()).then(|| std::time::Instant::now() + std::time::Duration::from_secs(10));
 }
 
 fn set_achievement(id: String) -> bool {
     let s = state();
-    let Some(st) = s.steam.as_mut() else { return false };
-    if st.achievement(&id) == Some(true) {
-        return true;
+    let Some(h) = s.helper.as_mut() else { return false };
+    // (a helper that is gone is reported by `tick`)
+    let ok = h.unlock(&id);
+    if ok && !s.unlocked.contains(&id) {
+        s.unlocked.push(id);
     }
-    if st.stats_ready() && st.set_achievement(&id) {
-        eprintln!("[steam] achievement sent: {id}");
-        return true;
-    }
-    if !s.pending.contains(&id) {
-        s.pending.push(id);
-    }
-    true
+    ok
 }
 
 pub fn install(c: &mut Classes) {
@@ -156,14 +130,14 @@ pub fn install(c: &mut Classes) {
         Ok(Val::UNDEF)
     });
     method(s, "dispose", |_, _| {
-        state().steam = None;
+        state().helper = None;
         Ok(Val::UNDEF)
     });
-    method(s, "storeStats", |_, _| Ok(Val::bool(state().steam.is_some())));
+    method(s, "storeStats", |_, _| Ok(Val::bool(state().helper.is_some())));
     method(s, "setAchievement", |_, a| Ok(Val::bool(set_achievement(arg_string(a, 0)?))));
     method(s, "isAchievement", |_, a| {
         let id = arg_string(a, 0)?;
-        Ok(Val::bool(state().steam.as_ref().and_then(|st| st.achievement(&id)).unwrap_or(false)))
+        Ok(Val::bool(state().unlocked.contains(&id)))
     });
     method(s, "getStatInt", |_, _| Ok(Val::int(0)));
     method(s, "getStatFloat", |_, _| Ok(Val::num(0.0)));
@@ -171,5 +145,5 @@ pub fn install(c: &mut Classes) {
     method(s, "getAppID", |_, _| Ok(Val::int(app_id().unwrap_or(0) as i32)));
     method(s, "getPersonaName", |_, _| ok_str(""));
     method(s, "getCurrentGameLanguage", |_, _| ok_str("english"));
-    getter(s, "isReady", |_, _| Ok(Val::bool(state().steam.is_some())));
+    getter(s, "isReady", |_, _| Ok(Val::bool(state().helper.is_some())));
 }

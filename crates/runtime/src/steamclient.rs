@@ -14,6 +14,9 @@
 //! the interface versions requested by name, which the client keeps
 //! serving unchanged.
 //!
+//! Only the helper process uses this (see `steamhelper`): the library can end
+//! the process it is loaded into.
+//!
 //! GCCS_NO_STEAM=1 never connects.
 
 use std::ffi::{c_char, c_void, CString};
@@ -78,18 +81,11 @@ macro_rules! call {
 }
 
 impl Steam {
-    /// Connect to the running Steam client as the game `app_id`.
+    /// Connect to the running Steam client as the game `app_id` (the
+    /// environment names it too, see `steamhelper::Helper::start`).
     pub fn connect(app_id: u32) -> Result<Steam, String> {
         if crate::log::env_flag!("GCCS_NO_STEAM") {
             return Err("turned off (GCCS_NO_STEAM)".into());
-        }
-        // the client identifies the game by these, as steam_api sets them
-        // (Steam sets them itself when it starts the game)
-        if std::env::var_os("SteamAppId").is_none() {
-            std::env::set_var("SteamAppId", app_id.to_string());
-        }
-        if std::env::var_os("SteamGameId").is_none() {
-            std::env::set_var("SteamGameId", app_id.to_string());
         }
         let lib = sys::open_client()?;
         unsafe {
@@ -122,7 +118,7 @@ impl Steam {
         }
     }
 
-    /// Read the client's messages for this game (call once a frame).
+    /// Read the client's messages for this game (call regularly).
     pub fn pump(&mut self) {
         let (Some(get), Some(free)) = (self.get_callback, self.free_callback) else {
             self.stats_ready = true;
@@ -158,14 +154,16 @@ impl Steam {
         ok.then_some(got)
     }
 
-    /// Unlock an achievement and send it. False if the client refused (its
-    /// stats for the game have not arrived yet, or no such achievement).
+    /// Unlock an achievement; `store` sends it. False if the client refused
+    /// (its stats for the game have not arrived yet, or no such achievement).
     pub fn set_achievement(&mut self, id: &str) -> bool {
         let Ok(name) = CString::new(id) else { return false };
-        unsafe {
-            call!(self.stats, slot::SET_ACHIEVEMENT, fn(*const c_char) -> bool, name.as_ptr())
-                && call!(self.stats, slot::STORE_STATS, fn() -> bool,)
-        }
+        unsafe { call!(self.stats, slot::SET_ACHIEVEMENT, fn(*const c_char) -> bool, name.as_ptr()) }
+    }
+
+    /// Send the unlocked achievements to Steam's servers.
+    pub fn store(&mut self) -> bool {
+        unsafe { call!(self.stats, slot::STORE_STATS, fn() -> bool,) }
     }
 }
 

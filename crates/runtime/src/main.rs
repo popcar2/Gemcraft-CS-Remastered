@@ -125,6 +125,7 @@ mod screen;
 mod settings;
 mod simd;
 mod steamclient;
+mod steamhelper;
 mod swfdata;
 mod vm;
 mod window;
@@ -712,8 +713,9 @@ fn disasm(abc_bytes: &[u8], pattern: &str) -> Result<(), String> {
 }
 
 fn main() {
-    region::init();
     console::init();
+    steamhelper::run_if_asked();
+    region::init();
     render::work::share_heaps();
     gpu::prefer_discrete();
     clock::anchor();
