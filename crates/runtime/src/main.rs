@@ -366,7 +366,6 @@ pub fn frame() -> bool {
     remaster::tick();
     flash::bitmapdata::flush_hi();
     flash::media::tick();
-    flash::steam::tick();
     // the last collection's sweep, once its lists are split
     vm().heap.poll_sweep(false);
     if vm().heap.should_collect() {

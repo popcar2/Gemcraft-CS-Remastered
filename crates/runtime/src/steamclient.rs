@@ -16,10 +16,9 @@
 //!
 //! Only the helper process uses this (see `steamhelper`): the library can end
 //! the process it is loaded into.
-//!
-//! GCCS_NO_STEAM=1 never connects.
 
 use std::ffi::{c_char, c_void, CString};
+use std::path::{Path, PathBuf};
 
 type Pipe = i32;
 type User = i32;
@@ -65,6 +64,8 @@ pub struct Steam {
     app_id: u32,
     /// the client has sent this game's stats (needed before setting any)
     stats_ready: bool,
+    /// the result it sent instead (an EResult), if it has none
+    stats_error: Option<i32>,
 }
 
 /// Method `i` of a C++ object.
@@ -80,14 +81,25 @@ macro_rules! call {
     }};
 }
 
+/// The client libraries of the Steam installations on this computer, the
+/// likeliest first.
+pub fn installed() -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    for p in sys::candidates() {
+        // (several of the usual paths are links to one installation)
+        let Ok(p) = std::fs::canonicalize(&p).map(|real| if cfg!(windows) { p } else { real }) else { continue };
+        if p.is_file() && !found.contains(&p) {
+            found.push(p);
+        }
+    }
+    found
+}
+
 impl Steam {
     /// Connect to the running Steam client as the game `app_id` (the
-    /// environment names it too, see `steamhelper::Helper::start`).
-    pub fn connect(app_id: u32) -> Result<Steam, String> {
-        if crate::log::env_flag!("GCCS_NO_STEAM") {
-            return Err("turned off (GCCS_NO_STEAM)".into());
-        }
-        let lib = sys::open_client()?;
+    /// environment names it too, see `steamhelper`) with its library `lib`.
+    pub fn connect(app_id: u32, lib: &Path) -> Result<Steam, String> {
+        let lib = sys::open(lib).ok_or("the Steam client library does not load")?;
         unsafe {
             let create: CreateInterface = std::mem::transmute(sys::symbol(lib, b"CreateInterface\0").ok_or("no CreateInterface in the Steam client")?);
             let get_callback = sys::symbol(lib, b"Steam_BGetCallback\0").map(|p| std::mem::transmute::<_, GetCallback>(p));
@@ -111,7 +123,7 @@ impl Steam {
                 call!(client, slot::B_RELEASE_STEAM_PIPE, fn(Pipe) -> bool, pipe);
                 return Err("the Steam client offers no ISteamUserStats".into());
             }
-            let mut s = Steam { client, stats, pipe, user, get_callback, free_callback, app_id, stats_ready: false };
+            let mut s = Steam { client, stats, pipe, user, get_callback, free_callback, app_id, stats_ready: false, stats_error: None };
             call!(s.stats, slot::REQUEST_CURRENT_STATS, fn() -> bool,);
             s.pump();
             Ok(s)
@@ -134,8 +146,12 @@ impl Steam {
             if msg.callback == CB_USER_STATS_RECEIVED && !msg.param.is_null() && msg.size >= 12 {
                 let game = unsafe { std::ptr::read_unaligned(msg.param as *const u64) };
                 let result = unsafe { std::ptr::read_unaligned(msg.param.add(8) as *const i32) };
-                if (game & 0xFF_FFFF) as u32 == self.app_id && result == 1 {
-                    self.stats_ready = true;
+                if (game & 0xFF_FFFF) as u32 == self.app_id {
+                    if result == 1 {
+                        self.stats_ready = true;
+                    } else {
+                        self.stats_error = Some(result);
+                    }
                 }
             }
             unsafe { free(self.pipe) };
@@ -144,6 +160,10 @@ impl Steam {
 
     pub fn stats_ready(&self) -> bool {
         self.stats_ready
+    }
+
+    pub fn stats_error(&self) -> Option<i32> {
+        self.stats_error
     }
 
     /// Whether the player has the achievement (None: not known yet).
@@ -179,7 +199,8 @@ impl Drop for Steam {
 #[cfg(unix)]
 mod sys {
     use std::ffi::{c_char, c_int, c_void, CString};
-    use std::path::PathBuf;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
 
     #[link(name = "dl")]
     extern "C" {
@@ -188,22 +209,26 @@ mod sys {
     }
     const RTLD_NOW: c_int = 2;
 
-    pub fn open_client() -> Result<*mut c_void, String> {
+    pub fn candidates() -> Vec<PathBuf> {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        let candidates = [
-            home.join(".steam/sdk64/steamclient.so"),
-            home.join(".steam/steam/linux64/steamclient.so"),
-            home.join(".local/share/Steam/linux64/steamclient.so"),
-            home.join(".var/app/com.valvesoftware.Steam/.steam/sdk64/steamclient.so"),
-        ];
-        for p in candidates.iter().filter(|p| p.is_file()) {
-            let Ok(c) = CString::new(p.to_string_lossy().as_bytes()) else { continue };
-            let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW) };
-            if !h.is_null() {
-                return Ok(h);
-            }
-        }
-        Err("Steam is not installed (no steamclient.so)".into())
+        [
+            // (Steam points this link at itself when it starts)
+            ".steam/sdk64",
+            ".steam/steam/linux64",
+            ".local/share/Steam/linux64",
+            ".steam/debian-installation/linux64",
+            // (not Flatpak's: see `steamhelper::flatpak`)
+            "snap/steam/common/.local/share/Steam/linux64",
+        ]
+        .iter()
+        .map(|d| home.join(d).join("steamclient.so"))
+        .collect()
+    }
+
+    pub fn open(lib: &Path) -> Option<*mut c_void> {
+        let c = CString::new(lib.as_os_str().as_bytes()).ok()?;
+        let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW) };
+        (!h.is_null()).then_some(h)
     }
 
     pub fn symbol(lib: *mut c_void, name: &[u8]) -> Option<*mut c_void> {
@@ -216,7 +241,7 @@ mod sys {
 mod sys {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
     const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
@@ -248,25 +273,23 @@ mod sys {
         Some(PathBuf::from(String::from_utf16_lossy(&buf[..n])))
     }
 
-    pub fn open_client() -> Result<*mut c_void, String> {
-        let dirs = [
+    pub fn candidates() -> Vec<PathBuf> {
+        [
             reg(HKEY_CURRENT_USER, "Software\\Valve\\Steam", "SteamPath"),
             reg(HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432Node\\Valve\\Steam", "InstallPath"),
             reg(HKEY_LOCAL_MACHINE, "SOFTWARE\\Valve\\Steam", "InstallPath"),
-        ];
-        for d in dirs.into_iter().flatten() {
-            let p = d.join("steamclient64.dll");
-            if !p.is_file() {
-                continue;
-            }
-            let w: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
-            // its own folder holds the libraries it needs
-            let h = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
-            if !h.is_null() {
-                return Ok(h);
-            }
-        }
-        Err("Steam is not installed (no steamclient64.dll)".into())
+        ]
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("steamclient64.dll"))
+        .collect()
+    }
+
+    pub fn open(lib: &Path) -> Option<*mut c_void> {
+        let w: Vec<u16> = lib.as_os_str().encode_wide().chain(Some(0)).collect();
+        // its own folder holds the libraries it needs
+        let h = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+        (!h.is_null()).then_some(h)
     }
 
     pub fn symbol(lib: *mut c_void, name: &[u8]) -> Option<*mut c_void> {

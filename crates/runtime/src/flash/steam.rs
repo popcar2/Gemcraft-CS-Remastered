@@ -5,12 +5,12 @@
 //! for every achievement in a save when it loads one, so unlocks made while
 //! Steam was closed reach Steam the next time the save is loaded with Steam
 //! running. All of it goes to a process of its own (see `steamhelper`):
-//! nothing Steam does can stop or delay the game. `init` is true once that
-//! process runs, before it is known whether Steam does; the game only uses
+//! nothing Steam does can stop or delay the game. `init` is true
+//! before it is known whether Steam runs; the game only uses
 //! it to decide whether to call `setAchievement`.
 //!
 //! Headless runs are tests and never connect, unless GCCS_STEAM=1;
-//! GCCS_STEAM=0 keeps window runs off Steam too.
+//! GCCS_STEAM=0 or GCCS_NO_STEAM=1 keeps window runs off Steam too.
 //! GCCS_STEAM_CHECK=ID,ID prints whether the player has those achievements
 //! once the client's stats arrive (it unlocks nothing); GCCS_STEAM_UNLOCK=ID
 //! unlocks one achievement (a development check of the unlock path).
@@ -21,13 +21,11 @@ use std::path::PathBuf;
 
 struct State {
     helper: Option<Helper>,
-    /// frames until the next look at whether the helper still runs
-    look_in: u32,
     /// the unlocks handed over, for `isAchievement`
     unlocked: Vec<String>,
 }
 
-static mut STATE: State = State { helper: None, look_in: 0, unlocked: Vec::new() };
+static mut STATE: State = State { helper: None, unlocked: Vec::new() };
 static mut ENABLED: bool = true;
 static mut GAME_DIR: Option<PathBuf> = None;
 
@@ -77,24 +75,9 @@ fn init() -> bool {
     }
 }
 
-/// Once a frame: notice when the helper has ended.
-pub fn tick() {
-    let s = state();
-    let Some(h) = s.helper.as_mut() else { return };
-    if s.look_in > 0 {
-        s.look_in -= 1;
-        return;
-    }
-    s.look_in = 60;
-    if h.ended() {
-        s.helper = None;
-    }
-}
-
 fn set_achievement(id: String) -> bool {
     let s = state();
-    let Some(h) = s.helper.as_mut() else { return false };
-    // (a helper that is gone is reported by `tick`)
+    let Some(h) = s.helper.as_ref() else { return false };
     let ok = h.unlock(&id);
     if ok && !s.unlocked.contains(&id) {
         s.unlocked.push(id);
@@ -121,14 +104,10 @@ pub fn install(c: &mut Classes) {
     ] {
         method(s, name, no);
     }
-    for name in ["addOverlayWorkaround", "setRichPresence", "clearRichPresence"] {
+    for name in ["runCallbacks", "addOverlayWorkaround", "setRichPresence", "clearRichPresence"] {
         method(s, name, nothing);
     }
     method(s, "init", |_, _| Ok(Val::bool(init())));
-    method(s, "runCallbacks", |_, _| {
-        tick();
-        Ok(Val::UNDEF)
-    });
     method(s, "dispose", |_, _| {
         state().helper = None;
         Ok(Val::UNDEF)
